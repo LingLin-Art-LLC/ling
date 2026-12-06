@@ -1,6 +1,6 @@
 [package]
 name = "ling-lang"
-version = "2030.1.53"
+version = "2030.1.54"
 description = "Ling - The Omniglot Systems Language"
 license = "LicenseRef-Ling-Harmony-1.0"
 repository = "https://github.com/LingLin-Art-LLC/ling"

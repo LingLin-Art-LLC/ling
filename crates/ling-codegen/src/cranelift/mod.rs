@@ -12,8 +12,10 @@ pub(crate) mod fnprof {
 #[cfg(not(target_arch = "wasm32"))]
 pub mod jit;
 pub mod numtype;
+pub mod ranges;
 pub mod runtime;
 pub mod translate;
+pub(crate) mod webs;
 
 pub use aot::CraneliftBackend;
 #[cfg(not(target_arch = "wasm32"))]

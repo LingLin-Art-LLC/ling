@@ -7397,7 +7397,7 @@ dependencies = [
 
 [[package]]
 name = "ling-codegen"
-version = "2030.0.13"
+version = "2030.0.14"
 dependencies = [
  "anyhow",
  "cranelift",
@@ -7669,7 +7669,7 @@ dependencies = [
 
 [[package]]
 name = "ling-lang"
-version = "2030.1.53"
+version = "2030.1.54"
 dependencies = [
  "base64 0.22.1",
  "bip39",
@@ -7798,7 +7798,7 @@ dependencies = [
 
 [[package]]
 name = "ling-mir"
-version = "2030.0.12"
+version = "2030.0.13"
 dependencies = [
  "anyhow",
  "ling-ast",

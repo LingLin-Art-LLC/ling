@@ -18,6 +18,81 @@ use ling_ast::ast::{BinOp, UnOp};
 use ling_mir::ir::*;
 use std::collections::{HashMap, HashSet};
 
+use super::ranges::{self, Ranges};
+use super::webs;
+
+/// Builtins that map a number to a number, with a native lowering.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MathFn {
+    Sin,
+    Cos,
+    Sqrt,
+    Abs,
+    Floor,
+    Ceil,
+    Round,
+    Trunc,
+}
+
+impl MathFn {
+    pub fn of(name: &str, argc: usize) -> Option<Self> {
+        if argc != 1 {
+            return None;
+        }
+        Some(match super::translate::canonical_math_name(name).unwrap_or(name) {
+            "sin" => Self::Sin,
+            "cos" => Self::Cos,
+            "sqrt" => Self::Sqrt,
+            "abs" => Self::Abs,
+            "floor" => Self::Floor,
+            "ceil" => Self::Ceil,
+            "round" => Self::Round,
+            "trunc" => Self::Trunc,
+            _ => return None,
+        })
+    }
+}
+
+/// Extra rules for the JIT's unboxed numbers.
+struct NativeRules {
+    /// Locals some path may read before writing (they start as unit).
+    uninit: HashMap<String, HashSet<usize>>,
+}
+
+/// The JIT's analysis. Rewrites `functions` first (inlining small numeric
+/// recursion, splitting reused names), then types every number as a raw `i64`
+/// or `f64`. The result refers to `functions` by address: don't edit or move
+/// them afterwards.
+pub fn analyze_native(functions: &mut [MirFunction]) -> NumberTypes {
+    fn rules(functions: &mut [MirFunction]) -> NativeRules {
+        let uninit = functions
+            .iter_mut()
+            .map(|f| (f.name.clone(), webs::maybe_uninit(f).into_iter().collect()))
+            .collect();
+        NativeRules { uninit }
+    }
+    functions.iter_mut().for_each(webs::declare_all);
+    let r = rules(functions);
+    let first = analyze_with(functions, Some(&r));
+    for func in functions.iter_mut() {
+        let name = func.name.clone();
+        if (0..=func.arg_count).all(|l| first.local_is_num(&name, l)) {
+            ling_mir::optimizations::inliner::inline_self_recursion(func);
+        }
+        webs::split(func, &|l| first.local_is_num(&name, l));
+        webs::propagate_constants(func);
+    }
+    let r = rules(functions);
+    let mut nt = analyze_with(functions, Some(&r));
+    let ranges = ranges::analyze(functions, &|f, l| nt.local_is_num(f, l));
+    for func in functions.iter() {
+        let ints = (0..func.next_local()).filter(|l| ranges.local(&func.name, *l).is_some());
+        nt.ints.insert(func.name.clone(), ints.collect());
+    }
+    nt.ranges = Some(ranges);
+    nt
+}
+
 /// Per-function static types: which local indices are proven numbers (`f64`) or
 /// strict booleans (a `TAG_TRUE`/`TAG_FALSE` singleton).
 #[derive(Default)]
@@ -25,6 +100,9 @@ pub struct NumberTypes {
     locals: HashMap<String, HashSet<usize>>,
     bools: HashMap<String, HashSet<usize>>,
     ints: HashMap<String, HashSet<usize>>,
+    /// Set by `analyze_native` (the JIT): numbers live unboxed, and integers
+    /// are the ones the interval analysis proved.
+    ranges: Option<Ranges>,
 }
 
 impl NumberTypes {
@@ -38,6 +116,34 @@ impl NumberTypes {
     /// instead of a NaN-boxed `f64`. A subset of `local_is_num`.
     pub fn local_is_int(&self, func: &str, local: usize) -> bool {
         self.ints.get(func).is_some_and(|s| s.contains(&local))
+    }
+
+    /// Whether `local` lives in a raw `f64` register (JIT only): a number that
+    /// isn't a strict integer.
+    pub fn local_is_float(&self, func: &str, local: usize) -> bool {
+        self.ranges.is_some() && self.local_is_num(func, local) && !self.local_is_int(func, local)
+    }
+
+    /// Whether `op` can be read straight into a float register (JIT only).
+    pub fn operand_is_native_num(&self, func: &str, op: &Operand) -> bool {
+        self.ranges.is_some() && self.operand_is_num(func, op)
+    }
+
+    /// Whether calls between compiled functions pass proven numbers unboxed.
+    pub fn native(&self) -> bool {
+        self.ranges.is_some()
+    }
+
+    /// Proven upper bound of a non-negative integer operand.
+    pub fn nonneg_max(&self, func: &str, op: &Operand) -> Option<i64> {
+        let (Operand::Copy(l) | Operand::Move(l)) = op else { return None };
+        let (lo, hi) = self.ranges.as_ref()?.local(func, l.0)?;
+        (lo >= 0).then_some(hi)
+    }
+
+    /// Whether this `Div` is an integer division without remainder.
+    pub fn is_exact_div(&self, rv: &Rvalue) -> bool {
+        self.ranges.as_ref().is_some_and(|r| r.is_exact_div(rv))
     }
 
     /// Whether `op` evaluates to a strict integer inside function `func`.
@@ -93,6 +199,10 @@ fn arith_binop(op: &BinOp) -> bool {
 
 /// Compute number-ness for every function in the program.
 pub fn analyze(functions: &[MirFunction]) -> NumberTypes {
+    analyze_with(functions, None)
+}
+
+fn analyze_with(functions: &[MirFunction], native: Option<&NativeRules>) -> NumberTypes {
     let by_name: HashMap<&str, &MirFunction> =
         functions.iter().map(|f| (f.name.as_str(), f)).collect();
 
@@ -127,6 +237,15 @@ pub fn analyze(functions: &[MirFunction]) -> NumberTypes {
                         _ => {},
                     }
                 }
+            }
+        }
+    }
+
+    // Kernel intrinsics have their own raw calling convention.
+    if native.is_some() {
+        for f in functions {
+            if f.name.starts_with("ling_kernel_") || f.name.starts_with("ling_sys_") {
+                address_taken.insert(f.name.clone());
             }
         }
     }
@@ -194,13 +313,23 @@ pub fn analyze(functions: &[MirFunction]) -> NumberTypes {
                     }
                     continue;
                 }
+                if let Some(rules) = native {
+                    // The host calls uncalled functions (the entry) and expects
+                    // the boxed ABI back.
+                    let host_return = idx == 0
+                        && (!call_sites.contains_key(&func.name)
+                            || address_taken.contains(&func.name));
+                    if host_return || rules.uninit[&func.name].contains(&idx) {
+                        continue;
+                    }
+                }
                 let assigns = writers.get(&idx);
                 let is_num = match assigns {
                     // Never written and not a parameter: treat as non-number.
                     None => false,
                     Some(rvals) => rvals
                         .iter()
-                        .all(|r| rvalue_is_num(r, &state, &param_num, func, &by_name)),
+                        .all(|r| rvalue_is_num(r, &state, &param_num, func, &by_name, native.is_some())),
                 };
                 if is_num {
                     new_set.insert(idx);
@@ -306,7 +435,7 @@ pub fn analyze(functions: &[MirFunction]) -> NumberTypes {
         ints.insert(func.name.clone(), set);
     }
 
-    NumberTypes { locals: state, bools, ints }
+    NumberTypes { locals: state, bools, ints, ranges: None }
 }
 
 /// Whether a constant is provably integral. Ling has no integer-literal
@@ -408,6 +537,7 @@ fn rvalue_is_num(
     param_num: &HashMap<String, Vec<bool>>,
     func: &MirFunction,
     by_name: &HashMap<&str, &MirFunction>,
+    native: bool,
 ) -> bool {
     let op_num = |op: &Operand| -> bool {
         match op {
@@ -422,7 +552,7 @@ fn rvalue_is_num(
         Rvalue::BinaryOp(op, a, b) => arith_binop(op) && op_num(a) && op_num(b),
         Rvalue::UnaryOp(UnOp::Neg, a) => op_num(a),
         Rvalue::UnaryOp(_, _) => false,
-        Rvalue::Call { func: callee, .. } => {
+        Rvalue::Call { func: callee, args } => {
             // Return type of a directly-called function: number-ness of its Local 0.
             if let Operand::Constant(Constant::Function(name)) = callee {
                 if by_name.contains_key(name.as_str()) {
@@ -430,6 +560,10 @@ fn rvalue_is_num(
                     // read its return slot from the running estimate.
                     let _ = param_num;
                     return state.get(name).is_some_and(|s| s.contains(&0));
+                }
+                if native {
+                    return (name == "time_now" && args.is_empty())
+                        || (MathFn::of(name, args.len()).is_some() && op_num(&args[0]));
                 }
             }
             false

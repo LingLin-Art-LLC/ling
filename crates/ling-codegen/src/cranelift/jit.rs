@@ -18,6 +18,9 @@ pub struct JitBackend {
     builder_ctx: FunctionBuilderContext,
     func_ids: HashMap<String, FuncId>,
     func_arities: HashMap<String, usize>,
+    /// Functions whose parameters and return are all NaN-boxed, so host code
+    /// can call them through `run_function`.
+    boxed_abi: HashMap<String, bool>,
     runtime_sigs: HashMap<String, (FuncId, Signature)>,
     string_data_ids: HashMap<String, cranelift_module::DataId>,
     builtin_data_ids: HashMap<String, cranelift_module::DataId>,
@@ -266,7 +269,10 @@ impl JitBackend {
             flag_builder.set("opt_level", "speed").unwrap();
             flag_builder.set("enable_alias_analysis", "true").unwrap();
         }
-        flag_builder.set("enable_verifier", "false").unwrap();
+        // LING_JIT_VERIFY=1: check the generated IR (slower compiles). Without it
+        // a type mix-up in the translator is silently miscompiled.
+        let verify = std::env::var("LING_JIT_VERIFY").map_or(false, |v| v != "0");
+        flag_builder.set("enable_verifier", if verify { "true" } else { "false" }).unwrap();
         // Stack probes: a function whose frame is larger than a page (a UI's frame function with hundreds of locals) must touch
         // its stack a page at a time, or it jumps past the guard page Windows grows the stack with and faults on memory that was
         // never committed (a release-build segfault on the first call into such a function).
@@ -296,6 +302,7 @@ impl JitBackend {
             builder_ctx: FunctionBuilderContext::new(),
             func_ids: HashMap::new(),
             func_arities: HashMap::new(),
+            boxed_abi: HashMap::new(),
             runtime_sigs: HashMap::new(),
             string_data_ids: HashMap::new(),
             builtin_data_ids: HashMap::new(),
@@ -306,10 +313,13 @@ impl JitBackend {
 
     /// Compile all functions in the MIR program into JIT memory.
     pub fn compile(&mut self, program: &MirProgram) -> Result<()> {
-        let num_types = numtype::analyze(&program.mir.functions);
+        // Rewritten in place by the analysis, which then refers to these
+        // functions by address: they must stay put until all are translated.
+        let mut functions = program.mir.functions.clone();
+        let num_types = numtype::analyze_native(&mut functions);
         self.runtime_sigs = declare_runtime_functions(&mut self.module);
 
-        let (string_ids, builtin_ids) = collect_strings(&program.mir.functions, &mut self.module);
+        let (string_ids, builtin_ids) = collect_strings(&functions, &mut self.module);
         self.string_data_ids = string_ids;
         self.builtin_data_ids = builtin_ids;
 
@@ -339,15 +349,13 @@ impl JitBackend {
                     > max_stmts
         };
 
-        for func in &program.mir.functions {
+        for func in &functions {
             if oversized(func) {
                 continue;
             }
-            let mut sig = self.module.make_signature();
-            for _ in 0..func.arg_count {
-                sig.params.push(AbiParam::new(types::I64));
-            }
-            sig.returns.push(AbiParam::new(types::I64));
+            let sig = self.signature(func, &num_types);
+            self.boxed_abi.insert(func.name.clone(), sig.params.iter().chain(&sig.returns).all(|p| p.value_type == types::I64)
+                && (0..=func.arg_count).all(|l| !num_types.local_is_int(&func.name, l)));
             let id = self
                 .module
                 .declare_function(&func.name, Linkage::Export, &sig)
@@ -356,7 +364,7 @@ impl JitBackend {
             self.func_arities.insert(func.name.clone(), func.arg_count);
         }
 
-        for func in &program.mir.functions {
+        for func in &functions {
             if oversized(func) {
                 continue;
             }
@@ -365,12 +373,22 @@ impl JitBackend {
 
         self.module.finalize_definitions().unwrap();
 
-        self.functions = program.mir.functions.clone();
+        self.functions = functions;
         for func in &program.mir.functions {
             self.compiled_names.push(func.name.clone());
         }
 
         Ok(())
+    }
+
+    /// Proven floats travel in float registers; integers and boxed values are
+    /// both `i64`.
+    fn signature(&self, func: &MirFunction, nt: &NumberTypes) -> Signature {
+        let ty = |l| if nt.local_is_float(&func.name, l) { types::F64 } else { types::I64 };
+        let mut sig = self.module.make_signature();
+        sig.params.extend((1..=func.arg_count).map(|l| AbiParam::new(ty(l))));
+        sig.returns.push(AbiParam::new(ty(0)));
+        sig
     }
 
     fn translate_function(&mut self, func: &MirFunction, nt: &NumberTypes) {
@@ -381,12 +399,7 @@ impl JitBackend {
         }
         let &fid = self.func_ids.get(&func.name).unwrap();
         let mut ctx = self.module.make_context();
-        let mut sig = self.module.make_signature();
-        for _ in 0..func.arg_count {
-            sig.params.push(AbiParam::new(types::I64));
-        }
-        sig.returns.push(AbiParam::new(types::I64));
-        ctx.func.signature = sig;
+        ctx.func.signature = self.signature(func, nt);
 
         let mut builder = FunctionBuilder::new(&mut ctx.func, &mut self.builder_ctx);
         let blocks: Vec<Block> = func
@@ -397,7 +410,8 @@ impl JitBackend {
         let max_local = max_local_index(func);
         let mut vars: HashMap<Local, Variable> = HashMap::new();
         for i in 0..=max_local {
-            vars.insert(Local(i), builder.declare_var(types::I64));
+            let ty = if nt.local_is_float(&func.name, i) { types::F64 } else { types::I64 };
+            vars.insert(Local(i), builder.declare_var(ty));
         }
 
         let mut string_gvs: HashMap<String, GlobalValue> = HashMap::new();
@@ -428,9 +442,20 @@ impl JitBackend {
         // local that could hold a heap box: whatever numtype didn't prove to be
         // an integer or a strict bool (those are immediates, never boxed).
         let frees = std::env::var("LING_JIT_FREE").map_or(true, |v| v != "0");
+        let written: std::collections::HashSet<usize> = func
+            .basic_blocks
+            .iter()
+            .flat_map(|bb| &bb.statements)
+            .filter_map(|s| match &s.kind {
+                StatementKind::Assign(l, _) => Some(l.0),
+                _ => None,
+            })
+            .collect();
         let boxed_sweep: Vec<usize> = if frees {
             (1..=max_local)
-                .filter(|&i| !nt.local_is_int(&func.name, i))
+                // an unwritten slot (inlining leaves plenty) holds nothing to free
+                .filter(|i| *i <= func.arg_count || written.contains(i))
+                .filter(|&i| !nt.local_is_int(&func.name, i) && !nt.local_is_float(&func.name, i))
                 .filter(|&i| !nt.operand_is_bool(&func.name, &Operand::Copy(Local(i))))
                 .collect()
         } else {
@@ -502,6 +527,9 @@ impl JitBackend {
     }
 
     pub fn run_function(&mut self, name: &str, args: &[u64]) -> Result<u64> {
+        if self.boxed_abi.get(name) == Some(&false) {
+            anyhow::bail!("`{name}` was compiled with unboxed numbers and can't be called from the host");
+        }
         let fn_ptr = match self.get_function(name) {
             Some(p) => p,
             None => return Ok(runtime::TAG_UNIT),

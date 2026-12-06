@@ -214,3 +214,21 @@ fn test_records_survive_the_jit() {
     let broken = RECORDS_THROUGH_THE_JIT.replace("check(e == \"locked\"", "check(e == \"unlocked\"");
     assert_eq!(records_verdict(true, &broken), "verdict: bad(e) binding; ");
 }
+
+/// The JIT keeps proven numbers unboxed (raw i64 / f64, also across calls); the
+/// interpreter is the reference for what they should compute.
+#[test]
+fn test_jit_numbers_match_the_interpreter() {
+    let run = |mode: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ling"))
+            .args(["run", mode, "tests/fixtures/native_numbers.ling"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .expect("ling runs");
+        assert!(out.status.success(), "{mode}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let reference = run("--interp");
+    assert!(reference.contains("list 67.5 10"), "the program ran to its end: {reference}");
+    assert_eq!(run("--jit"), reference);
+}

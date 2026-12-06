@@ -4,7 +4,8 @@
 //! source of truth.
 
 use super::branchfuse;
-use super::numtype::{int_literal_value, NumberTypes};
+use super::numtype::{int_literal_value, MathFn, NumberTypes};
+use super::ranges::{high_magic, small_magic};
 use super::runtime;
 use cranelift::codegen::ir::{FuncRef, GlobalValue, InstBuilder, StackSlotData, StackSlotKind};
 use cranelift::prelude::*;
@@ -58,7 +59,9 @@ pub(crate) fn build_function_body(
             // `local_is_int` case skips unboxing), so it must be
             // unboxed here at entry to match, not left as the
             // incoming boxed bit pattern.
-            let stored = if ctx.nt.local_is_int(ctx.fname, j + 1) {
+            // The JIT's own calls (NumberTypes::native) pass proven numbers
+            // in their final representation already.
+            let stored = if !ctx.nt.native() && ctx.nt.local_is_int(ctx.fname, j + 1) {
                 boxed_to_int(builder, *val)
             } else {
                 *val
@@ -80,16 +83,14 @@ pub(crate) fn build_function_body(
         // releasing unit is a no-op. Parameters were just defined
         // above; integer locals are never touched by retain/release.
         let unit = builder.ins().iconst(types::I64, runtime::TAG_UNIT as i64);
-        if !ctx.nt.local_is_int(ctx.fname, 0) {
+        if !ctx.is_number_local(Local(0)) {
             if let Some(&var) = ctx.vars.get(&Local(0)) {
                 builder.def_var(var, unit);
             }
         }
-        for &l in ctx.boxed_sweep {
-            if l > func.arg_count {
-                if let Some(&var) = ctx.vars.get(&Local(l)) {
-                    builder.def_var(var, unit);
-                }
+        for l in (func.arg_count + 1..ctx.vars.len()).map(Local) {
+            if let Some(&var) = ctx.vars.get(&l).filter(|_| !ctx.is_number_local(l)) {
+                builder.def_var(var, unit);
             }
         }
     }
@@ -287,6 +288,36 @@ pub(crate) struct TransCtx<'a> {
     pub boxed_sweep: &'a [usize],
 }
 
+impl TransCtx<'_> {
+    /// Proven numbers are never heap boxes: no retain, no release.
+    pub(crate) fn is_number_local(&self, l: Local) -> bool {
+        self.nt.local_is_int(self.fname, l.0) || self.nt.local_is_float(self.fname, l.0)
+    }
+
+    pub(crate) fn repr_of(&self, func: &str, local: usize) -> Repr {
+        if self.nt.local_is_int(func, local) {
+            Repr::Int
+        } else if self.nt.local_is_float(func, local) {
+            Repr::Float
+        } else {
+            Repr::Boxed
+        }
+    }
+}
+
+/// Convert a value between representations.
+pub(crate) fn coerce(builder: &mut FunctionBuilder, v: Value, from: Repr, to: Repr) -> Value {
+    match (from, to) {
+        (Repr::Int, Repr::Boxed) => int_to_boxed(builder, v),
+        (Repr::Int, Repr::Float) => builder.ins().fcvt_from_sint(types::F64, v),
+        (Repr::Boxed, Repr::Int) => boxed_to_int(builder, v),
+        (Repr::Boxed, Repr::Float) => i64_as_f64(builder, v),
+        (Repr::Float, Repr::Boxed) => f64_as_i64(builder, v),
+        (Repr::Float, Repr::Int) => builder.ins().fcvt_to_sint_sat(types::I64, v),
+        _ => v,
+    }
+}
+
 /// `__ling_free(handle)`: give back the box a handle owns. A no-op at runtime
 /// for numbers, unit/bools and null, so callers never need a guard.
 pub(crate) fn emit_release(builder: &mut FunctionBuilder, ctx: &TransCtx, handle: Value) {
@@ -315,7 +346,7 @@ pub(crate) fn emit_retain(builder: &mut FunctionBuilder, ctx: &TransCtx, handle:
 /// Is this operand a read of a local that can hold a heap box? (Integer-typed
 /// locals are stored raw and boxed back as numbers on demand — never a box.)
 pub(crate) fn is_boxed_local_op(op: &Operand, ctx: &TransCtx) -> bool {
-    matches!(op, Operand::Copy(l) | Operand::Move(l) if !ctx.nt.local_is_int(ctx.fname, l.0))
+    matches!(op, Operand::Copy(l) | Operand::Move(l) if !ctx.is_number_local(*l))
 }
 
 /// Release the box a `Constant::Str` operand materialized. String literals are
@@ -401,6 +432,8 @@ pub(crate) enum Repr {
     /// A raw native `i64` integer — only for locals/temps `numtype` proved
     /// integral, kept unboxed so loops avoid the NaN-box round-trip.
     Int,
+    /// A raw `f64` in a float register: every other proven number (JIT only).
+    Float,
 }
 
 pub(crate) fn translate_stmt(stmt: &Statement, builder: &mut FunctionBuilder, ctx: &TransCtx) {
@@ -413,22 +446,17 @@ pub(crate) fn translate_stmt(stmt: &Statement, builder: &mut FunctionBuilder, ct
             // integer writers, so (Boxed, dest=Int) is the rare divisor-fallback
             // case where an integer rides the float path — a truncating round-trip
             // recovers it exactly.
-            let dest_int = ctx.nt.local_is_int(ctx.fname, local.0);
             // Ownership frees: this local owned the box its current handle
             // points at, and the new value was fully computed above, so even a
             // self-referencing assign (`bind a = a + ..`) read the old box
             // before this release. Skipped for integer locals (never boxed)
             // and when an in-place list builtin just recycled the old box into
             // `val` itself (releasing it would free the new value).
-            if ctx.frees && !dest_int && !recycled {
+            if ctx.frees && !ctx.is_number_local(*local) && !recycled {
                 let old = builder.use_var(var);
                 emit_release(builder, ctx, old);
             }
-            let stored = match (repr, dest_int) {
-                (Repr::Int, false) => int_to_boxed(builder, val),
-                (Repr::Boxed, true) => boxed_to_int(builder, val),
-                _ => val,
-            };
+            let stored = coerce(builder, val, repr, ctx.repr_of(ctx.fname, local.0));
             builder.def_var(var, stored);
         }
     }
@@ -444,6 +472,8 @@ pub(crate) fn translate_rvalue(
         Rvalue::Use(op) => {
             if ctx.nt.operand_is_int(ctx.fname, op) {
                 (translate_op_int(op, builder, ctx), Repr::Int)
+            } else if ctx.nt.operand_is_native_num(ctx.fname, op) {
+                (translate_op_f64(op, builder, ctx), Repr::Float)
             } else {
                 let v = translate_op(op, builder, ctx);
                 // A plain local-to-local copy is one of the two places an
@@ -457,10 +487,28 @@ pub(crate) fn translate_rvalue(
                 (v, Repr::Boxed)
             }
         },
+        // `(x - x % c) / c`, Ling's integer division: exact, so a plain shift
+        // or multiply
+        Rvalue::BinaryOp(BinOp::Div, lhs, rhs)
+            if ctx.nt.is_exact_div(rvalue) && ctx.nt.operand_is_int(ctx.fname, lhs) =>
+        {
+            let a = translate_op_int(lhs, builder, ctx);
+            let c = int_literal_value(rhs).expect("exact division has a literal divisor");
+            let q = if (c as u64).is_power_of_two() {
+                builder.ins().sshr_imm(a, c.trailing_zeros() as i64)
+            } else {
+                builder.ins().sdiv_imm(a, c)
+            };
+            (q, Repr::Int)
+        },
         Rvalue::BinaryOp(op, lhs, rhs) => translate_binop_rvalue(op, lhs, rhs, builder, ctx),
         Rvalue::UnaryOp(UnOp::Neg, operand) if ctx.nt.operand_is_int(ctx.fname, operand) => {
             let v = translate_op_int(operand, builder, ctx);
             (builder.ins().ineg(v), Repr::Int)
+        },
+        Rvalue::UnaryOp(UnOp::Neg, operand) if ctx.nt.operand_is_native_num(ctx.fname, operand) => {
+            let v = translate_op_f64(operand, builder, ctx);
+            (builder.ins().fneg(v), Repr::Float)
         },
         Rvalue::UnaryOp(op, operand) => {
             let v = translate_op(operand, builder, ctx);
@@ -473,6 +521,15 @@ pub(crate) fn translate_rvalue(
                 Operand::Constant(Constant::Function(n)) => n.clone(),
                 _ => String::new(),
             };
+            // Math on a proven number: no tag check, no boxing.
+            if let Some(f) = MathFn::of(&callee_name, args.len()) {
+                if !ctx.func_refs.contains_key(&callee_name)
+                    && ctx.nt.operand_is_native_num(ctx.fname, &args[0])
+                {
+                    let x = translate_op_f64(&args[0], builder, ctx);
+                    return (emit_math(f, x, builder, ctx), Repr::Float);
+                }
+            }
             let is_sys_or_kernel =
                 callee_name.starts_with("ling_kernel_") || callee_name.starts_with("ling_sys_");
             // Only these two intrinsics scan their string argument for a NUL
@@ -501,6 +558,16 @@ pub(crate) fn translate_rvalue(
                         }
                     }
                     cal_args.push(translate_op_int(arg, builder, ctx));
+                }
+            } else if ctx.nt.native() && ctx.func_refs.contains_key(&callee_name) {
+                let arity = ctx.func_arities.get(&callee_name).copied().unwrap_or(0);
+                for (j, arg) in args.iter().enumerate() {
+                    let repr = if j < arity { ctx.repr_of(&callee_name, j + 1) } else { Repr::Boxed };
+                    cal_args.push(match repr {
+                        Repr::Int => translate_op_int(arg, builder, ctx),
+                        Repr::Float => translate_op_f64(arg, builder, ctx),
+                        Repr::Boxed => translate_op(arg, builder, ctx),
+                    });
                 }
             } else {
                 for arg in args {
@@ -535,6 +602,8 @@ pub(crate) fn translate_rvalue(
                 let raw = builder.inst_results(inst)[0];
                 if is_sys_or_kernel {
                     (dynamic_from_raw(builder, raw), Repr::Boxed)
+                } else if ctx.nt.native() {
+                    (raw, ctx.repr_of(&callee_name, 0))
                 } else {
                     (raw, Repr::Boxed)
                 }
@@ -643,8 +712,8 @@ fn translate_binop_rvalue(
                 if let Some(c) = int_literal_value(rhs) {
                     if c != 0 && c != -1 {
                         let a = translate_op_int(lhs, builder, ctx);
-                        let b = builder.ins().iconst(types::I64, c);
-                        return (builder.ins().srem(a, b), Repr::Int);
+                        let max = ctx.nt.nonneg_max(ctx.fname, lhs);
+                        return (emit_int_rem(builder, a, c, max), Repr::Int);
                     }
                 }
             },
@@ -667,6 +736,28 @@ fn translate_binop_rvalue(
             _ => {},
         }
     }
+    // Both proven numbers: compute in float registers.
+    if ctx.nt.operand_is_native_num(ctx.fname, lhs) && ctx.nt.operand_is_native_num(ctx.fname, rhs)
+    {
+        let arith = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem);
+        if arith {
+            let a = translate_op_f64(lhs, builder, ctx);
+            let b = translate_op_f64(rhs, builder, ctx);
+            let r = match op {
+                BinOp::Add => builder.ins().fadd(a, b),
+                BinOp::Sub => builder.ins().fsub(a, b),
+                BinOp::Mul => builder.ins().fmul(a, b),
+                BinOp::Div => builder.ins().fdiv(a, b),
+                _ => {
+                    let div = builder.ins().fdiv(a, b);
+                    let whole = builder.ins().trunc(div);
+                    let prod = builder.ins().fmul(whole, b);
+                    builder.ins().fsub(a, prod)
+                },
+            };
+            return (r, Repr::Float);
+        }
+    }
     let tys = OperandTypes {
         both_num: ctx.nt.operand_is_num(ctx.fname, lhs) && ctx.nt.operand_is_num(ctx.fname, rhs),
         l_bool: ctx.nt.operand_is_bool(ctx.fname, lhs),
@@ -680,6 +771,70 @@ fn translate_binop_rvalue(
     (out, Repr::Boxed)
 }
 
+/// `a % c` for a literal `c` (not 0 or -1). With `a` proven in `0..=max` the
+/// sign fix-ups go away, and usually the 128-bit multiply does too.
+fn emit_int_rem(builder: &mut FunctionBuilder, a: Value, c: i64, max: Option<i64>) -> Value {
+    let (Some(max), true) = (max, c > 1) else {
+        let b = builder.ins().iconst(types::I64, c);
+        return builder.ins().srem(a, b);
+    };
+    if (c as u64).is_power_of_two() {
+        return builder.ins().band_imm(a, c - 1);
+    }
+    if max < c {
+        return a;
+    }
+    if max < 2 * c {
+        // at most one `c` to take off
+        let less = builder.ins().iadd_imm(a, -c);
+        let fits = builder.ins().icmp_imm(IntCC::SignedLessThan, a, c);
+        return builder.ins().select(fits, a, less);
+    }
+    let q = if let Some((m, s)) = small_magic(max, c) {
+        let p = builder.ins().imul_imm(a, m as i64);
+        builder.ins().ushr_imm(p, s as i64)
+    } else if let Some((m, s)) = high_magic(max, c) {
+        let m = builder.ins().iconst(types::I64, m as i64);
+        let p = builder.ins().umulhi(a, m);
+        builder.ins().ushr_imm(p, s as i64)
+    } else {
+        return builder.ins().urem_imm(a, c);
+    };
+    let whole = builder.ins().imul_imm(q, c);
+    builder.ins().isub(a, whole)
+}
+
+fn emit_math(f: MathFn, x: Value, builder: &mut FunctionBuilder, ctx: &TransCtx) -> Value {
+    let shim = match f {
+        MathFn::Sqrt => return builder.ins().sqrt(x),
+        MathFn::Abs => return builder.ins().fabs(x),
+        MathFn::Floor => return builder.ins().floor(x),
+        MathFn::Ceil => return builder.ins().ceil(x),
+        MathFn::Trunc => return builder.ins().trunc(x),
+        MathFn::Sin => "__ling_sin",
+        MathFn::Cos => "__ling_cos",
+        MathFn::Round => "__ling_round",
+    };
+    let inst = builder.ins().call(ctx.runtime_refs[shim], &[x]);
+    builder.inst_results(inst)[0]
+}
+
+/// Evaluate a proven number as a raw `f64`.
+pub(crate) fn translate_op_f64(op: &Operand, builder: &mut FunctionBuilder, ctx: &TransCtx) -> Value {
+    match op {
+        Operand::Constant(Constant::F64(bits)) => builder.ins().f64const(f64::from_bits(*bits)),
+        Operand::Constant(Constant::I64(v)) => builder.ins().f64const(*v as f64),
+        Operand::Copy(l) | Operand::Move(l) if ctx.nt.native() => {
+            let v = builder.use_var(ctx.vars[l]);
+            coerce(builder, v, ctx.repr_of(ctx.fname, l.0), Repr::Float)
+        },
+        _ => {
+            let v = translate_op(op, builder, ctx);
+            i64_as_f64(builder, v)
+        },
+    }
+}
+
 /// Evaluate an operand as a NaN-boxed value (the universal representation).
 /// Integer-typed locals are stored raw, so they are boxed back here on demand.
 pub(crate) fn translate_op(op: &Operand, builder: &mut FunctionBuilder, ctx: &TransCtx) -> Value {
@@ -687,11 +842,7 @@ pub(crate) fn translate_op(op: &Operand, builder: &mut FunctionBuilder, ctx: &Tr
     match op {
         Operand::Copy(l) | Operand::Move(l) => {
             let raw = builder.use_var(vars[l]);
-            if ctx.nt.local_is_int(ctx.fname, l.0) {
-                int_to_boxed(builder, raw)
-            } else {
-                raw
-            }
+            coerce(builder, raw, ctx.repr_of(ctx.fname, l.0), Repr::Boxed)
         },
         Operand::Constant(c) => match c {
             Constant::I64(v) => {
@@ -1589,6 +1740,13 @@ pub(crate) fn translate_terminator(
             builder.ins().jump(blocks[target.0], &[]);
         },
         TerminatorKind::SwitchInt { discr, targets, otherwise } => {
+            if let (Some(plan), [(1, then)]) = (fusion_plan, targets.as_slice()) {
+                if ctx.nt.native() {
+                    let (then, els) = (blocks[then.0], blocks[otherwise.0]);
+                    branchfuse::emit_branch(plan.condition(), then, els, builder, ctx);
+                    return;
+                }
+            }
             let is_truthy = if let Some(plan) = fusion_plan {
                 // Fused path: the condition's comparisons were absorbed from
                 // the statement list; emit them as the branch test directly.
@@ -1644,7 +1802,12 @@ pub(crate) fn translate_terminator(
             // the return integral (translate_stmt's assignment coercion
             // keeps it consistent with that internal representation), so it
             // must be boxed here at the actual return, not just left as-is.
-            let ret = if ctx.nt.local_is_int(ctx.fname, 0) { int_to_boxed(builder, ret) } else { ret };
+            // (Between JIT functions, proven numbers return unboxed instead.)
+            let ret = if !ctx.nt.native() && ctx.nt.local_is_int(ctx.fname, 0) {
+                int_to_boxed(builder, ret)
+            } else {
+                ret
+            };
             // Ownership frees: this frame owns every boxed local's box (see
             // TransCtx::frees), so give them all back before leaving. The
             // return slot is excluded — its box now belongs to the caller.

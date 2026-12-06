@@ -1,6 +1,6 @@
 [package]
 name = "ling-lang"
-version = "2030.1.53"
+version = "2030.1.54"
 edition = "2021"
 description = "Ling - The Omniglot Systems Language"
 authors = [
@@ -363,8 +363,8 @@ winresource = "0.1"
 ling-core     = { path = "crates/ling-core", version = "2030.0.9" }
 ling-lex      = { path = "crates/ling-lex", version = "2030.0.8" }
 ling-ast      = { path = "crates/ling-ast", version = "2030.0.8" }
-ling-mir      = { path = "crates/ling-mir", version = "2030.0.12" }
-ling-codegen  = { path = "crates/ling-codegen", version = "2030.0.13" }
+ling-mir      = { path = "crates/ling-mir", version = "2030.0.13" }
+ling-codegen  = { path = "crates/ling-codegen", version = "2030.0.14" }
 ling-runtime  = { path = "crates/ling-runtime", version = "2030.0.8" }
 ling-polyglot = { path = "crates/ling-polyglot", version = "2030.0.8" }
 ling-macro    = { path = "crates/ling-macro", version = "2030.0.8" }
