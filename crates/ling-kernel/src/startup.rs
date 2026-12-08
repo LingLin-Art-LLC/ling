@@ -31,10 +31,24 @@ static mut BG_START: bool = false;
 
 /// `/startup` as `(name, is_daemon)`: a `service <name>` line runs once at
 /// boot; a `daemon <name>` line is also supervised (restarted when it dies).
+// Settings > Startup asks os_service_enabled for every row every frame: the list is
+// read from storage once and kept (write_entries refreshes it), so a frame never
+// waits on the disk -- e.g. behind a background task's long lingfs write.
+static mut ENTRIES: Option<Vec<(String, bool)>> = None;
+
 fn read_entries() -> Vec<(String, bool)> {
     if !crate::fs::lingfs::is_mounted() {
         return Vec::new();
     }
+    if let Some(e) = unsafe { (*(&raw const ENTRIES)).as_ref() } {
+        return e.clone();
+    }
+    let e = read_entries_disk();
+    unsafe { *(&raw mut ENTRIES) = Some(e.clone()) };
+    e
+}
+
+fn read_entries_disk() -> Vec<(String, bool)> {
     let mut buf = [0u8; 2048];
     match crate::fs::lingfs::read_file_all(STARTUP_PATH, &mut buf) {
         Ok(Some(n)) => core::str::from_utf8(&buf[..n])
@@ -61,6 +75,7 @@ fn write_entries(list: &[(String, bool)]) -> bool {
         text.push('\n');
     }
     invalidate_daemons();
+    unsafe { *(&raw mut ENTRIES) = Some(list.to_vec()) };
     crate::fs::lingfs::write_file_any(STARTUP_PATH, text.as_bytes()).is_ok()
 }
 
@@ -71,6 +86,9 @@ fn read_list() -> Vec<String> {
 
 /// Is this service marked a daemon (supervised)?
 pub fn is_daemon(name: &str) -> bool {
+    if name == crate::lingsched::SERVICE {
+        return true; // kernel-side, ticked from here: always supervised
+    }
     read_entries().iter().any(|(s, d)| s == name && *d)
 }
 
@@ -96,10 +114,11 @@ fn daemon_names() -> Vec<String> {
 /// Every service that can be switched on: the SSH server, then each program
 /// in the image.
 pub fn available() -> Vec<String> {
-    let mut v = alloc::vec![String::from("ssh")];
+    // LingScheduler (lingsched/): LingCal's automations + reminders, on by default
+    let mut v = alloc::vec![String::from("ssh"), String::from(crate::lingsched::SERVICE)];
     for n in crate::app_names() {
-        if n.starts_with("iso_") {
-            continue; // an app's isolate, started by the app
+        if n.starts_with("iso_") || n == "lingcal" {
+            continue; // an app's isolate, started by the app (LingCal's runs as lingsched)
         }
         v.push(String::from(n));
     }
@@ -110,6 +129,9 @@ pub fn enabled(name: &str) -> bool {
     if name == "ssh" {
         return ssh_at_boot();
     }
+    if name == crate::lingsched::SERVICE {
+        return crate::lingsched::enabled();
+    }
     read_list().iter().any(|s| s == name)
 }
 
@@ -117,6 +139,9 @@ pub fn enabled(name: &str) -> bool {
 pub fn running(name: &str) -> bool {
     if name == "ssh" {
         return crate::drivers::sshd::enabled();
+    }
+    if name == crate::lingsched::SERVICE {
+        return crate::lingsched::running();
     }
     crate::coro::running(name, "system")
 }
@@ -128,6 +153,9 @@ pub fn set(name: &str, on: bool) -> bool {
         set_ssh_at_boot(on);
         crate::drivers::sshd::set_enabled(on);
         return true;
+    }
+    if name == crate::lingsched::SERVICE {
+        return crate::lingsched::set_enabled(on);
     }
     if crate::app_named(name.as_bytes()).is_none() {
         return false;
@@ -151,6 +179,10 @@ pub fn set_daemon(name: &str, daemon: bool) -> bool {
     if name == "ssh" {
         // sshd supervises its own listener; "daemon" is moot, just keep it on.
         return set("ssh", true);
+    }
+    if name == crate::lingsched::SERVICE {
+        let _ = daemon;
+        return crate::lingsched::set_enabled(true);
     }
     if crate::app_named(name.as_bytes()).is_none() {
         return false;
@@ -185,6 +217,11 @@ pub fn tick() {
     }
     unsafe { LAST_TICK_MS = now };
     crate::drivers::netstack::lease_tick(now);
+    // the boot's time-server ask failed (link still coming up, DNS slow): keep asking --
+    // the fallback, a PC's CMOS clock, can be hours off and break two-factor codes
+    crate::clock::retry_sync();
+    // LingScheduler: due automations, calendar reminders, toasts (in-memory, no storage)
+    crate::lingsched::tick(now);
     for name in daemon_names() {
         if name == "ssh" || running(&name) {
             continue;
@@ -231,9 +268,25 @@ pub fn boot_once() {
         if BOOTED {
             return;
         }
+    }
+    // encrypted drives still locked: their programs and data are not there yet,
+    // so services start at the first sign-in that unlocks them (SSH runs anyway)
+    #[cfg(target_arch = "x86_64")]
+    if crate::diskcrypt::services_must_wait() {
+        return;
+    }
+    unsafe {
         BOOTED = true;
         LAST_ACTIVE_MS = crate::arch::timer::now_ms();
     }
+    // LingScheduler's builtins + armed jobs (it checks its own on/off switch)
+    crate::lingsched::boot();
+    // LingDiffusion's server, when it was left on (its switch is the app's Settings / `diffusion serve`)
+    #[cfg(target_arch = "x86_64")]
+    crate::drivers::diffusion_host::boot();
+    // the NVIDIA compute runtime, when `gpu auto boot` is set (drivers/nvcu.rs)
+    #[cfg(target_arch = "x86_64")]
+    crate::drivers::nvcu::boot();
     for name in read_list() {
         if !running(&name) {
             start(&name);

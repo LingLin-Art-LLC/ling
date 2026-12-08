@@ -1,7 +1,7 @@
 //! Slab heap allocator with a real, working `free` — what `alloc.rs`'s bump
 //! arena never had. Small requests (up to 2040 bytes of usable space) are
 //! served from one of eight fixed size-class slabs, each backed by 4KiB
-//! frames from [`super::frame`] and threaded into a free list the same
+//! frames from [`super::frame`], each page with a free list threaded the same
 //! intrusive way `frame`'s buddy free lists are (a freed slot's own first 8
 //! bytes hold the next-free pointer — no separate bookkeeping structure,
 //! no extra memory). Larger requests go straight to the frame allocator.
@@ -28,7 +28,47 @@ const FRAME_SIZE: usize = 4096;
 /// overhead per object either way, shaving bits off it buys nothing).
 const LARGE_FLAG: u64 = 1 << 63;
 
-static mut FREE_HEAD: [u64; CLASS_SIZES.len()] = [0; CLASS_SIZES.len()];
+// Every slab page keeps its own free list, and a class hands out one page's slots before it goes to
+// the next page. With one list per class (as it was), each collection put some 600 000 slots back in
+// whatever order they died; after a minute of that the list jumped all over memory, every allocation
+// and every step of the next collection was a cache and TLB miss, and a page Horizon drew in 0.2 s
+// took 1.5 s and rising.
+
+/// A slab page: its first free slot (index + 1, 0 = none), its size class, whether it is on its
+/// class's list of pages with room, and the next page there (number, 0 = the end).
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct PageMeta {
+    next: u32,
+    free: u16,
+    class: u8,
+    listed: u8,
+}
+
+/// Pages with a free slot, by class (a page number, 0 = none).
+static mut ROOM: [u32; CLASS_SIZES.len()] = [0; CLASS_SIZES.len()];
+/// `PageMeta` for 512 pages (2 MiB) in a frame of its own, made when one of them is first used.
+const META_PER_FRAME: usize = FRAME_SIZE / core::mem::size_of::<PageMeta>();
+static mut META: [u64; HEAP_PAGE_LIMIT / META_PER_FRAME] = [0; HEAP_PAGE_LIMIT / META_PER_FRAME];
+
+/// The entry of a page that is (or becomes) a slab page.
+#[inline]
+unsafe fn meta(page: usize) -> *mut PageMeta {
+    (META[page / META_PER_FRAME] as *mut PageMeta).add(page % META_PER_FRAME)
+}
+
+/// A freed slot's first word holds its page's next free slot (index + 1).
+unsafe fn slot_free(addr: u64, class: usize) {
+    let page = (addr >> 12) as usize;
+    let m = meta(page);
+    write_header(addr, (*m).free as u64);
+    (*m).free = ((addr & 0xFFF) as usize / CLASS_SIZES[class]) as u16 + 1;
+    if (*m).listed == 0 {
+        (*m).listed = 1;
+        (*m).next = ROOM[class];
+        ROOM[class] = page as u32;
+    }
+}
 
 /// One bit per 4 KiB page of everything the frame allocator can hand out
 /// (8 GiB): set while the page is heap memory (a slab frame, or part of a
@@ -75,24 +115,33 @@ unsafe fn read_header(user_ptr: *mut u8) -> u64 {
     ptr::read_volatile((user_ptr as u64 - 8) as *const u64)
 }
 
-/// Pull one more frame into `class`'s free list, carving it into however
-/// many same-size slots fit — called only when that class's list is empty,
-/// so this is the sole place slab memory growth happens.
+/// One more slab page for `class`, all of its slots free, in address order -- called only when no
+/// page of the class has room, so this is the sole place slab memory growth happens.
 unsafe fn refill(class: usize) -> bool {
     let Some(frame_addr) = super::frame::alloc_frames(0) else {
         return false;
     };
-    note_pages(frame_addr, 0, true);
-    let slot_size = CLASS_SIZES[class] as u64;
-    let count = FRAME_SIZE as u64 / slot_size;
-    for i in (0..count).rev() {
-        let slot = frame_addr + i * slot_size;
-        // Slot's own body (past its future header) doubles as the free-
-        // list link while it's unused — same trick `frame.rs`'s buddy free
-        // lists use, avoiding any separate metadata array.
-        write_header(slot, FREE_HEAD[class]);
-        FREE_HEAD[class] = slot;
+    let page = (frame_addr >> 12) as usize;
+    // (page 0 would read as "none"; the limit is past what the frame allocator hands out)
+    if page == 0 || page >= HEAP_PAGE_LIMIT {
+        return false;
     }
+    if META[page / META_PER_FRAME] == 0 {
+        let Some(f) = super::frame::alloc_frames(0) else {
+            super::frame::free_frames(frame_addr, 0);
+            return false;
+        };
+        ptr::write_bytes(f as *mut u8, 0, FRAME_SIZE);
+        META[page / META_PER_FRAME] = f;
+    }
+    note_pages(frame_addr, 0, true);
+    let size = CLASS_SIZES[class];
+    let count = FRAME_SIZE / size;
+    for i in 0..count {
+        write_header(frame_addr + (i * size) as u64, if i + 1 < count { i as u64 + 2 } else { 0 });
+    }
+    *meta(page) = PageMeta { next: ROOM[class], free: 1, class: class as u8, listed: 1 };
+    ROOM[class] = page as u32;
     true
 }
 
@@ -106,11 +155,18 @@ pub fn alloc(size: usize) -> *mut u8 {
     let needed = size + 8;
     unsafe {
         if let Some(class) = class_for(needed) {
-            if FREE_HEAD[class] == 0 && !refill(class) {
+            if ROOM[class] == 0 && !refill(class) {
                 return ptr::null_mut();
             }
-            let addr = FREE_HEAD[class];
-            FREE_HEAD[class] = ptr::read_volatile(addr as *const u64);
+            let page = ROOM[class] as usize;
+            let m = meta(page);
+            let addr = ((page as u64) << 12) + ((*m).free as u64 - 1) * CLASS_SIZES[class] as u64;
+            (*m).free = ptr::read_volatile(addr as *const u64) as u16;
+            if (*m).free == 0 {
+                // full: off the list until one of its slots is freed
+                ROOM[class] = (*m).next;
+                (*m).listed = 0;
+            }
             write_header(addr, class as u64);
             return (addr + 8) as *mut u8;
         }
@@ -183,10 +239,18 @@ pub struct KernelHeap;
 
 unsafe impl GlobalAlloc for KernelHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // a worker core's background job (video decoding) has its own arena
+        if super::aparena::routes_here() {
+            return super::aparena::alloc(layout.size(), layout.align());
+        }
         let _guard = super::IrqLock::acquire();
         galloc(layout)
     }
     unsafe fn dealloc(&self, user_ptr: *mut u8, layout: Layout) {
+        if super::aparena::contains(user_ptr) {
+            let _guard = super::IrqLock::acquire();
+            return super::aparena::free(user_ptr);
+        }
         let _guard = super::IrqLock::acquire();
         gdealloc(user_ptr, layout)
     }
@@ -206,9 +270,7 @@ pub fn free(user_ptr: *mut u8) {
             note_pages(addr, (header & !LARGE_FLAG) as usize, false);
             super::frame::free_frames(addr, (header & !LARGE_FLAG) as usize);
         } else {
-            let class = header as usize;
-            write_header(addr, FREE_HEAD[class]);
-            FREE_HEAD[class] = addr;
+            slot_free(addr, header as usize);
         }
     }
 }

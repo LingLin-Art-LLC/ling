@@ -20,6 +20,10 @@ pub enum Device {
     /// "LingOS Data" partition; the disk installer's new ESP while it checks it).
     #[cfg(target_arch = "x86_64")]
     Disk(crate::fs::disks::DiskId),
+    /// x86: an encrypted data drive, unlocked (diskcrypt drive index;
+    /// sectors are region-relative, the volume starts at 0).
+    #[cfg(target_arch = "x86_64")]
+    Crypt(u8),
 }
 
 struct DevIo(Device);
@@ -44,6 +48,8 @@ impl Disk for DevIo {
             },
             #[cfg(target_arch = "x86_64")]
             Device::Disk(id) => crate::fs::disks::read(id, lba as u64, buf),
+            #[cfg(target_arch = "x86_64")]
+            Device::Crypt(i) => crate::diskcrypt::media_read(i, lba, buf),
             Device::AtaSlave => {
                 #[cfg(target_arch = "x86_64")]
                 return crate::drivers::ata::read_slave(lba, buf);
@@ -83,6 +89,8 @@ impl Disk for DevIo {
             },
             #[cfg(target_arch = "x86_64")]
             Device::Disk(id) => crate::fs::disks::write(id, lba as u64, buf),
+            #[cfg(target_arch = "x86_64")]
+            Device::Crypt(i) => crate::diskcrypt::media_write(i, lba, buf),
             Device::AtaSlave => {
                 #[cfg(target_arch = "x86_64")]
                 return crate::drivers::ata::write_slave(lba, buf);
@@ -464,8 +472,11 @@ pub fn status() -> String {
 /// IDE/SATA disk) becomes media/disk1 at boot.
 #[cfg(target_arch = "x86_64")]
 pub fn probe_x86() {
-    if crate::drivers::ata::slave_sectors().is_some() {
-        let _ = mount(Device::AtaSlave, "disk1");
+    if let Some(n) = crate::drivers::ata::slave_sectors() {
+        // an encrypted disk is mounted through its volume once someone signs in
+        if !crate::diskcrypt::claim_media(crate::diskcrypt::Backing::AtaSlave, 0, n as u64, "disk1", "disk1") {
+            let _ = mount(Device::AtaSlave, "disk1");
+        }
     }
     // an installed system (`install-disk`): its "LingOS Data" partition
     mount_data();
@@ -477,15 +488,20 @@ pub fn mount_data() {
     if has("data") {
         return;
     }
-    if let Some((id, first, _)) = crate::fs::blockdev::data_partition() {
-        if mount_part(Device::Disk(id), "data", first as u32).is_err() {
+    if let Some((id, first, count)) = crate::fs::blockdev::data_partition() {
+        if crate::diskcrypt::claim_media(crate::diskcrypt::Backing::Disk(id), first, count, "data", "data") {
+            // encrypted: media/data appears after sign-in
+        } else if mount_part(Device::Disk(id), "data", first as u32).is_err() {
             crate::console_write(b"media: the LingOS Data partition has no FAT or exFAT volume\n");
         }
     }
     // Data partitions on the other disks: media/lingdata, media/lingdata2, ...
-    for (k, (id, first, _)) in crate::fs::blockdev::extra_data_partitions().into_iter().enumerate() {
+    for (k, (id, first, count)) in crate::fs::blockdev::extra_data_partitions().into_iter().enumerate() {
         let name = if k == 0 { String::from("lingdata") } else { format!("lingdata{}", k + 1) };
         if has(&name) {
+            continue;
+        }
+        if crate::diskcrypt::claim_media(crate::diskcrypt::Backing::Disk(id), first, count, &name, &name) {
             continue;
         }
         // mount_part unmounts the device first: only mount a disk not mounted yet
@@ -583,5 +599,45 @@ impl MediaRange {
         }
         let mut io = DevIo(self.dev);
         self.f.read_at(&mut io, offset, buf).is_ok()
+    }
+}
+
+// ── Properties, drive list, fragmentation (fsx.rs) ──────────────────────────
+
+/// `path`'s directory-entry facts (attributes, create / modify / access times).
+pub fn entry_meta(path: &str) -> Option<fat::EntryMeta> {
+    with(path, |v, io, rest| match v {
+        Vol::Fat(f) => f.entry_meta(io, rest).ok().flatten(),
+        Vol::Ex(e) => e.entry_meta(io, rest).ok().flatten(),
+    })
+    .flatten()
+}
+
+/// The volume mounted as `media/<name>`: (label, file system, cluster bytes).
+pub fn vol_info(name: &str) -> Option<(String, &'static str, u64)> {
+    let m = mounts().iter().find(|m| m.name == name)?;
+    let unit = match &m.vol {
+        Vol::Fat(f) => f.unit_bytes(),
+        Vol::Ex(e) => e.unit_bytes(),
+    };
+    let label = if m.vol.label().is_empty() { m.name.clone() } else { String::from(m.vol.label()) };
+    Some((label, m.vol.kind(), unit))
+}
+
+/// How many pieces a file's data is in on its volume (1 = contiguous), None if it can't be opened.
+pub fn pieces(path: &str) -> Option<usize> {
+    with(path, |v, io, rest| v.open_range(io, rest).ok().map(|r| r.pieces())).flatten()
+}
+
+/// Push everything written on the volume holding `path` to the medium (a SATA cache flush;
+/// NVMe writes are FUA already, the other devices have no cache to flush).
+pub fn flush(path: &str) -> bool {
+    let Some((i, _)) = split(path) else { return false };
+    match mounts()[i].dev {
+        #[cfg(target_arch = "x86_64")]
+        Device::Disk(id) => crate::fs::disks::flush(id).is_ok(),
+        #[cfg(target_arch = "x86_64")]
+        Device::Crypt(i) => crate::diskcrypt::media_flush(i),
+        _ => true,
     }
 }

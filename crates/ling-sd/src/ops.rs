@@ -30,6 +30,19 @@ pub fn set_block_alloc(a: BlockAlloc, f: BlockFree) {
 
 const HEAP_BLOCK: usize = (64 << 20) - (64 << 10);
 
+static F32_WEIGHTS: AtomicBool = AtomicBool::new(false);
+
+/// Keep the GEMM weights in RAM as f32, already in panels (twice the f16 size: about 4 GB for SD 1.5, against 2), instead of
+/// widening each layer's panels right before it runs -- that widening pass was about an eighth of a step. Set before
+/// `Model::load`; for machines with the RAM to spare (LingOS turns it on when the RAM above 4 GiB holds it with room left).
+pub fn set_f32_weights(on: bool) {
+    F32_WEIGHTS.store(on, Relaxed);
+}
+
+pub fn f32_weights() -> bool {
+    F32_WEIGHTS.load(Relaxed)
+}
+
 fn heap_block(min: usize) -> Option<(*mut u8, usize)> {
     let size = min.max(HEAP_BLOCK);
     let lay = core::alloc::Layout::from_size_align(size, 64).ok()?;
@@ -63,14 +76,14 @@ impl Arena {
     pub fn new() -> Arena {
         Arena { blocks: Vec::new(), bytes: 0 }
     }
-    pub fn alloc16(&mut self, n: usize) -> Result<W16, Error> {
-        let need = (n * 2 + 63) & !63;
+    fn alloc_bytes(&mut self, bytes: usize) -> Result<*mut u8, Error> {
+        let need = (bytes + 63) & !63;
         for b in self.blocks.iter_mut() {
             if b.2 - b.1 >= need {
-                let p = unsafe { b.0.add(b.1) } as *mut u16;
+                let p = unsafe { b.0.add(b.1) };
                 b.1 += need;
                 self.bytes += need;
-                return Ok(W16 { ptr: p, len: n });
+                return Ok(p);
             }
         }
         let (a, _) = hooks();
@@ -79,7 +92,13 @@ impl Arena {
         };
         self.blocks.push((p, need, cap));
         self.bytes += need;
-        Ok(W16 { ptr: p as *mut u16, len: n })
+        Ok(p)
+    }
+    pub fn alloc16(&mut self, n: usize) -> Result<W16, Error> {
+        Ok(W16 { ptr: self.alloc_bytes(n * 2)? as *mut u16, len: n })
+    }
+    pub fn alloc32(&mut self, n: usize) -> Result<W32, Error> {
+        Ok(W32 { ptr: self.alloc_bytes(n * 4)? as *mut f32, len: n })
     }
     pub fn reserved(&self) -> usize {
         self.blocks.iter().map(|b| b.2).sum()
@@ -90,6 +109,8 @@ impl Drop for Arena {
     fn drop(&mut self) {
         let (_, f) = hooks();
         for b in self.blocks.drain(..) {
+            // their GPU copies (gpu.rs) go with them
+            crate::gpu::forget_range(b.0 as usize, b.2);
             f(b.0, b.2);
         }
     }
@@ -112,12 +133,58 @@ impl W16 {
     }
 }
 
+/// Weights already widened to f32 (see [`set_f32_weights`]); a null pointer when they are held as f16.
+#[derive(Clone, Copy)]
+pub struct W32 {
+    pub ptr: *mut f32,
+    pub len: usize,
+}
+unsafe impl Send for W32 {}
+unsafe impl Sync for W32 {}
+
+impl W32 {
+    pub const NONE: W32 = W32 { ptr: core::ptr::null_mut(), len: 0 };
+    pub fn slice_mut(&mut self) -> &mut [f32] {
+        unsafe { core::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+/// The panels of a layer as f16 (`h`) or, with [`set_f32_weights`], as f32 (`f`; `h` is then empty).
+pub struct Wts {
+    pub h: W16,
+    pub f: W32,
+}
+
+impl Wts {
+    fn new(arena: &mut Arena, n: usize) -> Result<Wts, Error> {
+        if F32_WEIGHTS.load(Relaxed) {
+            let mut f = arena.alloc32(n)?;
+            f.slice_mut().fill(0.0);
+            Ok(Wts { h: W16 { ptr: core::ptr::null_mut(), len: 0 }, f })
+        } else {
+            let mut h = arena.alloc16(n)?;
+            h.slice_mut().fill(0);
+            Ok(Wts { h, f: W32::NONE })
+        }
+    }
+    #[inline(always)]
+    fn put(&mut self, i: usize, v: u16) {
+        unsafe {
+            if self.f.ptr.is_null() {
+                *self.h.ptr.add(i) = v;
+            } else {
+                *self.f.ptr.add(i) = crate::f16::to_f32(v);
+            }
+        }
+    }
+}
+
 /// `y = x W^T + b`, W stored as panels: `[npan][k][16]`.
 pub struct Lin {
     pub k: usize,
     pub n: usize,
     pub npan: usize,
-    pub w: W16,
+    pub w: Wts,
     /// padded to npan * 16
     pub bias: Option<Vec<f32>>,
 }
@@ -127,7 +194,7 @@ pub struct Conv {
     pub cin: usize,
     pub n: usize,
     pub npan: usize,
-    pub w: W16,
+    pub w: Wts,
     pub bias: Vec<f32>,
 }
 
@@ -224,9 +291,7 @@ impl Loader<'_> {
         }
         let (n, k) = (info.shape[0], info.shape[1]);
         let npan = n.div_ceil(16);
-        let mut w = self.arena.alloc16(npan * k * 16)?;
-        let dst = w.slice_mut();
-        dst.fill(0);
+        let mut w = Wts::new(self.arena, npan * k * 16)?;
         let rows_per = (READ_CHUNK / (k * 2)).max(16) / 16 * 16;
         let mut buf = Vec::new();
         let mut r0 = 0;
@@ -238,7 +303,7 @@ impl Loader<'_> {
                 let src = &buf[(r - r0) * k..(r - r0 + 1) * k];
                 let base_i = p * k * 16 + j;
                 for (kk, &v) in src.iter().enumerate() {
-                    dst[base_i + kk * 16] = v;
+                    w.put(base_i + kk * 16, v);
                 }
             }
             r0 = r1;
@@ -256,9 +321,7 @@ impl Loader<'_> {
         }
         let (n, cin) = (info.shape[0], info.shape[1]);
         let npan = n.div_ceil(16);
-        let mut w = self.arena.alloc16(9 * npan * cin * 16)?;
-        let dst = w.slice_mut();
-        dst.fill(0);
+        let mut w = Wts::new(self.arena, 9 * npan * cin * 16)?;
         let row = cin * 9;
         let rows_per = (READ_CHUNK / (row * 2)).max(16) / 16 * 16;
         let mut buf = Vec::new();
@@ -271,7 +334,7 @@ impl Loader<'_> {
                 let src = &buf[(r - r0) * row..(r - r0 + 1) * row];
                 for ci in 0..cin {
                     for t in 0..9 {
-                        dst[((t * npan + p) * cin + ci) * 16 + j] = src[ci * 9 + t];
+                        w.put(((t * npan + p) * cin + ci) * 16 + j, src[ci * 9 + t]);
                     }
                 }
             }
@@ -313,6 +376,15 @@ impl Loader<'_> {
 /// f32 floats per weight-buffer piece: one tap of the biggest SD 1.5 convolution (2560 x 1280) and a bit.
 const WSEG: usize = 3_300_000;
 
+/// Bytes of widened copies kept (see `Eng::wide`): the SD 1.5 UNet's 64x64 and 32x32 layers and the VAE's need about 600 MB.
+static WIDE_BUDGET: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(768 << 20);
+
+/// How much RAM the engine may keep for widened (f32) copies of its many-token layers (default 768 MB; 0 = widen every time).
+/// The copies come from the weight blocks (`set_block_alloc`) and stay until the model is dropped.
+pub fn set_wide_budget(bytes: usize) {
+    WIDE_BUDGET.store(bytes, Relaxed);
+}
+
 static GELU_TANH: AtomicBool = AtomicBool::new(false);
 
 /// Use the tanh approximation of GELU (what candle's `gelu()` computes) instead of the exact erf form (PyTorch's, the WebUI's).
@@ -321,25 +393,49 @@ pub fn set_gelu_tanh(on: bool) {
     GELU_TANH.store(on, Relaxed);
 }
 
-/// The f32 copy of the panels a layer is using now.
+pub fn gelu_tanh() -> bool {
+    GELU_TANH.load(Relaxed)
+}
+
+/// The panels a layer is using now: an f32 copy in the weight buffers (or the f32 weights themselves), or -- `h` not null --
+/// the f16 weights in place, for the AVX2 / AVX-512 kernels to widen in registers.
 #[derive(Clone, Copy)]
 pub struct Panels {
     segs: [*const f32; 16],
     pps: usize,
     pe: usize,
+    h: *const u16,
 }
 unsafe impl Sync for Panels {}
 unsafe impl Send for Panels {}
 
 impl Panels {
+    /// Panel `p` (f32, or f16 when [`Panels::half`]; the GEMM is told which).
     #[inline(always)]
     pub fn get(&self, p: usize) -> *const f32 {
-        unsafe { self.segs[p / self.pps].add((p % self.pps) * self.pe) }
+        unsafe {
+            if !self.h.is_null() {
+                return self.h.add(p * self.pe) as *const f32;
+            }
+            self.segs[p / self.pps].add((p % self.pps) * self.pe)
+        }
+    }
+    #[inline(always)]
+    pub fn half(&self) -> bool {
+        !self.h.is_null()
     }
 }
 
+/// Layers with fewer tokens than this read their f16 weights straight from RAM (AVX2 / AVX-512): each weight serves few tokens
+/// there, so reading 2 bytes instead of 4 matters more than the widening instructions; layers with more tokens (64x64, 32x32)
+/// widen their (small) weights once into the buffers, where the f32 kernel is a little faster.
+const HALF_BELOW_TOKENS: usize = 512;
+
 pub struct Eng {
     wseg: Vec<Vec<f32>>,
+    /// widened (f32) copies of the layers that run on many tokens, by their f16 weights' address; kept for the model's life
+    wide: alloc::collections::BTreeMap<usize, W32>,
+    wide_arena: Arena,
     scratch: Vec<Vec<f32>>,
     slots: Slots,
     part: Vec<f64>,
@@ -388,13 +484,15 @@ pub struct In<'a> {
 impl Eng {
     pub fn new() -> Eng {
         kern::init_lut();
-        Eng { wseg: Vec::new(), scratch: Vec::new(), slots: Slots::new(), part: Vec::new() }
+        Eng { wseg: Vec::new(), wide: alloc::collections::BTreeMap::new(), wide_arena: Arena::new(), scratch: Vec::new(), slots: Slots::new(), part: Vec::new() }
     }
 
     /// Drop the big buffers (between generations, to give the RAM back).
     pub fn trim(&mut self) {
         self.wseg = Vec::new();
         self.scratch = Vec::new();
+        crate::act::pool_trim();
+        crate::gpu::trim();
     }
 
     fn ensure_scratch(&mut self, floats: usize) {
@@ -414,7 +512,32 @@ impl Eng {
     }
 
     /// Widen `npanels` panels of `pe` f16 each (contiguous at `w`) into the weight buffers.
-    pub fn panels(&mut self, w: &W16, pe: usize, npanels: usize) -> Panels {
+    pub fn panels(&mut self, wts: &Wts, pe: usize, npanels: usize, tokens: usize) -> Panels {
+        let mut segs = [core::ptr::null::<f32>(); 16];
+        if !wts.f.ptr.is_null() {
+            // kept as f32 already: the panels are used in place
+            segs[0] = wts.f.ptr;
+            return Panels { segs, pps: npanels.max(1), pe, h: core::ptr::null() };
+        }
+        if tokens < HALF_BELOW_TOKENS && kern::avx2() {
+            return Panels { segs, pps: npanels.max(1), pe, h: wts.h.ptr };
+        }
+        // a layer with many tokens: its widened copy is kept (they are the small layers: 64x64 and 32x32 take ~350 MB as f32)
+        let key = wts.h.ptr as usize;
+        if let Some(w) = self.wide.get(&key) {
+            segs[0] = w.ptr;
+            return Panels { segs, pps: npanels.max(1), pe, h: core::ptr::null() };
+        }
+        if self.wide_arena.bytes + npanels * pe * 4 <= WIDE_BUDGET.load(Relaxed) {
+            if let Ok(w) = self.wide_arena.alloc32(npanels * pe) {
+                segs[0] = w.ptr;
+                let pan = Panels { segs, pps: npanels.max(1), pe, h: core::ptr::null() };
+                self.widen(&wts.h, pan, pe, npanels);
+                self.wide.insert(key, w);
+                return pan;
+            }
+        }
+        let w = &wts.h;
         assert!(pe <= WSEG, "a weight panel bigger than the buffer");
         let pps = WSEG / pe;
         let nseg = npanels.div_ceil(pps);
@@ -422,11 +545,18 @@ impl Eng {
         while self.wseg.len() < nseg {
             self.wseg.push(alloc::vec![0f32; WSEG]);
         }
-        let mut segs = [core::ptr::null::<f32>(); 16];
         for (i, s) in self.wseg.iter().enumerate().take(16) {
             segs[i] = s.as_ptr();
         }
-        let pan = Panels { segs, pps, pe };
+        let pan = Panels { segs, pps, pe, h: core::ptr::null() };
+        let w = *w;
+        self.widen(&w, pan, pe, npanels);
+        pan
+    }
+
+    /// f16 panels -> the f32 ones `pan` points at, over the cores.
+    fn widen(&mut self, w: &W16, pan: Panels, pe: usize, npanels: usize) {
+        let t0 = kern::now_ns();
         let per_job = (32768 / pe).max(1);
         let jobs = npanels.div_ceil(per_job);
         let src = P(w.ptr);
@@ -437,16 +567,25 @@ impl Eng {
                 unsafe { kern::cvt_f16(src.get().add(p * pe), pan.get(p) as *mut f32, pe) };
             }
         });
-        pan
+        kern::prof_add(kern::PROF_WIDEN, t0);
     }
 
     // ── normalization ────────────────────────────────────────────────────────
 
     /// Group norm statistics folded with gamma / beta into a per-channel affine.
     pub fn gn_affine(&mut self, x: &Act, n: &Norm, groups: usize, eps: f32) -> Aff {
+        let t0 = kern::now_ns();
         let c = x.c;
         let cpg = c / groups;
         let toks = x.tokens();
+        if crate::gpu::active() {
+            if let Some(st) = crate::gpu::gn_stats(x, groups) {
+                let r = aff_from(&st, n, cpg, (toks * cpg) as f64, eps);
+                kern::prof_add(kern::PROF_NORM, t0);
+                return r;
+            }
+        }
+        x.host();
         let per = 256usize;
         let jobs = toks.div_ceil(per);
         self.part.clear();
@@ -489,12 +628,22 @@ impl Eng {
                 sh[ch] = (n.b[ch] as f64 - mean * a) as f32;
             }
         }
+        kern::prof_add(kern::PROF_NORM, t0);
         Aff { sc, sh }
     }
 
     /// `silu?(x * sc + sh)` as a new activation.
     pub fn apply(&mut self, x: &Act, a: &Aff, silu: bool) -> Act {
-        let out = Act::new(x.h, x.w, x.c);
+        let t0 = kern::now_ns();
+        if crate::gpu::active() {
+            let out = Act::on_gpu_later(x.h, x.w, x.c);
+            if crate::gpu::affine(x, &a.sc, &a.sh, silu, &out) {
+                kern::prof_add(kern::PROF_NORM, t0);
+                return out;
+            }
+        }
+        x.host();
+        let out = Act::new_uninit(x.h, x.w, x.c);
         let c = x.c;
         let toks = x.tokens();
         let per = 64usize;
@@ -510,11 +659,21 @@ impl Eng {
                 }
             }
         });
+        kern::prof_add(kern::PROF_NORM, t0);
         out
     }
 
     pub fn layer_norm(&mut self, x: &Act, n: &Norm, eps: f32) -> Act {
-        let out = Act::new(x.h, x.w, x.c);
+        let t0 = kern::now_ns();
+        if crate::gpu::active() {
+            let out = Act::on_gpu_later(x.h, x.w, x.c);
+            if crate::gpu::layer_norm(x, &n.g, &n.b, eps, &out) {
+                kern::prof_add(kern::PROF_NORM, t0);
+                return out;
+            }
+        }
+        x.host();
+        let out = Act::new_uninit(x.h, x.w, x.c);
         let c = x.c;
         let toks = x.tokens();
         let per = 16usize;
@@ -522,14 +681,19 @@ impl Eng {
             for t in j * per..((j + 1) * per).min(toks) {
                 let s = unsafe { core::slice::from_raw_parts(x.px(t), c) };
                 let d = unsafe { core::slice::from_raw_parts_mut(out.px(t), c) };
-                let mean = s.iter().sum::<f32>() / c as f32;
-                let var = s.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / c as f32;
+                // two passes (mean, then the squared deviations), each over 16 partial sums so they vectorize
+                let mean = kern::vsum(s) / c as f32;
+                for i in 0..c {
+                    d[i] = s[i] - mean;
+                }
+                let var = kern::vsum2(d).1 / c as f32;
                 let r = 1.0 / libm::sqrtf(var + eps);
                 for i in 0..c {
-                    d[i] = (s[i] - mean) * r * n.g[i] + n.b[i];
+                    d[i] = d[i] * r * n.g[i] + n.b[i];
                 }
             }
         });
+        kern::prof_add(kern::PROF_NORM, t0);
         out
     }
 
@@ -539,85 +703,119 @@ impl Eng {
     pub fn linear(&mut self, l: &Lin, x: &Act, residual: Option<Act>) -> Act {
         assert_eq!(x.c, l.k, "linear: input width");
         let acc = residual.is_some();
-        let out = residual.unwrap_or_else(|| Act::new(x.h, x.w, l.n));
+        let gpu = crate::gpu::active();
+        let mut out = residual.unwrap_or_else(|| if gpu { Act::on_gpu_later(x.h, x.w, l.n) } else { Act::new_uninit(x.h, x.w, l.n) });
         assert_eq!(out.c, l.n, "linear: residual width");
-        let pan = self.panels(&l.w, l.k * 16, l.npan);
+        if gpu {
+            let t0 = kern::now_ns();
+            if crate::gpu::linear(l, x, &out, acc) {
+                kern::prof_add(kern::PROF_LINEAR, t0);
+                return out;
+            }
+        }
+        x.host();
+        out.host_mut();
+        let pan = self.panels(&l.w, l.k * 16, l.npan, x.tokens());
+        let t0 = kern::now_ns();
         let toks = x.tokens();
-        const MB: usize = 32;
-        let pg = if toks <= 4 { 1 } else { 8 };
-        let mblocks = toks.div_ceil(MB);
-        let pgroups = l.npan.div_ceil(pg);
-        let bias = l.bias.as_ref().map(|b| P(b.as_ptr() as *mut f32));
         let (k, n, npan) = (l.k, l.n, l.npan);
+        // jobs: token blocks x pairs of panels. A job's panels are read from memory once and stay in L2 (K-blocked) while its
+        // token block streams past them in strips of mr() rows; blocks shrink only when there would be too few jobs for the cores.
+        let mr = kern::mr();
+        let pg = 8.min(npan);
+        let pgroups = npan.div_ceil(pg);
+        let want = kern::cores() * 4;
+        let mut mb = (16 * mr).min(toks.max(1));
+        while mb > mr && toks.div_ceil(mb) * pgroups < want {
+            mb = (mb / 2).max(mr);
+        }
+        let mblocks = toks.div_ceil(mb);
+        let bias = P(l.bias.as_ref().map(|b| b.as_ptr() as *mut f32).unwrap_or(core::ptr::null_mut()));
+        let outr = &out;
         run_jobs(mblocks * pgroups, &|j: usize| {
-            let (mb, g) = (j / pgroups, j % pgroups);
-            let (t0, t1) = (mb * MB, ((mb + 1) * MB).min(toks));
-            for p in g * pg..((g + 1) * pg).min(npan) {
-                let ncols = (n - p * 16).min(16);
-                let b = pan.get(p);
-                let bp = bias.map(|b| unsafe { b.get().add(p * 16) as *const f32 }).unwrap_or(core::ptr::null());
-                let mut t = t0;
-                while t < t1 {
-                    let rows = (t1 - t).min(4);
-                    let mut a = [core::ptr::null::<f32>(); 4];
-                    let mut c = [core::ptr::null_mut::<f32>(); 4];
-                    for r in 0..rows {
-                        a[r] = x.px(t + r);
-                        c[r] = unsafe { out.px(t + r).add(p * 16) };
-                    }
-                    unsafe { kern::tile(k, &a, rows, b, &c, ncols, acc, bp) };
-                    t += rows;
-                }
+            let (bi, g) = (j / pgroups, j % pgroups);
+            let (t0, t1) = (bi * mb, ((bi + 1) * mb).min(toks));
+            let (p0, p1) = (g * pg, ((g + 1) * pg).min(npan));
+            unsafe {
+                kern::gemm_job(k, t1 - t0, &|i: usize| x.px(t0 + i) as *const f32, &|i: usize| outr.px(t0 + i), &|p: usize| pan.get(p), p0, p1, n, acc, bias.get(), pan.half());
             }
         });
+        kern::prof_add(kern::PROF_LINEAR, t0);
+        kern::trace(kern::PROF_LINEAR, toks, n, k, t0);
         out
     }
 
     /// 3x3 convolution, padding 1, stride 1 or 2. `bias` overrides the layer's own (a ResNet adds its time embedding there).
     /// With `residual`, the result is added onto it (and it is the output).
     pub fn conv3(&mut self, cv: &Conv, inp: In, stride: usize, bias: Option<&[f32]>, residual: Option<Act>) -> Act {
+        self.conv3_pad(cv, inp, stride, bias, residual, 1)
+    }
+
+    /// `conv3` with `lo` zero rows / columns of padding on the top-left (1 = torch's padding=1). The VAE encoder's downsamplers
+    /// pad only bottom / right (`F.pad(x, (0, 1, 0, 1))`, then a stride-2 conv without padding): that is `lo` = 0.
+    pub fn conv3_pad(&mut self, cv: &Conv, inp: In, stride: usize, bias: Option<&[f32]>, residual: Option<Act>, lo: usize) -> Act {
         let x = inp.x;
         assert_eq!(x.c, cv.cin, "conv: input channels");
         let up = inp.up as usize;
         let (he, we) = (x.h << up, x.w << up);
-        let (ho, wo) = ((he - 1) / stride + 1, (we - 1) / stride + 1);
+        // output size: (in + lo + hi - 3) / stride + 1 with hi = 1 (padding=1 when lo = 1, (0, 1) when lo = 0)
+        let (ho, wo) = ((he + lo - 2) / stride + 1, (we + lo - 2) / stride + 1);
         let acc = residual.is_some();
-        let out = residual.unwrap_or_else(|| Act::new(ho, wo, cv.n));
+        let gpu = crate::gpu::active();
+        let mut out = residual.unwrap_or_else(|| if gpu { Act::on_gpu_later(ho, wo, cv.n) } else { Act::new_uninit(ho, wo, cv.n) });
         assert!(out.h == ho && out.w == wo && out.c == cv.n, "conv: residual shape");
+        if gpu {
+            let t0 = kern::now_ns();
+            if crate::gpu::conv3(cv, &inp, stride, lo, bias.unwrap_or(&cv.bias), &out, acc) {
+                kern::prof_add(kern::PROF_CONV, t0);
+                return out;
+            }
+        }
+        x.host();
+        out.host_mut();
         let cin = cv.cin;
-        let pan = self.panels(&cv.w, cin * 16, 9 * cv.npan);
+        let pan = self.panels(&cv.w, cin * 16, 9 * cv.npan, ho * wo);
+        let t0 = kern::now_ns();
+        // jobs: blocks of whole output rows (at least ~64 pixels, so each weight panel serves several strips -- at 8x8 that is the
+        // whole image) x groups of panel pairs, enough of them to keep every core busy
+        let rb = 64usize.div_ceil(wo).clamp(1, ho);
+        let nrb = ho.div_ceil(rb);
+        let in_rows = (rb - 1) * stride + 3;
         let rowf = (we + 2) * cin;
-        self.ensure_scratch(3 * rowf);
+        self.ensure_scratch(in_rows * rowf);
         let scratch = self.scratch_ptrs();
         let slots = &self.slots;
         let bias_v: &[f32] = bias.unwrap_or(&cv.bias);
         let bias_p = P(bias_v.as_ptr() as *mut f32);
         let (npan, n) = (cv.npan, cv.n);
-        // jobs: output rows x panel groups, enough of them to keep every core busy
+        let np = kern::np_max();
         let want = kern::cores() * 3;
-        let ngroups = want.div_ceil(ho).clamp(1, npan);
-        let pg = npan.div_ceil(ngroups);
+        let ngroups = want.div_ceil(nrb).clamp(1, npan.div_ceil(np));
+        let pg = npan.div_ceil(ngroups).div_ceil(np) * np;
         let ngroups = npan.div_ceil(pg);
         let aff = inp.aff.map(|a| (P(a.sc.as_ptr() as *mut f32), P(a.sh.as_ptr() as *mut f32)));
         let silu = inp.silu;
-        run_jobs(ho * ngroups, &|j: usize| {
-            let (yo, g) = (j / ngroups, j % ngroups);
+        let outr = &out;
+        run_jobs(nrb * ngroups, &|j: usize| {
+            let (bi, g) = (j / ngroups, j % ngroups);
+            let (y0, y1) = (bi * rb, ((bi + 1) * rb).min(ho));
             let slot = slots.claim();
             let buf = scratch[slot].get();
-            // the three padded input rows
-            for ky in 0..3 {
-                let r = unsafe { core::slice::from_raw_parts_mut(buf.add(ky * rowf), rowf) };
-                let yi = (yo * stride + ky) as isize - 1;
+            // the padded input rows the block reads: buffer row i is input row y0 * stride + i - 1
+            let used = (y1 - y0 - 1) * stride + 3;
+            for i in 0..used {
+                let r = unsafe { core::slice::from_raw_parts_mut(buf.add(i * rowf), rowf) };
+                let yi = (y0 * stride + i) as isize - lo as isize;
                 if yi < 0 || yi >= he as isize {
                     r.fill(0.0);
                     continue;
                 }
-                r[..cin].fill(0.0);
-                r[(we + 1) * cin..].fill(0.0);
+                r[..lo * cin].fill(0.0);
+                r[(we + lo) * cin..].fill(0.0);
                 let ys = (yi as usize) >> up;
                 for xi in 0..we {
                     let s = unsafe { core::slice::from_raw_parts(x.px(ys * x.w + (xi >> up)), cin) };
-                    let d = &mut r[(xi + 1) * cin..(xi + 2) * cin];
+                    let d = &mut r[(xi + lo) * cin..(xi + lo + 1) * cin];
                     match aff {
                         Some((sc, sh)) => {
                             let (sc, sh) = unsafe { (core::slice::from_raw_parts(sc.get(), cin), core::slice::from_raw_parts(sh.get(), cin)) };
@@ -632,30 +830,21 @@ impl Eng {
                     }
                 }
             }
-            for p in g * pg..((g + 1) * pg).min(npan) {
-                let ncols = (n - p * 16).min(16);
-                let mut xo = 0;
-                while xo < wo {
-                    let rows = (wo - xo).min(4);
-                    let mut c = [core::ptr::null_mut::<f32>(); 4];
-                    for r in 0..rows {
-                        c[r] = unsafe { out.px(yo * wo + xo + r).add(p * 16) };
-                    }
-                    for t in 0..9 {
-                        let (ky, kx) = (t / 3, t % 3);
-                        let mut a = [core::ptr::null::<f32>(); 4];
-                        for r in 0..rows {
-                            a[r] = unsafe { buf.add(ky * rowf + ((xo + r) * stride + kx) * cin) };
-                        }
-                        let first = t == 0;
-                        let bp = if first { unsafe { bias_p.get().add(p * 16) as *const f32 } } else { core::ptr::null() };
-                        unsafe { kern::tile(cin, &a, rows, pan.get(t * npan + p), &c, ncols, acc || !first, bp) };
-                    }
-                    xo += rows;
-                }
+            let pix = (y1 - y0) * wo;
+            let (p0, p1) = (g * pg, ((g + 1) * pg).min(npan));
+            // tap by tap: one tap of a panel pair (K-blocked) stays in L2 for all of the block's pixel strips
+            for t in 0..9 {
+                let (ky, kx) = (t / 3, t % 3);
+                let a = |i: usize| unsafe { buf.add(((i / wo) * stride + ky) * rowf + ((i % wo) * stride + kx) * cin) as *const f32 };
+                let c = |i: usize| outr.px((y0 + i / wo) * wo + i % wo);
+                let b = |p: usize| pan.get(t * npan + p);
+                let bias_t = if t == 0 { bias_p.get() as *const f32 } else { core::ptr::null() };
+                unsafe { kern::gemm_job(cin, pix, &a, &c, &b, p0, p1, n, acc || t > 0, bias_t, pan.half()) };
             }
             slots.release(slot);
         });
+        kern::prof_add(kern::PROF_CONV, t0);
+        kern::trace(kern::PROF_CONV, ho * wo, n, 9 * cin, t0);
         out
     }
 
@@ -663,12 +852,24 @@ impl Eng {
 
     /// softmax(q k^T / sqrt(d)) v per head; q: T x C, k / v: S x C.
     pub fn attention(&mut self, q: &Act, k: &Act, v: &Act, heads: usize, causal: bool) -> Act {
+        let t0 = kern::now_ns();
+        if crate::gpu::active() {
+            let out = Act::on_gpu_later(q.h, q.w, q.c);
+            if crate::gpu::attention(q, k, v, heads, causal, &out) {
+                kern::prof_add(kern::PROF_ATTN, t0);
+                return out;
+            }
+        }
+        q.host();
+        k.host();
+        v.host();
         let (t_n, s_n, c) = (q.tokens(), k.tokens(), q.c);
         let d = c / heads;
         let nps = s_n.div_ceil(16);
         let npd = d.div_ceil(16);
         let spad = nps * 16;
-        // K panels per head: [nps][d][16]; V panels per head: [npd][S][16]
+        let scale = 1.0 / libm::sqrtf(d as f32);
+        // K panels per head, the softmax scale folded in: [nps][d][16]; V panels per head: [npd][S][16]
         let mut kp = alloc::vec![0f32; heads * nps * d * 16];
         let mut vp = alloc::vec![0f32; heads * npd * s_n * 16];
         {
@@ -684,7 +885,7 @@ impl Eng {
                     }
                     let row = unsafe { core::slice::from_raw_parts(k.px(s).add(h * d), d) };
                     for kk in 0..d {
-                        unsafe { *base.add(kk * 16 + jj) = row[kk] };
+                        unsafe { *base.add(kk * 16 + jj) = row[kk] * scale };
                     }
                 }
             });
@@ -700,80 +901,62 @@ impl Eng {
                 }
             });
         }
-        let out = Act::new(q.h, q.w, c);
-        const QB: usize = 32;
-        self.ensure_scratch(QB * spad);
+        let out = Act::new_uninit(q.h, q.w, c);
+        // a job: one head, qb query rows (whole strips): the scores (qb x S) in its scratch, softmax, then times V. 24 rows of
+        // 4096 scores are 384 KiB, which stays in a 512 KiB L2 (Rocket Lake) while V streams past.
+        let qb = if kern::mr() >= 6 { 24 } else { 16 };
+        self.ensure_scratch(qb * spad);
         let scratch = self.scratch_ptrs();
         let slots = &self.slots;
-        let scale = 1.0 / libm::sqrtf(d as f32);
-        let qblocks = t_n.div_ceil(QB);
+        let qblocks = t_n.div_ceil(qb);
         let (kpp, vpp) = (P(kp.as_ptr() as *mut f32), P(vp.as_ptr() as *mut f32));
+        let outr = &out;
         run_jobs(heads * qblocks, &|j: usize| {
-            let (h, qb) = (j / qblocks, j % qblocks);
-            let (t0, t1) = (qb * QB, ((qb + 1) * QB).min(t_n));
+            let (h, qi) = (j / qblocks, j % qblocks);
+            let (t0, t1) = (qi * qb, ((qi + 1) * qb).min(t_n));
+            let rows = t1 - t0;
             let slot = slots.claim();
             let sb = scratch[slot].get();
-            // scores
-            let mut t = t0;
-            while t < t1 {
-                let rows = (t1 - t).min(4);
-                let mut a = [core::ptr::null::<f32>(); 4];
-                let mut cc = [core::ptr::null_mut::<f32>(); 4];
-                for r in 0..rows {
-                    a[r] = unsafe { q.px(t + r).add(h * d) };
-                }
-                for ps in 0..nps {
-                    for r in 0..rows {
-                        cc[r] = unsafe { sb.add((t + r - t0) * spad + ps * 16) };
-                    }
-                    unsafe { kern::tile(d, &a, rows, kpp.get().add((h * nps + ps) * d * 16), &cc, 16, false, core::ptr::null()) };
-                }
-                t += rows;
+            unsafe {
+                kern::gemm_job(
+                    d,
+                    rows,
+                    &|i: usize| q.px(t0 + i).add(h * d) as *const f32,
+                    &|i: usize| sb.add(i * spad),
+                    &|p: usize| kpp.get().add((h * nps + p) * d * 16) as *const f32,
+                    0,
+                    nps,
+                    spad,
+                    false,
+                    core::ptr::null(),
+                    false,
+                );
             }
-            // softmax
-            for t in t0..t1 {
-                let row = unsafe { core::slice::from_raw_parts_mut(sb.add((t - t0) * spad), s_n) };
-                let live = if causal { (t + 1).min(s_n) } else { s_n };
-                let mut m = f32::MIN;
-                for e in row[..live].iter_mut() {
-                    *e *= scale;
-                    if *e > m {
-                        m = *e;
-                    }
-                }
-                for e in row[..live].iter_mut() {
-                    *e -= m;
-                }
-                kern::vexp(&mut row[..live]);
-                let sum: f32 = row[..live].iter().sum();
-                let inv = 1.0 / sum;
-                for e in row[..live].iter_mut() {
-                    *e *= inv;
-                }
-                for e in row[live..].iter_mut() {
-                    *e = 0.0;
-                }
+            for i in 0..rows {
+                let row = unsafe { core::slice::from_raw_parts_mut(sb.add(i * spad), s_n) };
+                let live = if causal { (t0 + i + 1).min(s_n) } else { s_n };
+                kern::softmax(&mut row[..live]);
+                row[live..].fill(0.0);
             }
-            // weighted values
-            let mut t = t0;
-            while t < t1 {
-                let rows = (t1 - t).min(4);
-                let mut a = [core::ptr::null::<f32>(); 4];
-                let mut cc = [core::ptr::null_mut::<f32>(); 4];
-                for r in 0..rows {
-                    a[r] = unsafe { sb.add((t + r - t0) * spad) };
-                }
-                for pd in 0..npd {
-                    for r in 0..rows {
-                        cc[r] = unsafe { out.px(t + r).add(h * d + pd * 16) };
-                    }
-                    let cols = (d - pd * 16).min(16);
-                    unsafe { kern::tile(s_n, &a, rows, vpp.get().add((h * npd + pd) * s_n * 16), &cc, cols, false, core::ptr::null()) };
-                }
-                t += rows;
+            unsafe {
+                kern::gemm_job(
+                    s_n,
+                    rows,
+                    &|i: usize| sb.add(i * spad) as *const f32,
+                    &|i: usize| outr.px(t0 + i).add(h * d),
+                    &|p: usize| vpp.get().add((h * npd + p) * s_n * 16) as *const f32,
+                    0,
+                    npd,
+                    d,
+                    false,
+                    core::ptr::null(),
+                    false,
+                );
             }
             slots.release(slot);
         });
+        kern::prof_add(kern::PROF_ATTN, t0);
+        kern::trace(kern::PROF_ATTN, t_n, s_n, d * heads, t0);
         out
     }
 
@@ -781,24 +964,43 @@ impl Eng {
 
     /// GEGLU: `h[:, :n] * gelu(h[:, n:])` with n = c / 2.
     pub fn geglu(&mut self, x: &Act) -> Act {
+        let t0 = kern::now_ns();
         let n = x.c / 2;
-        let out = Act::new(x.h, x.w, n);
+        if crate::gpu::active() {
+            let out = Act::on_gpu_later(x.h, x.w, n);
+            if crate::gpu::geglu(x, &out, GELU_TANH.load(Relaxed)) {
+                kern::prof_add(kern::PROF_ELEM, t0);
+                return out;
+            }
+        }
+        x.host();
+        let out = Act::new_uninit(x.h, x.w, n);
         let toks = x.tokens();
         let per = 16usize;
+        let tanh = GELU_TANH.load(Relaxed);
         run_jobs(toks.div_ceil(per), &|j: usize| {
             for t in j * per..((j + 1) * per).min(toks) {
                 let s = unsafe { core::slice::from_raw_parts(x.px(t), 2 * n) };
                 let d = unsafe { core::slice::from_raw_parts_mut(out.px(t), n) };
-                for i in 0..n {
-                    d[i] = s[i] * gelu(s[n + i]);
+                if tanh {
+                    for i in 0..n {
+                        d[i] = s[i] * gelu(s[n + i]);
+                    }
+                } else {
+                    kern::geglu_erf(&s[..n], &s[n..], d);
                 }
             }
         });
+        kern::prof_add(kern::PROF_ELEM, t0);
         out
     }
 
     /// x * sigmoid(1.702 x), CLIP's activation, in place.
     pub fn quick_gelu(&mut self, x: &mut Act) {
+        if crate::gpu::active() && crate::gpu::act_inplace(x, 1) {
+            return;
+        }
+        x.host_mut();
         let toks = x.tokens();
         let c = x.c;
         let xr = &*x;
@@ -823,6 +1025,10 @@ impl Eng {
     }
 
     pub fn silu(&mut self, x: &mut Act) {
+        if crate::gpu::active() && crate::gpu::act_inplace(x, 0) {
+            return;
+        }
+        x.host_mut();
         let toks = x.tokens();
         let c = x.c;
         let xr = &*x;
@@ -835,7 +1041,17 @@ impl Eng {
 
     /// Channel concatenation [a | b].
     pub fn concat(&mut self, a: &Act, b: &Act) -> Act {
-        let out = Act::new(a.h, a.w, a.c + b.c);
+        let t0 = kern::now_ns();
+        if crate::gpu::active() {
+            let out = Act::on_gpu_later(a.h, a.w, a.c + b.c);
+            if crate::gpu::concat(a, b, &out) {
+                kern::prof_add(kern::PROF_ELEM, t0);
+                return out;
+            }
+        }
+        a.host();
+        b.host();
+        let out = Act::new_uninit(a.h, a.w, a.c + b.c);
         let toks = a.tokens();
         run_jobs(toks.div_ceil(256), &|j: usize| {
             for t in j * 256..((j + 1) * 256).min(toks) {
@@ -845,6 +1061,7 @@ impl Eng {
                 }
             }
         });
+        kern::prof_add(kern::PROF_ELEM, t0);
         out
     }
 
@@ -872,6 +1089,24 @@ impl Eng {
         };
         self.conv3(&r.c2, In { x: &h, up: false, aff: Some(&a2), silu: true }, 1, None, Some(base))
     }
+}
+
+/// The per-channel affine of a group norm from each group's (sum, sum of squares) over `cnt` values.
+fn aff_from(st: &[(f64, f64)], n: &Norm, cpg: usize, cnt: f64, eps: f32) -> Aff {
+    let c = st.len() * cpg;
+    let mut sc = alloc::vec![0f32; c];
+    let mut sh = alloc::vec![0f32; c];
+    for (g, &(s, q)) in st.iter().enumerate() {
+        let mean = s / cnt;
+        let var = (q / cnt - mean * mean).max(0.0);
+        let rstd = 1.0 / libm::sqrt(var + eps as f64);
+        for ch in g * cpg..(g + 1) * cpg {
+            let a = rstd * n.g[ch] as f64;
+            sc[ch] = a as f32;
+            sh[ch] = (n.b[ch] as f64 - mean * a) as f32;
+        }
+    }
+    Aff { sc, sh }
 }
 
 pub struct Res {

@@ -1,0 +1,16 @@
+[package]
+name = "ling-aicore"
+version = "2030.0.1"
+edition = "2021"
+description = "LingStationX's song / mix AI (ling-daw songgen, agent, mixai, loudness ...) as no_std + alloc, for the LingOS kernel DAW"
+license = "Apache-2.0 OR MIT"
+
+[dependencies]
+libm = "0.2"
+ling-fxcore = { path = "../ling-fxcore" }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+
+[lib]
+name = "ling_aicore"
+path = "src/lib.rs"

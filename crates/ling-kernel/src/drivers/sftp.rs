@@ -227,6 +227,7 @@ fn read_file(p: &str) -> Result<Vec<u8>, u32> {
 }
 
 fn write_file(p: &str, data: &[u8]) -> Result<(), u32> {
+    crate::vfs::note_change(p);
     if data.len() > MAX_FILE {
         return Err(FX_FAILURE);
     }
@@ -316,6 +317,7 @@ fn list(p: &str) -> Option<Vec<(String, bool, u64)>> {
 }
 
 fn remove(p: &str) -> Result<(), u32> {
+    crate::vfs::note_change(p);
     if in_home(p) {
         return if crate::vfs::delete(p) { Ok(()) } else { Err(FX_FAILURE) };
     }
@@ -422,6 +424,9 @@ impl Sftp {
             FXP_REALPATH => {
                 let Some(raw) = get_str(pkt, &mut p) else { return bad() };
                 let r = self.resolve(&raw);
+                if crate::vfs::is_account_secret(&r) {
+                    return status(id, FX_PERMISSION_DENIED, "system account data");
+                }
                 let shown = format!("/{r}");
                 let d = kind(&r).unwrap_or(true);
                 let mut b = alloc::vec![FXP_NAME];
@@ -435,6 +440,9 @@ impl Sftp {
             FXP_STAT | FXP_LSTAT => {
                 let Some(raw) = get_str(pkt, &mut p) else { return bad() };
                 let r = self.resolve(&raw);
+                if crate::vfs::is_account_secret(&r) {
+                    return status(id, FX_PERMISSION_DENIED, "system account data");
+                }
                 match kind(&r) {
                     Some(is_dir) => {
                         let mut b = alloc::vec![FXP_ATTRS];
@@ -462,6 +470,9 @@ impl Sftp {
                 let Some(raw) = get_str(pkt, &mut p) else { return bad() };
                 let Some(a) = parse_setattrs(pkt, &mut p) else { return bad() };
                 let r = self.resolve(&raw);
+                if crate::vfs::is_account_secret(&r) {
+                    return status(id, FX_PERMISSION_DENIED, "system account data");
+                }
                 let Some(is_dir) = kind(&r) else { return status(id, FX_NO_SUCH_FILE, "no such file") };
                 if let Some(mode) = a.mode {
                     if in_home(&r) && !crate::modes::set(&r, mode, is_dir) {
@@ -523,6 +534,9 @@ impl Sftp {
             FXP_OPENDIR => {
                 let Some(raw) = get_str(pkt, &mut p) else { return bad() };
                 let r = self.resolve(&raw);
+                if crate::vfs::is_account_secret(&r) {
+                    return status(id, FX_PERMISSION_DENIED, "system account data");
+                }
                 match list(&r) {
                     Some(entries) => {
                         let h = self.new_handle(Handle::Dir { dir: r.clone(), entries, pos: 0 });
@@ -561,6 +575,9 @@ impl Sftp {
             FXP_OPEN => {
                 let (Some(raw), Some(flags)) = (get_str(pkt, &mut p), get_u32(pkt, &mut p)) else { return bad() };
                 let r = self.resolve(&raw);
+                if crate::vfs::is_account_secret(&r) {
+                    return status(id, FX_PERMISSION_DENIED, "system account data");
+                }
                 if r.is_empty() || kind(&r) == Some(true) {
                     return status(id, FX_FAILURE, "that is a folder");
                 }
@@ -655,6 +672,9 @@ impl Sftp {
             FXP_REMOVE => {
                 let Some(raw) = get_str(pkt, &mut p) else { return bad() };
                 let r = self.resolve(&raw);
+                if crate::vfs::is_account_secret(&r) {
+                    return status(id, FX_PERMISSION_DENIED, "system account data");
+                }
                 if kind(&r) != Some(false) {
                     return status(id, FX_NO_SUCH_FILE, "no such file");
                 }
@@ -669,6 +689,9 @@ impl Sftp {
             FXP_RMDIR => {
                 let Some(raw) = get_str(pkt, &mut p) else { return bad() };
                 let r = self.resolve(&raw);
+                if crate::vfs::is_account_secret(&r) {
+                    return status(id, FX_PERMISSION_DENIED, "system account data");
+                }
                 if kind(&r) != Some(true) || r.is_empty() {
                     return status(id, FX_NO_SUCH_FILE, "no such folder");
                 }
@@ -686,9 +709,13 @@ impl Sftp {
             FXP_MKDIR => {
                 let Some(raw) = get_str(pkt, &mut p) else { return bad() };
                 let r = self.resolve(&raw);
+                if crate::vfs::is_account_secret(&r) {
+                    return status(id, FX_PERMISSION_DENIED, "system account data");
+                }
                 if kind(&r).is_some() {
                     return status(id, FX_FAILURE, "already exists");
                 }
+                crate::vfs::note_change(&r);
                 let ok = if in_home(&r) { crate::vfs::mkdir(&r) } else if media::is_media_path(&r) { media::mkdir(&r) } else { lingfs::mkdir_p(&r).is_ok() };
                 if ok {
                     status(id, FX_OK, "ok")
@@ -699,6 +726,9 @@ impl Sftp {
             FXP_RENAME => {
                 let (Some(a), Some(b)) = (get_str(pkt, &mut p), get_str(pkt, &mut p)) else { return bad() };
                 let (from, to) = (self.resolve(&a), self.resolve(&b));
+                if crate::vfs::is_account_secret(&from) || crate::vfs::is_account_secret(&to) {
+                    return status(id, FX_PERMISSION_DENIED, "system account data");
+                }
                 self.rename(id, &from, &to, false)
             },
             FXP_EXTENDED => {
@@ -708,6 +738,9 @@ impl Sftp {
                     "posix-rename@openssh.com" => {
                         let (Some(a), Some(b)) = (get_str(pkt, &mut p), get_str(pkt, &mut p)) else { return bad() };
                         let (from, to) = (self.resolve(&a), self.resolve(&b));
+                        if crate::vfs::is_account_secret(&from) || crate::vfs::is_account_secret(&to) {
+                            return status(id, FX_PERMISSION_DENIED, "system account data");
+                        }
                         self.rename(id, &from, &to, true)
                     },
                     // flush an open file to storage now
@@ -735,6 +768,8 @@ impl Sftp {
     /// RENAME / posix-rename: a file or (under home/) a whole folder. The plain request refuses an
     /// existing target; `overwrite` (posix-rename) replaces an existing file.
     fn rename(&mut self, id: u32, from: &str, to: &str, overwrite: bool) -> Vec<u8> {
+        crate::vfs::note_change(from);
+        crate::vfs::note_change(to);
         let Some(from_dir) = kind(from) else { return status(id, FX_NO_SUCH_FILE, "no such file") };
         if from.is_empty() || from == to {
             return status(id, FX_FAILURE, "cannot rename that");

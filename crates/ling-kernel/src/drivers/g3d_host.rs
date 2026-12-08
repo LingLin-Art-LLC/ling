@@ -10,6 +10,128 @@ use crate::lingrt::mk_str;
 /// `gltf_load` paths already reported as failing.
 static mut GLTF_REPORTED: Vec<String> = Vec::new();
 
+/// `tm_screen_lens`: the frame copy it reads, and the source pixel of every window pixel
+/// (u32::MAX = outside, black) for the (width, height, k bits) it was built for.
+static mut LENS_SRC: Vec<u32> = Vec::new();
+static mut LENS_MAP: Vec<u32> = Vec::new();
+static mut LENS_KEY: (usize, usize, u32) = (0, 0, 0);
+
+/// `screen_distort`'s copy of the frame; `tm_screen_trail`'s last trailed frame.
+static mut DISTORT_SRC: Vec<u32> = Vec::new();
+static mut TRAIL: Vec<u32> = Vec::new();
+
+/// The host's `distort` over the window (see `screen_distort`), rows split over the cores.
+fn screen_distort(a: f32, t: f32) {
+    let Some((buf, w, h)) = crate::lingapp::surface() else { return };
+    if w < 2 || h < 2 || buf.len() < w * h {
+        return;
+    }
+    let n = w * h;
+    let src = unsafe { &mut *(&raw mut DISTORT_SRC) };
+    src.clear();
+    src.extend_from_slice(&buf[..n]);
+    let src: &Vec<u32> = src;
+    let rdx: Vec<i32> = (0..h).map(|y| { let fy = y as f32; (sin(fy * 0.018 + t * 0.8) * a + sin(fy * 0.005 - t * 0.5) * a * 0.6) as i32 }).collect();
+    let rdy: Vec<i32> = (0..h).map(|y| (sin(y as f32 * 0.040 + t * 1.1) * a * 0.4) as i32).collect();
+    let cdy: Vec<i32> = (0..w).map(|x| { let fx = x as f32; (sin(fx * 0.020 + t * 0.7) * a + sin(fx * 0.006 + t * 0.45) * a * 0.6) as i32 }).collect();
+    let cdx: Vec<i32> = (0..w).map(|x| (sin(x as f32 * 0.050 + t * 0.9) * a * 0.4) as i32).collect();
+    let (wi, hi) = (w as i32, h as i32);
+    let (chunks, per) = crate::par::row_chunks(h, 16);
+    let bp = crate::par::Shared(buf.as_mut_ptr());
+    crate::par::for_each(chunks, &|c: usize| {
+        let out = unsafe { core::slice::from_raw_parts_mut(bp.get(), n) };
+        for y in c * per..((c + 1) * per).min(h) {
+            let (rx, ry) = (rdx[y], rdy[y]);
+            let row = &mut out[y * w..y * w + w];
+            for (x, px) in row.iter_mut().enumerate() {
+                // (shifts are a few pixels; rem_euclid keeps a big amount wrapping too)
+                let sx = (x as i32 + rx + cdx[x]).rem_euclid(wi);
+                let sy = (y as i32 + cdy[x] + ry).rem_euclid(hi);
+                *px = src[sy as usize * w + sx as usize];
+            }
+        }
+    });
+}
+
+/// The host's `tm_screen_trail` over the window.
+fn screen_trail(k: f32) {
+    let Some((buf, w, h)) = crate::lingapp::surface() else { return };
+    let n = w * h;
+    if buf.len() < n {
+        return;
+    }
+    let tr = unsafe { &mut *(&raw mut TRAIL) };
+    if tr.len() != n || k <= 0.0 {
+        tr.clear();
+        tr.extend_from_slice(&buf[..n]);
+        return;
+    }
+    let kb = (k * 256.0) as u32;
+    let ka = 256 - kb;
+    let (chunks, per) = crate::par::row_chunks(h, 16);
+    let (bp, tp) = (crate::par::Shared(buf.as_mut_ptr()), crate::par::Shared(tr.as_mut_ptr()));
+    crate::par::for_each(chunks, &|c: usize| {
+        let (out, prev) = unsafe { (core::slice::from_raw_parts_mut(bp.get(), n), core::slice::from_raw_parts_mut(tp.get(), n)) };
+        for i in c * per * w..(((c + 1) * per).min(h)) * w {
+            let (a, b) = (out[i], prev[i]);
+            let rb = (((a & 0xFF00FF) * ka + (b & 0xFF00FF) * kb) >> 8) & 0xFF00FF;
+            let g = (((a & 0x00FF00) * ka + (b & 0x00FF00) * kb) >> 8) & 0x00FF00;
+            let o = (a & 0xFF00_0000) | rb | g;
+            out[i] = o;
+            prev[i] = o;
+        }
+    });
+}
+
+/// The lens over the window's pixels (see `tm_screen_lens`). The map only changes with the
+/// window's size or k, so a frame costs one copy and one gather, rows split over the cores.
+fn screen_lens(k: f32) {
+    let Some((buf, w, h)) = crate::lingapp::surface() else { return };
+    if w < 4 || h < 4 || buf.len() < w * h {
+        return;
+    }
+    let n = w * h;
+    let (src, map, key) = unsafe { (&mut *(&raw mut LENS_SRC), &mut *(&raw mut LENS_MAP), &mut *(&raw mut LENS_KEY)) };
+    if *key != (w, h, k.to_bits()) || map.len() != n {
+        *key = (w, h, k.to_bits());
+        map.clear();
+        map.resize(n, u32::MAX);
+        let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
+        let rmax = sqrt(cx * cx + cy * cy);
+        let tk = libm::tanhf(k);
+        for y in 0..h {
+            let dy = y as f32 + 0.5 - cy;
+            for x in 0..w {
+                let dx = x as f32 + 0.5 - cx;
+                let r = sqrt(dx * dx + dy * dy) / rmax;
+                let (sx, sy) = if r < 1e-4 {
+                    (x as i32, y as i32)
+                } else {
+                    let rs = libm::atanhf((r * tk).clamp(0.0, 0.999_999)) / k;
+                    let sc = rs / r;
+                    ((cx + dx * sc) as i32, (cy + dy * sc) as i32)
+                };
+                if sx >= 0 && sy >= 0 && (sx as usize) < w && (sy as usize) < h {
+                    map[y * w + x] = (sy as usize * w + sx as usize) as u32;
+                }
+            }
+        }
+    }
+    src.clear();
+    src.extend_from_slice(&buf[..n]);
+    let (chunks, per) = crate::par::row_chunks(h, 16);
+    let bp = crate::par::Shared(buf.as_mut_ptr());
+    let (src, map): (&Vec<u32>, &Vec<u32>) = (src, map);
+    crate::par::for_each(chunks, &|c: usize| {
+        let out = unsafe { core::slice::from_raw_parts_mut(bp.get(), n) };
+        let (y0, y1) = (c * per, ((c + 1) * per).min(h));
+        for i in y0 * w..y1 * w {
+            let m = map[i];
+            out[i] = if m == u32::MAX { 0 } else { src[m as usize] };
+        }
+    });
+}
+
 impl State {
     /// The window-space view (centre, focal) -- `project_3d` / `mouse_ray`
     /// answer in window pixels whatever the render scale.
@@ -123,11 +245,48 @@ impl State {
             return Some(t);
         }
         let img = model.textures.get(ti)?;
-        let size = pow2(img.w.max(img.h).clamp(8, 512));
+        let size = pow2(img.w.max(img.h).clamp(8, GLTF_TEX_MAX));
         self.texs.push(Tex::new(size, resample(&img.px, img.w, img.h, size)));
         let id = (self.texs.len() - 1) as u32;
         self.gltex.insert((h, ti), id);
         Some(id)
+    }
+
+    /// Can model `h`, drawn at `o` with `scale` / `yaw` (as `gltf_draw` places it), not reach the
+    /// screen? Its bind-pose ball, grown for what a clip or a pose layer can swing out, is tested
+    /// with `ball_offscreen` -- a crowded town draws players and NPCs all round the camera, and a
+    /// model behind it was skinned and transformed vertex by vertex for nothing.
+    fn gltf_offscreen(&self, h: usize, m: &gltf::Model, o: V3, scale: f32, yaw: f32) -> bool {
+        // (vertex count, first vertex, centre, radius) per handle: a handle reused by another model
+        // (an app ended and the slot was taken again) shows up as a changed key
+        static mut BALLS: Vec<(usize, [f32; 3], u64, V3, f32)> = Vec::new();
+        let balls = unsafe { &mut *(&raw mut BALLS) };
+        let nv: usize = m.meshes.iter().map(|g| g.verts.len()).sum();
+        if nv == 0 {
+            return false;
+        }
+        let first = m.meshes.iter().find_map(|g| g.verts.first()).map(|v| [v.pos.x, v.pos.y, v.pos.z]).unwrap_or([0.0; 3]);
+        // which meshes are shown (gltf_mesh_show) changes what the ball must hold
+        let shown = m.hidden.iter().enumerate().fold(0u64, |a, (i, &hd)| if hd { a } else { a ^ (1u64 << (i % 64)).wrapping_mul(i as u64 / 64 + 1) });
+        if balls.len() <= h {
+            balls.resize(h + 1, (0, [0.0; 3], 0, [0.0; 3], 0.0));
+        }
+        if balls[h].0 != nv || balls[h].1 != first || balls[h].2 != shown {
+            // the rest pose as drawn (an out-of-range clip = bind pose, node transforms applied)
+            let rest = m.skin_animated(usize::MAX, 0.0);
+            let pts: Vec<V3> = rest.iter().flat_map(|g| g.iter().map(|v| [v.x, v.y, v.z])).collect();
+            if pts.is_empty() {
+                return false;
+            }
+            let (c, r) = ball_of(&pts);
+            balls[h] = (nv, first, shown, c, r);
+        }
+        let (_, _, _, c, r) = balls[h];
+        let (sy, cyy) = (sin(yaw), cos(yaw));
+        let (gx, gy, gz) = (c[0] * scale, -c[1] * scale, -c[2] * scale);
+        let wc = [o[0] + gx * cyy + gz * sy, o[1] + gy, o[2] - gx * sy + gz * cyy];
+        // a clip (an attack swing, a weapon held out) or a ride's tilt reaches past the bind pose
+        self.ball_offscreen(wc, r * scale.abs() * 1.6 + 1.0)
     }
 
     /// Draw skinned glTF positions the host's way: glTF Y-up flipped to the
@@ -271,6 +430,17 @@ impl State {
 }
 
 // ── the host's terrain maths (runtime/terrain_bg.rs, bit-for-bit) ────────────
+
+/// Texture sizes: the PC has the memory and the cores for sharper textures
+/// than the Pi (world textures through `txm_tex`, glTF base colours).
+#[cfg(target_arch = "x86_64")]
+const TXM_TEX: u32 = 512;
+#[cfg(not(target_arch = "x86_64"))]
+const TXM_TEX: u32 = 256;
+#[cfg(target_arch = "x86_64")]
+const GLTF_TEX_MAX: u32 = 1024;
+#[cfg(not(target_arch = "x86_64"))]
+const GLTF_TEX_MAX: u32 = 512;
 
 fn wrap_period(v: f64, p: f64) -> f64 {
     v - libm::floor(v / p) * p
@@ -484,6 +654,38 @@ fn dispatch_host(s: &mut State, name: &[u8], args: &[u64]) -> Option<u64> {
             s.lens_guard = f(args, 0, 0.0).max(0.0);
             UNIT
         },
+        // tm_screen_lens(k): the host's hyperbolic lens over the frame (the Poincare disk's look):
+        // the middle swells, the edges crowd in. Output radius r (0 at the centre, 1 at a corner)
+        // shows the frame at atanh(r tanh k) / k. 0 = off. It works on the WINDOW (the 3-D is
+        // landed first), centred on the window -- never on the render target, which is smaller
+        // than the window at a reduced render scale.
+        b"tm_screen_lens" => {
+            let k = f(args, 0, 0.0).clamp(0.0, 3.0);
+            if k < 0.01 {
+                return Some(UNIT);
+            }
+            s.flush();
+            screen_lens(k);
+            UNIT
+        },
+        // screen_distort(amount, t[, step]): the host's viscous full-screen warp (gfx/shapes.rs
+        // `distort`): per-row and per-column sine shifts with cross terms, wrapped at the edges.
+        // amount = the largest shift in pixels, t = time. Call after the 3-D flush, before the UI.
+        b"screen_distort" => {
+            let amount = f(args, 0, 8.0);
+            if amount > 0.0 {
+                s.flush();
+                screen_distort(amount, f(args, 1, 0.0));
+            }
+            UNIT
+        },
+        // tm_screen_trail(k): blend the window with the last trailed frame (k 0..0.95), a smeared,
+        // syrupy persistence; after the 3-D flush, before the UI. 0 forgets the trail.
+        b"tm_screen_trail" => {
+            s.flush();
+            screen_trail(f(args, 0, 0.5).clamp(0.0, 0.95));
+            UNIT
+        },
         b"depth_blur" => UNIT,
         // flush_3d_clip(x, y, w, h): the 3-D drawn since the last flush lands only inside that window-pixel
         // rect (a portrait well); the rest of the window keeps what was drawn on it. Without a rect it is a flush.
@@ -532,7 +734,7 @@ fn dispatch_host(s: &mut State, name: &[u8], args: &[u64]) -> Option<u64> {
         b"txm_load" => return dispatch(b"tm_load", args),
         b"txm_tex" => {
             let path = crate::lingapp::path_arg(args, 0);
-            match load_tex(&path, 256) {
+            match load_tex(&path, TXM_TEX) {
                 Some(t) => {
                     s.texs.push(t);
                     num((s.texs.len() - 1) as f64)
@@ -684,18 +886,47 @@ fn dispatch_host(s: &mut State, name: &[u8], args: &[u64]) -> Option<u64> {
                 // optional arg 11: procedural pose layers [bone, rx, ry, rz, ...] on top of the clip
                 // ("*root*" / "*pivot*" turn the whole model: a ride's tilt, a swim stroke)
                 let pose = pose_layers(args, 11);
+                let o = [f(args, 1, 0.0), f(args, 2, 0.0), f(args, 3, 0.0)];
+                let (scale, yaw) = (f(args, 4, 1.0), f(args, 5, 0.0));
+                // behind the camera or off to the side: no skinning, no triangles
+                if s.gltf_offscreen(h as usize, m, o, scale, yaw) {
+                    return Some(UNIT);
+                }
                 let srcm = gltf::models().get(if src >= 0.0 && src != h { src as usize } else { usize::MAX });
-                let sk = if !pose.is_empty() {
-                    m.skin_animated_posed(srcm.map(|x| &*x), ai, at, &pose)
-                } else {
-                    match srcm {
-                        Some(sm) => m.skin_animated_from(sm, ai, at),
-                        None => m.skin_animated(ai, at),
-                    }
-                };
                 // optional arg 12: a tint (0xRRGGBB) the model's colours are multiplied by (a coloured hallway)
                 let tint = if args.len() > 12 && n(args, 12, -1.0) >= 0.0 { col3(rgb(n(args, 12, 16777215.0))) } else { [1.0, 1.0, 1.0] };
-                s.gltf_draw(h as usize, &sk, [f(args, 1, 0.0), f(args, 2, 0.0), f(args, 3, 0.0)], f(args, 4, 1.0), f(args, 5, 0.0), f(args, 8, -1.0), n(args, 9, 0.0) != 0.0, tint);
+                if !pose.is_empty() {
+                    let sk = m.skin_animated_posed(srcm.map(|x| &*x), ai, at, &pose);
+                    s.gltf_draw(h as usize, &sk, o, scale, yaw, f(args, 8, -1.0), n(args, 9, 0.0) != 0.0, tint);
+                    return Some(UNIT);
+                }
+                // The same model in the same pose (street lanterns, props, a crowd in step) is
+                // skinned once: the last result per handle is kept with what it was made from.
+                static mut SKINS: Vec<Option<([u64; 5], Vec<Vec<glam::Vec3>>)>> = Vec::new();
+                let skins = unsafe { &mut *(&raw mut SKINS) };
+                let hu = h as usize;
+                let shown = m.hidden.iter().enumerate().fold(0u64, |a, (i, &hd)| if hd { a } else { a ^ (1u64 << (i % 64)).wrapping_mul(i as u64 / 64 + 1) });
+                let src_key = match srcm {
+                    Some(sm) => (src as u64) << 32 | sm.meshes.as_ptr() as u64 & 0xFFFF_FFFF,
+                    None => u64::MAX,
+                };
+                // (a model loaded later into the same slot differs in its vertex count or its mesh list)
+                let nv = m.meshes.iter().map(|g| g.verts.len()).sum::<usize>() as u64;
+                let key = [src_key, ai as u64 | nv << 32, at.to_bits() as u64, shown, m.meshes.as_ptr() as u64];
+                if skins.len() <= hu {
+                    skins.resize_with(hu + 1, || None);
+                }
+                let hit = matches!(&skins[hu], Some((k, _)) if *k == key);
+                if !hit {
+                    let sk = match srcm {
+                        Some(sm) => m.skin_animated_from(sm, ai, at),
+                        None => m.skin_animated(ai, at),
+                    };
+                    skins[hu] = Some((key, sk));
+                }
+                if let Some((_, sk)) = &skins[hu] {
+                    s.gltf_draw(hu, sk, o, scale, yaw, f(args, 8, -1.0), n(args, 9, 0.0) != 0.0, tint);
+                }
             }
             UNIT
         },

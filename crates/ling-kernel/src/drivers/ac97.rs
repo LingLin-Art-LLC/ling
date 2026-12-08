@@ -40,6 +40,7 @@ const NABM_PO_BDBAR: u16 = 0x10; // PCM-out buffer-descriptor-list base
 const NABM_PO_CIV: u16 = 0x14; // current index (read-only)
 const NABM_PO_LVI: u16 = 0x15; // last valid index
 const NABM_PO_SR: u16 = 0x16; // status
+const NABM_PO_PICB: u16 = 0x18; // samples left in the current buffer
 const NABM_PO_CR: u16 = 0x1B; // control
 const NABM_GLOB_CNT: u16 = 0x2C;
 const NABM_GLOB_STA: u16 = 0x30;
@@ -57,13 +58,40 @@ const GLOB_STA_PCR: u32 = 1 << 8; // primary codec ready
 
 /// The BDL's architectural size; each entry owns its own DMA buffer.
 pub const NUM_BUFFERS: usize = 32;
-pub const FRAMES_PER_BUFFER: usize = 1024;
+pub const FRAMES_PER_BUFFER: usize = 512;
 const SAMPLES_PER_BUFFER: usize = FRAMES_PER_BUFFER * 2; // stereo
 /// How many buffers we keep queued ahead of the one playing (~340ms at
 /// 48kHz). The mixer refills the ring only once per desktop frame, so a
 /// deep queue absorbs frame-time jitter (a seed hitch, a heavy redraw, a
 /// network poll); deeper than this only adds latency to UI sounds.
-pub const QUEUE_DEPTH: usize = 16;
+pub const QUEUE_DEPTH: usize = 28;
+/// The fewest buffers kept queued (~32 ms); the mixer picks the actual
+/// depth from how often it is pumped ([`set_target`]).
+pub const MIN_QUEUE: usize = 3;
+static mut TARGET: usize = 16;
+pub fn set_target(n: usize) {
+    unsafe { TARGET = n.clamp(MIN_QUEUE, QUEUE_DEPTH) };
+}
+pub fn target() -> usize {
+    unsafe { TARGET }
+}
+
+/// Stereo frames handed to the controller but not yet played, 0 while stopped.
+pub fn queued_frames() -> usize {
+    if !present() || !unsafe { STARTED } {
+        return 0;
+    }
+    if nabm_read16(NABM_PO_SR) & SR_DCH != 0 {
+        return 0;
+    }
+    let civ = (nabm_read8(NABM_PO_CIV) & 31) as usize;
+    let q = (unsafe { WRITE } + 32 - civ) % 32;
+    if q == 0 {
+        return 0;
+    }
+    let left = nabm_read16(NABM_PO_PICB) as usize / 2;
+    (q - 1) * FRAMES_PER_BUFFER + left.min(FRAMES_PER_BUFFER)
+}
 
 #[derive(Clone, Copy)]
 #[repr(C, align(8))]
@@ -247,7 +275,8 @@ pub fn pump(render: &mut dyn FnMut(&mut [i16])) -> usize {
     let mut filled = 0;
     unsafe {
         let dma = &mut *&raw mut DMA;
-        while queued < QUEUE_DEPTH {
+        let target = TARGET.clamp(MIN_QUEUE, QUEUE_DEPTH);
+        while queued < target {
             // `queued < QUEUE_DEPTH < 32` guarantees `write != civ` while
             // the channel runs: the buffer being played is never touched.
             render(&mut dma.0[write]);

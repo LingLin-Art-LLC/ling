@@ -8,7 +8,19 @@ use crate::error::Error;
 use crate::f16;
 use crate::gguf::{Gguf, Source};
 use crate::m;
-use crate::quant::{dot_f32, matmul, QTensor, XBatch};
+use crate::quant::{dot_f32, matmul, par_for, QTensor, XBatch};
+
+/// A pointer the attention heads share across cores; each writes only its own part.
+#[derive(Clone, Copy)]
+struct SyncPtr(*mut f32);
+unsafe impl Sync for SyncPtr {}
+unsafe impl Send for SyncPtr {}
+impl SyncPtr {
+    #[inline(always)]
+    fn get(&self) -> *mut f32 {
+        self.0
+    }
+}
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -230,7 +242,8 @@ impl Model {
             gate: vec![0.0; MAX_BATCH * c.n_ff],
             up: vec![0.0; MAX_BATCH * c.n_ff],
             proj: vec![0.0; MAX_BATCH * c.n_embd],
-            scores: vec![0.0; max_ctx],
+            // a row per head: the heads run on several cores
+            scores: vec![0.0; max_ctx * c.n_head],
             logits: vec![0.0; c.vocab],
         }
     }
@@ -284,37 +297,53 @@ impl Model {
                     st.kc[li][base + i] = f16::from_f32(st.k[t * kd + i]);
                     st.vc[li][base + i] = f16::from_f32(st.v[t * kd + i]);
                 }
-                for h in 0..nh {
+                // The heads: each on its own core once the context is long enough to be worth it (serial, they took longer than
+                // the weights themselves past a thousand tokens of an 8B model). A head has its own row of `scores` and writes
+                // only its own slice of `ab`.
+                let (kcl, vcl, lut, q) = (&st.kc[li], &st.vc[li], &self.lut, &st.q);
+                let maxc = st.max_ctx;
+                let sc = SyncPtr(st.scores.as_mut_ptr());
+                let ab = SyncPtr(st.ab.x.as_mut_ptr());
+                let head = |h: usize| {
                     let kvh = h / group;
-                    let qh = &st.q[(t * nh + h) * hd..(t * nh + h + 1) * hd];
+                    let qh = &q[(t * nh + h) * hd..(t * nh + h + 1) * hd];
+                    // SAFETY: rows of `scores` (max_ctx each, n_head of them) and head slices of `ab` are disjoint per head
+                    let scores = unsafe { core::slice::from_raw_parts_mut(sc.get().add(h * maxc), pos + 1) };
+                    let out = unsafe { core::slice::from_raw_parts_mut(ab.get().add(t * qd + h * hd), hd) };
                     let mut maxs = f32::NEG_INFINITY;
                     for s in 0..=pos {
-                        let kk = &st.kc[li][s * kd + kvh * hd..s * kd + (kvh + 1) * hd];
+                        let kk = &kcl[s * kd + kvh * hd..s * kd + (kvh + 1) * hd];
                         let mut acc = 0.0f32;
                         for i in 0..hd {
-                            acc += qh[i] * self.lut[kk[i] as usize];
+                            acc += qh[i] * lut[kk[i] as usize];
                         }
                         let sc = acc * scale;
-                        st.scores[s] = sc;
+                        scores[s] = sc;
                         if sc > maxs {
                             maxs = sc;
                         }
                     }
                     let mut sum = 0.0f32;
                     for s in 0..=pos {
-                        let p = m::exp(st.scores[s] - maxs);
-                        st.scores[s] = p;
+                        let p = m::exp(scores[s] - maxs);
+                        scores[s] = p;
                         sum += p;
                     }
                     let inv = 1.0 / sum;
-                    let out = &mut st.ab.x[t * qd + h * hd..t * qd + (h + 1) * hd];
                     out.iter_mut().for_each(|o| *o = 0.0);
                     for s in 0..=pos {
-                        let p = st.scores[s] * inv;
-                        let vv = &st.vc[li][s * kd + kvh * hd..s * kd + (kvh + 1) * hd];
+                        let p = scores[s] * inv;
+                        let vv = &vcl[s * kd + kvh * hd..s * kd + (kvh + 1) * hd];
                         for i in 0..hd {
-                            out[i] += p * self.lut[vv[i] as usize];
+                            out[i] += p * lut[vv[i] as usize];
                         }
+                    }
+                };
+                if (pos + 1) * nh >= 2048 {
+                    par_for(nh, &head);
+                } else {
+                    for h in 0..nh {
+                        head(h);
                     }
                 }
             }

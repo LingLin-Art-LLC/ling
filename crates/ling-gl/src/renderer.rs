@@ -71,7 +71,11 @@ fn pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
             depth_write_enabled: depth_write,
-            depth_compare: wgpu::CompareFunction::LessEqual,
+            // opaque: strict `<` like the CPU rasteriser, so of two coplanar tris the
+            // FIRST drawn wins (double-sided quads drawn as both windings keep the
+            // front face's shading instead of the back's); blended: `<=` so overlays
+            // drawn on a surface still land on it
+            depth_compare: if depth_write { wgpu::CompareFunction::Less } else { wgpu::CompareFunction::LessEqual },
             stencil: Default::default(),
             bias: Default::default(),
         }),
@@ -317,6 +321,18 @@ impl Headless {
         device.on_uncaptured_error(Box::new(|e| eprintln!("[ling-gl] GPU error: {e}")));
         let renderer = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm);
         Some(Headless { adapter_name: adapter.get_info().name, device, queue, renderer })
+    }
+
+    /// Release GPU objects in order and wait for the device to idle. Otherwise the Vulkan device
+    /// is destroyed from thread-local destructors inside ExitProcess, which crashes in the driver.
+    pub fn shutdown(self) {
+        let Headless { device, queue, renderer, .. } = self;
+        let idle = queue.submit(std::iter::empty());
+        device.poll(wgpu::Maintain::wait_for(idle));
+        drop(renderer);
+        device.poll(wgpu::Maintain::Wait);
+        drop(queue);
+        drop(device);
     }
 
     pub fn adapter_name(&self) -> &str {

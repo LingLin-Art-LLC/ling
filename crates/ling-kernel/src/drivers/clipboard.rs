@@ -17,7 +17,17 @@ pub fn set(bytes: &[u8]) {
         let buf = &mut *&raw mut CLIP;
         buf[..n].copy_from_slice(&bytes[..n]);
         CLIP_LEN = n;
+        LATEST_IS_IMAGE = false;
     }
+}
+
+/// Which clipboard was written last: text and the picture are kept apart, and a paste target
+/// that takes either (Horizon's Discord message box) pastes what was copied most recently --
+/// a screenshot taken after copying some text pastes the screenshot, and the other way round.
+static mut LATEST_IS_IMAGE: bool = false;
+
+pub fn latest_is_image() -> bool {
+    unsafe { LATEST_IS_IMAGE && (*(&raw const IMG)).is_some() }
 }
 
 pub fn set_str(s: &str) {
@@ -96,6 +106,7 @@ pub fn image_set_rgba(w: usize, h: usize, rgba: Vec<u8>, src: &str, bytes: Vec<u
         *(&raw mut IMG) = None;
         *(&raw mut IMG) = Some(ClipImage { w, h, rgba, src: String::from(src), bytes, cut });
         IMG_SEQ += 1;
+        LATEST_IS_IMAGE = true;
     }
     true
 }

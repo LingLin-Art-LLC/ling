@@ -88,6 +88,8 @@ pub struct Bus {
     /// 16-kbit cartridge EEPROM (Zelda-class saves) + dirty flag for the host.
     pub eeprom: Vec<u8>,
     pub eeprom_dirty: bool,
+    /// Cartridge SRAM / FlashRAM.
+    pub cart: super::cart_save::CartSave,
     pub vi_clear_count: u64,
     pub pi_dma_count: u64,
     pub si_rd_count: u64,
@@ -148,6 +150,7 @@ impl Bus {
             pads,
             eeprom: vec![0; 2048],
             eeprom_dirty: false,
+            cart: Default::default(),
             vi_clear_count: 0,
             pi_dma_count: 0,
             si_rd_count: 0,
@@ -328,6 +331,7 @@ impl Bus {
                 0x18 => 0, // SI_STATUS idle
                 _ => 0,
             },
+            0x0800_0000..=0x0FFF_FFFF => self.cart.read32(),
             0x1000_0000..=0x1FBF_FFFF => {
                 let off = (phys - 0x1000_0000) as usize;
                 if off + 4 <= self.rom.len() {
@@ -419,7 +423,14 @@ impl Bus {
                 0x00 => self.pi_dram_addr = v & 0x00FF_FFFE,
                 0x04 => self.pi_cart_addr = v,
                 0x08 => {
-                    // PI RD: RDRAM → cart (writeback) — ignore, complete
+                    // PI RD: RDRAM → cart; only save memory is writable
+                    let cart = self.pi_cart_addr as usize;
+                    if (0x0800_0000..0x1000_0000).contains(&cart) {
+                        for i in 0..(v as usize & 0x00FF_FFFF) + 1 {
+                            let b = self.rdram.get(self.pi_dram_addr as usize + i).copied().unwrap_or(0);
+                            self.cart.dma_write(cart + i, b);
+                        }
+                    }
                     self.raise(MI_INTR_PI);
                 },
                 0x0C => {
@@ -427,8 +438,16 @@ impl Bus {
                     let len = (v as usize & 0x00FF_FFFF) + 1;
                     let src = (self.pi_cart_addr as usize).wrapping_sub(0x1000_0000);
                     let dst = self.pi_dram_addr as usize;
+                    let cart = self.pi_cart_addr as usize;
+                    let save = (0x0800_0000..0x1000_0000).contains(&cart);
                     for i in 0..len {
-                        let b = if src + i < self.rom.len() { self.rom[src + i] } else { 0 };
+                        let b = if save {
+                            self.cart.dma_read(cart + i)
+                        } else if src.wrapping_add(i) < self.rom.len() {
+                            self.rom[src + i]
+                        } else {
+                            0
+                        };
                         if dst + i < self.rdram.len() {
                             self.rdram[dst + i] = b;
                         }
@@ -440,6 +459,7 @@ impl Bus {
                 _ => {},
             },
             0x0470_0000..=0x047F_FFFF => {},
+            0x0801_0000 => self.cart.command(v),
             0x0480_0000..=0x048F_FFFF => match phys & 0x1F {
                 0x00 => self.si_dram_addr = v & 0x00FF_FFFF,
                 0x04 => {

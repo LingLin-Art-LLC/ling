@@ -6,6 +6,7 @@
 //! deliberately not built yet — see the crate's Phase 2/3 plan for why
 //! that rewrite specifically is sequenced together with Phase 3's
 //! per-process address spaces instead of being done twice.
+pub mod aparena;
 pub mod frame;
 pub mod heap;
 pub mod highmem;

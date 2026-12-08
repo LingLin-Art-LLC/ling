@@ -67,7 +67,13 @@ pub fn site_of(host: &str) -> String {
 
 /// Name the site of the page being opened (its URL's host). Cookies flow only for this site.
 pub fn set_site(host: &str) {
+    flush(false);
     unsafe { *(&raw mut SITE) = site_of(host) };
+}
+
+/// The site of the page in the address bar.
+pub fn site() -> String {
+    unsafe { (*(&raw const SITE)).clone() }
 }
 
 fn same_site(host: &str) -> bool {
@@ -296,8 +302,32 @@ pub fn store_from_response(host: &str, req_path: &str, https: bool, headers: &st
         j.push(c);
     }
     if changed {
-        save();
+        // A page's responses each set cookies: writing the jar for every one cost ~0.8 s of
+        // disk time apiece (and a green thread's disk write stalls everything). Marked
+        // here; written at most every few seconds by `flush` (job polls, a new site).
+        unsafe { DIRTY = true };
     }
+}
+
+static mut DIRTY: bool = false;
+static mut SAVED_AT: u64 = 0;
+
+/// Write the jar if it changed and the last write is half a minute old (`force`: now, when
+/// Horizon closes). A write freezes the window (1-2 s on a slow disk), so not at every page.
+/// Only from the app's own thread, never a green thread mid-fetch.
+pub fn flush(force: bool) {
+    if crate::coro::in_coro() || !unsafe { DIRTY } {
+        return;
+    }
+    let t = crate::arch::timer::now_ms();
+    if !force && t.saturating_sub(unsafe { SAVED_AT }) < 30_000 {
+        return;
+    }
+    unsafe {
+        DIRTY = false;
+        SAVED_AT = t;
+    }
+    save();
 }
 
 fn ensure_loaded() {

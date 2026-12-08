@@ -239,6 +239,18 @@ static mut WRITERS_OPEN: u32 = 0;
 static mut FS_OWNER: i64 = -1;
 static mut FS_DEPTH: u32 = 0;
 
+/// A killed green thread held the FS lock: let it go (see netstack::forget_task).
+pub fn forget_task(key: i64) -> bool {
+    unsafe {
+        if FS_OWNER == key {
+            FS_OWNER = -1;
+            FS_DEPTH = 0;
+            return true;
+        }
+    }
+    false
+}
+
 pub struct FsGuard;
 impl FsGuard {
     pub fn new() -> Self {
@@ -494,6 +506,11 @@ fn read_leaf_manifest(manifest: &[u8], mlen: usize, out: &mut [u8], got: &mut us
 /// Returns the number of bytes written to `out` (truncated if `out` is
 /// smaller than the file), `Ok(None)` if the file doesn't exist.
 pub fn read_file_all(name: &str, out: &mut [u8]) -> Result<Option<usize>, ()> {
+    // the stall recorder names a slow read (a path walk is several disk reads)
+    crate::hitch::timed(b"file read (lingfs)", || read_file_all_untimed(name, out))
+}
+
+fn read_file_all_untimed(name: &str, out: &mut [u8]) -> Result<Option<usize>, ()> {
     let mut root = [0u8; BLOCK_SIZE];
     let Some(rlen) = read_file(name, &mut root)? else {
         return Ok(None);
@@ -948,6 +965,18 @@ pub fn write_path_any(path: &str, content: &[u8]) -> Result<(), ()> {
     commit_deep(path, (h, Kind::Blob, make_meta(MODE_FILE_DEFAULT, next_seq())), false)
 }
 
+/// Link content stored with a [`ContentWriter`] in at `path` (any depth, missing parents
+/// created) in one commit: the streamed counterpart of [`write_path_any`].
+pub fn link_file(path: &str, content: Hash) -> Result<(), ()> {
+    let _g = FsGuard::new();
+    commit_deep(path, (content, Kind::Blob, make_meta(MODE_FILE_DEFAULT, next_seq())), false)
+}
+
+/// The content hash of the file or folder at `path` (changes with anything in it).
+pub fn entry_hash(path: &str) -> Option<Hash> {
+    entry_at(path).map(|e| e.0)
+}
+
 /// The tree entry at `path` (hash, kind, meta); None when missing or root.
 fn entry_at(path: &str) -> Option<(Hash, Kind, Meta)> {
     let mut segs = [""; 16];
@@ -1217,4 +1246,23 @@ pub fn root_entry_count() -> usize {
     }
     let mut entries: TreeEntries = [EMPTY_TREE_ENTRY; MAX_TREE_ENTRIES];
     get_tree(&r, &mut entries).ok().flatten().unwrap_or(0)
+}
+
+/// (objects reachable from the current root, objects stored): the Trash app's "analyze".
+/// lingfs never frees an object until a compaction, so the difference is what one would reclaim.
+/// None when the tree refers to an object that is missing (the check failed).
+pub fn object_stats() -> Option<(usize, usize)> {
+    if !is_mounted() {
+        return None;
+    }
+    let live = live_objects(root())?;
+    Some((live.len(), unsafe { objects::OBJECTS.object_count } as usize))
+}
+
+/// The disk tools' "optimize" for lingfs: the same compaction commits run when the volume fills
+/// (everything live is rewritten into the other slot, the superblock last, so a failure leaves the
+/// old slot current). Ok(true) = compacted, Ok(false) = too little to gain / not possible now.
+pub fn compact_now() -> Result<bool, ()> {
+    let _g = FsGuard::new();
+    compact(root(), false)
 }

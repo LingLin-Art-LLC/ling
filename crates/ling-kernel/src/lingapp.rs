@@ -73,6 +73,35 @@ fn to_buffer_coords(x: f64, y: f64) -> (f64, f64) {
     }
 }
 
+/// The program's drawing coordinates (a UI layer's virtual pixels, a scaled window's pixels) on the
+/// screen the overlays are drawn on: (x, y, pixels per program pixel). The input method's box goes
+/// there, the same size whatever the program's scale.
+fn app_to_screen(x: f64, y: f64) -> (f64, f64, f64) {
+    let Some(w) = win() else { return (x, y, 1.0) };
+    let (mut x, mut y, mut k) = (x, y, 1.0);
+    let (mut fw, mut fh) = (w.w, w.h);
+    if let Some(l) = unsafe { (*(&raw const UI_LAYER)).as_ref() } {
+        if !l.direct && w.w > 0 && w.h > 0 {
+            let s = l.rw as f64 / w.w as f64;
+            x *= s;
+            y *= l.rh as f64 / w.h as f64;
+            k *= s;
+            fw = l.rw;
+            fh = l.rh;
+        }
+    }
+    if let Some((sw, sh)) = w.screen {
+        if fw > 0 && fh > 0 {
+            let (ox, oy, dw, dh) = fit_rect(fw, fh, sw, sh);
+            let s = dw as f64 / fw as f64;
+            x = ox as f64 + x * s;
+            y = oy as f64 + y * dh as f64 / fh as f64;
+            k *= s;
+        }
+    }
+    (x, y, k)
+}
+
 struct Glyph {
     w: usize,
     h: usize,
@@ -110,8 +139,25 @@ fn win() -> Option<&'static mut Window> {
     unsafe { (*(&raw mut WIN)).as_mut() }
 }
 
+/// The running program's canvas -- (pixels, width, height) -- for effects drawn in Rust
+/// (fsx_burn.rs: the Trash's "Burn all trash").
+pub fn canvas() -> Option<(&'static mut [u32], usize, usize)> {
+    let w = win()?;
+    let (cw, ch) = (w.w, w.h);
+    Some((&mut w.buf[..], cw, ch))
+}
+
 fn fonts() -> &'static mut Vec<Font> {
     unsafe { &mut *(&raw mut FONTS) }
+}
+
+/// An app ended: the glyphs every font rasterized for it go (they come back
+/// on demand). Fonts themselves stay -- they are shared by path and content
+/// across apps, so a relaunch gets the same ones without reading them again.
+pub fn fonts_trim() {
+    for f in fonts().iter_mut() {
+        f.cache.clear();
+    }
 }
 
 // ── Colour helpers (host semantics) ──────────────────────────────────────────
@@ -120,6 +166,21 @@ fn fonts() -> &'static mut Vec<Font> {
 fn blend(dst: u32, r: u32, g: u32, b: u32, a: f32) -> u32 {
     let mix = |s: u32, d: u32| ((s as f32 * a + d as f32 * (1.0 - a)) as u32).min(255);
     (mix(r, (dst >> 16) & 255) << 16) | (mix(g, (dst >> 8) & 255) << 8) | mix(b, dst & 255)
+}
+
+/// `blend` over a whole row in integer arithmetic, two channels per multiply
+/// (red+blue, then green): ~10x the float version, within one step of it.
+fn blend_row(row: &mut [u32], r: u32, g: u32, b: u32, a: f32) {
+    let a8 = ((a.clamp(0.0, 1.0) * 256.0) as u32).min(256);
+    let ia = 256 - a8;
+    let src_rb = ((r.min(255) << 16) | b.min(255)) * a8;
+    let src_g = (g.min(255) << 8) * a8;
+    for p in row.iter_mut() {
+        let d = *p;
+        let rb = (((d & 0x00FF_00FF) * ia + src_rb) >> 8) & 0x00FF_00FF;
+        let gg = (((d & 0x0000_FF00) * ia + src_g) >> 8) & 0x0000_FF00;
+        *p = rb | gg;
+    }
 }
 
 fn unpack(c: f64) -> (u32, u32, u32) {
@@ -275,6 +336,16 @@ fn px_notes(args: &[u64], a: Arg) {
 }
 
 fn px_rect_like(name: &[u8], a: Arg) {
+    // a thin upright bar may be a program's text caret: the input method's box goes next to the
+    // one that blinks (drivers/ime.rs `auto_caret`)
+    crate::drivers::ime::frame_drew();
+    if name == b"px_rect" {
+        let (bw, bh) = (a(2, 0.0), a(3, 0.0));
+        if (0.5..=3.5).contains(&bw) && (8.0..=80.0).contains(&bh) && a(5, 1.0) > 0.4 {
+            let (sx, sy, k) = app_to_screen(a(0, 0.0) + bw, a(1, 0.0));
+            crate::drivers::ime::caret_rect(libm::round(sx) as i32, libm::round(sy) as i32, libm::round(bh * k) as i32);
+        }
+    }
     let Some(w) = win() else { return };
     let (x, y, mut ww, mut hh) = (a(0, 0.0), a(1, 0.0), a(2, 0.0), a(3, 0.0));
     let (r, g, b, al);
@@ -304,15 +375,42 @@ fn px_rect_like(name: &[u8], a: Arg) {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        for yy in y0..y1 {
-            let row = (yy * bw) as usize;
-            if al >= 0.999 {
-                buf[row + x0 as usize..row + x1 as usize].fill(col);
-            } else {
-                for xx in x0..x1 {
-                    let i = row + xx as usize;
-                    buf[i] = blend(buf[i], r.min(255), g.min(255), b.min(255), al);
+        let (rx0, rx1) = (x0 as usize, x1 as usize);
+        if al >= 0.999 && (x1 - x0) as usize * (y1 - y0) as usize >= 256 * 1024 {
+            // a big opaque fill (a game's backdrop, every frame): its rows over the cores
+            let rows = (y1 - y0) as usize;
+            let (chunks, per) = crate::par::row_chunks(rows, 64);
+            let bp = crate::par::Shared(buf.as_mut_ptr());
+            let len = buf.len();
+            crate::par::for_each(chunks, &|c: usize| {
+                let buf = unsafe { core::slice::from_raw_parts_mut(bp.get(), len) };
+                for k in c * per..((c + 1) * per).min(rows) {
+                    let row = (y0 as usize + k) * bw as usize;
+                    buf[row + rx0..row + rx1].fill(col);
                 }
+            });
+        } else if al >= 0.999 {
+            for yy in y0..y1 {
+                let row = (yy * bw) as usize;
+                buf[row + rx0..row + rx1].fill(col);
+            }
+        } else if (x1 - x0) as usize * (y1 - y0) as usize >= 64 * 1024 {
+            // a big translucent panel: its rows over the cores (no allocation in the jobs)
+            let rows = (y1 - y0) as usize;
+            let (chunks, per) = crate::par::row_chunks(rows, 32);
+            let bp = crate::par::Shared(buf.as_mut_ptr());
+            let len = buf.len();
+            crate::par::for_each(chunks, &|c: usize| {
+                let buf = unsafe { core::slice::from_raw_parts_mut(bp.get(), len) };
+                for k in c * per..((c + 1) * per).min(rows) {
+                    let row = ((y0 as usize + k) * bw as usize) as usize;
+                    blend_row(&mut buf[row + rx0..row + rx1], r, g, b, al);
+                }
+            });
+        } else {
+            for yy in y0..y1 {
+                let row = (yy * bw) as usize;
+                blend_row(&mut buf[row + rx0..row + rx1], r, g, b, al);
             }
         }
     };
@@ -342,6 +440,12 @@ fn px_rrect(outline: bool, a: Arg) {
     let x1 = (libm::ceil(x + ww) as i32).min(cx1);
     let y0 = (libm::floor(y) as i32).max(cy0);
     let y1 = (libm::ceil(y + hh) as i32).min(cy1);
+    // wholly outside the clip (or empty): nothing to draw -- and the span clamps
+    // below need x0 <= x1 (`clamp` panics otherwise: Alt+Tab out of FLY for FUN
+    // hung the machine on a clipped desktop shape)
+    if x0 >= x1 || y0 >= y1 || !(ww > 0.0 && hh > 0.0) {
+        return;
+    }
     // The signed distance only matters near the border. Each row has a middle
     // span where d <= e (filled: e = -0.5 -> coverage 1; outline: e = -1 ->
     // coverage 0): with qy fixed, d = max(qx, qy) - rad when qy <= 0, else
@@ -351,7 +455,13 @@ fn px_rrect(outline: bool, a: Arg) {
     let inner = if outline { rad - 1.0 } else { rad - 0.5 };
     let (cr, cg, cb) = (r.min(255), g.min(255), b.min(255));
     let solid = (cr << 16) | (cg << 8) | cb;
-    for yy in y0..y1 {
+    // One row of the shape: touches only that row's pixels, so rows can go to
+    // different cores. A big translucent panel (the desktop's windows, dialogs,
+    // the sign-in card) is a blend per pixel: those go in bands over the cores.
+    let bp = crate::par::Shared(w.buf.as_mut_ptr());
+    let blen = w.buf.len();
+    let do_row = |yy: i32| {
+        let wbuf = unsafe { core::slice::from_raw_parts_mut(bp.get(), blen) };
         let py = (yy as f64 + 0.5) - ccy;
         let qy = libm::fabs(py) - (hy - rad);
         let (mut sx0, mut sx1) = (x1, x1); // [sx0, sx1): the middle span
@@ -366,11 +476,9 @@ fn px_rrect(outline: bool, a: Arg) {
         if !outline && sx0 < sx1 {
             let row = (yy * bw) as usize;
             if al >= 0.999 {
-                w.buf[row + sx0 as usize..row + sx1 as usize].fill(solid);
+                wbuf[row + sx0 as usize..row + sx1 as usize].fill(solid);
             } else {
-                for i in row + sx0 as usize..row + sx1 as usize {
-                    w.buf[i] = blend(w.buf[i], cr, cg, cb, al);
-                }
+                blend_row(&mut wbuf[row + sx0 as usize..row + sx1 as usize], cr, cg, cb, al);
             }
         }
         for xx in (x0..sx0).chain(sx1..x1) {
@@ -387,7 +495,20 @@ fn px_rrect(outline: bool, a: Arg) {
                 continue;
             }
             let i = (yy * bw + xx) as usize;
-            w.buf[i] = blend(w.buf[i], r, g, b, al * cov);
+            wbuf[i] = blend(wbuf[i], r, g, b, al * cov);
+        }
+    };
+    let rows = (y1 - y0) as usize;
+    if al < 0.999 && rows * (x1 - x0) as usize >= 64 * 1024 {
+        let (chunks, per) = crate::par::row_chunks(rows, 32);
+        crate::par::for_each(chunks, &|c: usize| {
+            for k in c * per..((c + 1) * per).min(rows) {
+                do_row(y0 + k as i32);
+            }
+        });
+    } else {
+        for yy in y0..y1 {
+            do_row(yy);
         }
     }
 }
@@ -419,6 +540,71 @@ fn px_disc(ring: bool, a: Arg) {
             w.buf[i] = blend(w.buf[i], r.min(255), g.min(255), b.min(255), al * cov);
         }
     }
+}
+
+fn num_list(args: &[u64], i: usize) -> Vec<f64> {
+    match args.get(i) {
+        Some(&v) => crate::lingrt::list_items(v).iter().map(|&x| to_f64(x)).collect(),
+        None => Vec::new(),
+    }
+}
+
+/// px_lines(ea, eb, px, py, pd, colour, alpha, esel, sel_colour): a whole mesh's edges in one call (host
+/// daw.rs). Edges with an end behind the near plane (pd <= 0.05) are skipped; edges flagged in esel get a
+/// doubled highlight line.
+fn px_lines(args: &[u64]) {
+    let (ea, eb, px, py, pd, esel) = (num_list(args, 0), num_list(args, 1), num_list(args, 2), num_list(args, 3), num_list(args, 4), num_list(args, 7));
+    let n = |i: usize| args.get(i).map(|&v| to_f64(v)).unwrap_or(0.0);
+    let (col, alpha, scol) = (n(5), n(6), n(8));
+    let np = px.len().min(py.len()).min(pd.len());
+    for i in 0..ea.len().min(eb.len()) {
+        let (a, b) = (ea[i] as usize, eb[i] as usize);
+        if a >= np || b >= np || !(pd[a] > 0.05) || !(pd[b] > 0.05) {
+            continue;
+        }
+        let line = |x0: f64, y0: f64, x1: f64, y1: f64, c: f64, al: f64| {
+            let v = [x0, y0, x1, y1, c, al];
+            px_line(&|k: usize, d: f64| v.get(k).copied().unwrap_or(d));
+        };
+        if i < esel.len() && esel[i] > 0.5 {
+            line(px[a], py[a], px[b], py[b], scol, 1.0);
+            line(px[a] + 1.0, py[a], px[b] + 1.0, py[b], scol, 0.6);
+        } else {
+            line(px[a], py[a], px[b], py[b], col, alpha);
+        }
+    }
+}
+
+/// px_dots(px, py, pd, vsel, active, colour, sel_colour, active_colour): vertex markers for a whole mesh.
+fn px_dots(args: &[u64]) {
+    let (px, py, pd, vsel) = (num_list(args, 0), num_list(args, 1), num_list(args, 2), num_list(args, 3));
+    let n = |i: usize| args.get(i).map(|&v| to_f64(v)).unwrap_or(0.0);
+    let (act, col, scol, acol) = (n(4), n(5), n(6), n(7));
+    for i in 0..px.len().min(py.len()).min(pd.len()) {
+        if !(pd[i] > 0.05) {
+            continue;
+        }
+        let v = if i < vsel.len() && vsel[i] > 0.5 {
+            [px[i] - 2.0, py[i] - 2.0, 5.0, 5.0, if i as f64 == act { acol } else { scol }]
+        } else {
+            [px[i] - 1.0, py[i] - 1.0, 3.0, 3.0, col]
+        };
+        px_rect_like(b"px_rect", &|k: usize, d: f64| v.get(k).copied().unwrap_or(d));
+    }
+}
+
+/// One antialiased segment in a packed `0xRRGGBB` colour (the widgets' strokes).
+fn draw_segment(x0: f64, y0: f64, x1: f64, y1: f64, c: f64) {
+    let l = |i: usize, d: f64| match i {
+        0 => x0,
+        1 => y0,
+        2 => x1,
+        3 => y1,
+        4 => c,
+        5 => 1.0,
+        _ => d,
+    };
+    px_line(&l);
 }
 
 fn px_line(a: Arg) {
@@ -628,6 +814,23 @@ pub(crate) fn ui_font() -> Option<usize> {
     }
 }
 
+/// The Daemon stacked font (drivers/ime.rs `DAEMON_TTF`), loaded the first time Daemon text shows.
+static mut DAEMON_FONT: i64 = -2;
+
+pub(crate) fn daemon_font() -> Option<usize> {
+    unsafe {
+        if DAEMON_FONT == -2 {
+            DAEMON_FONT = -1;
+            if let Ok(fd) = fontdue::Font::from_bytes(crate::drivers::ime::DAEMON_TTF, fontdue::FontSettings::default()) {
+                let f = fonts();
+                f.push(Font { fd, cache: BTreeMap::new() });
+                DAEMON_FONT = (f.len() - 1) as i64;
+            }
+        }
+        if DAEMON_FONT >= 0 { Some(DAEMON_FONT as usize) } else { None }
+    }
+}
+
 /// Characters that are drawn two cells wide (CJK, Hangul, kana, full-width forms).
 pub(crate) fn wide_char(c: char) -> bool {
     let u = c as u32;
@@ -639,6 +842,7 @@ pub(crate) fn wide_char(c: char) -> bool {
         || (0xFF00..=0xFF60).contains(&u)
         || (0xFFE0..=0xFFE6).contains(&u)
         || (0x20000..=0x3FFFD).contains(&u)
+        || crate::drivers::ime::is_daemon(c)
 }
 
 /// Is `c` a zero-width mark in the UI font (it goes onto the character before it)?
@@ -666,14 +870,20 @@ pub(crate) fn utf8_cells_overlay(row: &[u8], cell_w: i32, cell_h: i32, max_cells
         let good = core::str::from_utf8(row).err().map(|e| e.valid_up_to()).unwrap_or(0);
         return utf8_cells_overlay(&row[..good], cell_w, cell_h, max_cells, put);
     };
-    let f = &mut fonts()[fid];
+    let dfid = daemon_font();
     let mut last_x = 0i32;
     for (k, c) in s.char_indices() {
         if (c as u32) < 0x80 || k >= max_cells {
             continue;
         }
+        // Daemon text (the input method's stacked script) comes from its own font
+        let daemon = crate::drivers::ime::is_daemon(c);
+        let f = &mut fonts()[match dfid {
+            Some(d) if daemon => d,
+            _ => fid,
+        }];
         let wide = wide_char(c);
-        let cells = if wide { 2.min(c.len_utf8()) } else { 1 } as i32;
+        let cells = if daemon { 3 } else if wide { 2.min(c.len_utf8()) } else { 1 } as i32;
         // narrow text fits the cell height; wide glyphs need 16 px to stay legible
         // narrow text at the 8x8 font's letter size (its x-height), wide glyphs at 16 px or more
         let px = if wide { (cell_h.max(16) as f32) * 0.95 } else { cell_h as f32 * 1.25 };
@@ -743,6 +953,11 @@ fn font_fallback(id: f64, fb: f64, scale: f64) -> f64 {
 /// The font that draws `c` for font `id`, and the size factor: `id` when it has the glyph (or
 /// none down its fallback chain does), else the first fallback that has it.
 fn pick(id: usize, c: char) -> (usize, f32) {
+    if crate::drivers::ime::is_daemon(c) {
+        if let Some(d) = daemon_font() {
+            return (d, 1.0);
+        }
+    }
     let fbs = font_fb();
     if c.is_whitespace() || c.is_control() || fbs.get(id).map_or(true, |f| f.is_none()) {
         return (id, 1.0);
@@ -798,6 +1013,11 @@ fn px_text(args: &[u64]) {
     let (cx0, cy0, cx1, cy1) = clip_box(w);
     if y > cy1 as f32 || y + px * 1.3 < cy0 as f32 || x > cx1 as f32 {
         return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::a11y::noting() {
+        let (sx, sy, k) = app_to_screen(x as f64, y as f64);
+        crate::a11y::note(sx, sy, measure(fid0, &text, px) as f64 * k, px as f64 * 1.2 * k, &text);
     }
     let baseline = libm::roundf(y + ascent(f, px)) as i32;
     let bw = w.w as i32;
@@ -871,12 +1091,18 @@ fn px_fit(args: &[u64]) -> u64 {
 
 // ── Window ───────────────────────────────────────────────────────────────────
 
+/// A fullscreen game's frame height when it does not ask for one.
+#[cfg(target_arch = "x86_64")]
+const DEFAULT_RENDER_H: f64 = 1080.0;
+#[cfg(not(target_arch = "x86_64"))]
+const DEFAULT_RENDER_H: f64 = 720.0;
+
 /// Standard modes up to what the back buffer holds, and no larger than the
 /// display's preferred (EDID) mode when it is known. The live mode is always
 /// in the list.
 fn display_modes() -> Vec<(u32, u32)> {
-    const CANDIDATES: [(u32, u32); 7] =
-        [(640, 480), (800, 600), (1024, 768), (1280, 720), (1366, 768), (1600, 900), (1920, 1080)];
+    const CANDIDATES: [(u32, u32); 9] =
+        [(640, 480), (800, 600), (1024, 768), (1280, 720), (1366, 768), (1600, 900), (1920, 1080), (2560, 1440), (2560, 1600)];
     #[cfg(target_arch = "aarch64")]
     let pref = crate::arch::mailbox::edid_preferred_resolution();
     #[cfg(not(target_arch = "aarch64"))]
@@ -889,6 +1115,8 @@ fn display_modes() -> Vec<(u32, u32)> {
             Some((pw, ph)) if pw > 0 && ph > 0 => w <= pw && h <= ph,
             _ => true,
         })
+        // the back buffer holds it (2560x1600 on a PC, 1080p on the Pi)
+        .filter(|&(w, h)| (w as usize) * (h as usize) <= framebuffer::max_pixels())
         .collect();
     if cur.0 > 0 && !out.contains(&cur) {
         out.push(cur);
@@ -964,7 +1192,36 @@ pub fn launch(name: &str) -> bool {
     app_run(name)
 }
 
+/// Extra command-line words for the next `app_run` (`--open <path> --open-seq <n>`).
+static mut OPEN_ARGS: Vec<String> = Vec::new();
+static mut OPEN_SEQ: u64 = 0;
+
+/// Files' file associations: start app `name` with `--open <path>`, or -- when
+/// it is already running (suspended) -- hand it the new command line and switch
+/// back into it; the app polls `get_args()` for a changed `--open-seq`.
+fn app_open(name: &str, path: &str) -> bool {
+    let seq = unsafe {
+        OPEN_SEQ += 1;
+        OPEN_SEQ
+    };
+    let words = alloc::vec![String::from("--open"), String::from(path), String::from("--open-seq"), alloc::format!("{seq}")];
+    crate::console_write(alloc::format!("app: {name} opens {path}\n").as_bytes());
+    let parked = parked_apps().iter().find(|a| a.name == name).map(|a| a.park);
+    if let Some(ticket) = parked {
+        crate::lingrt::set_parked_args(ticket, words);
+        return app_resume(name);
+    }
+    unsafe { *(&raw mut OPEN_ARGS) = words };
+    let ok = app_run(name);
+    unsafe { (*(&raw mut OPEN_ARGS)).clear() };
+    ok
+}
+
 fn app_run(name: &str) -> bool {
+    // not from inside a parked app's background turn
+    if bg_ticking() {
+        return false;
+    }
     // `ling:<path>`: a `.ling` script (Files double-click), run by the
     // in-kernel compiler + interpreter like `ling run <path>`.
     if let Some(path) = name.strip_prefix("ling:") {
@@ -988,6 +1245,10 @@ fn app_run(name: &str) -> bool {
         return false;
     };
     let top = (stack + (4096u64 << APP_STACK_ORDER)) & !0xF;
+    unsafe {
+        core::slice::from_raw_parts_mut(stack as *mut u64, (APP_STACK_GUARD / 8) as usize).fill(APP_STACK_PAINT);
+        APP_STACK_WARNED = false;
+    }
     // The desktop's window and file scope go aside while the app has the screen.
     let host = host_put_aside();
     // Its settings and caches under Programs/<App>, its projects under
@@ -996,7 +1257,8 @@ fn app_run(name: &str) -> bool {
     let home = crate::vfs::home();
     let programs = alloc::format!("{home}/Programs/{folder}");
     let projects = alloc::format!("{home}/Projects/{folder}");
-    if crate::vfs::ready() {
+    // (the installer keeps no files, and may run before anyone signed in)
+    if crate::vfs::ready() && name != "lingsetup" {
         crate::vfs::mkdir(&programs);
         crate::vfs::mkdir(&projects);
     }
@@ -1004,9 +1266,11 @@ fn app_run(name: &str) -> bool {
     crate::vfs::set_projects_root(&projects);
     crate::vfs::set_image_root(&alloc::format!("apps/{name}"));
     // Programs/<App>/args: the app's command line (e.g. Ling Wallet's `--peer host:port`)
-    let args: Vec<String> = crate::vfs::read(&alloc::format!("{programs}/args"))
+    let mut args: Vec<String> = crate::vfs::read(&alloc::format!("{programs}/args"))
         .map(|b| String::from_utf8_lossy(&b).split_whitespace().map(String::from).collect())
         .unwrap_or_default();
+    // `os_app_open`: the document Files asked this app to open
+    args.extend(unsafe { core::mem::take(&mut *(&raw mut OPEN_ARGS)) });
     if !args.is_empty() {
         crate::console_write(alloc::format!("app: {name} args: {}\n", args.join(" ")).as_bytes());
     }
@@ -1017,7 +1281,7 @@ fn app_run(name: &str) -> bool {
     let sp = unsafe { fresh_stack(top) };
     unsafe { PEN_ALPHA = 1.0 };
     unsafe {
-        *(&raw mut ACTIVE_APP) = Some(AppCtx { name: String::from(name), stack, top, sp, win: None, dot: false, scope: None, park: 0, buf_mode: false, buf: String::new(), done: false, esc_parks: false });
+        *(&raw mut ACTIVE_APP) = Some(AppCtx::new(name, stack, top, sp));
         *(&raw mut PENDING_ENTRY) = Some(entry);
         // Runs the app on its stack until it suspends or returns.
         ling_switch_stack(&raw mut HOST_SP, sp);
@@ -1059,6 +1323,74 @@ struct AppCtx {
     /// `os_option("esc_minimizes", 1)`: an Esc the app does not use parks it
     /// (like Minimize) instead of closing it.
     esc_parks: bool,
+    /// Background activity it asked for (`os_app_background`): BG_NONE (frozen
+    /// while hidden, the default), BG_AUDIO_MODE or BG_MONITOR.
+    bg: u8,
+    /// When its next background turn is due (timer us).
+    bg_next_us: u64,
+    /// `os_option("pause_when_hidden", 1)`: its kernel-side music (the DAW
+    /// transport) pauses when it is parked, even with background audio on.
+    pause_hidden: bool,
+    /// It drove the DAW engine (`daw_*`) / the host tone voices (`audio_tone`).
+    daw: bool,
+    tones: bool,
+    /// Its owner id in the resource ledger (appres.rs): a fresh one per launch.
+    uid: u32,
+}
+
+/// The last owner id handed out (0 is the desktop / the system).
+static mut APP_SEQ: u32 = 0;
+
+const BG_NONE: u8 = 0;
+/// Keeps its sound going: a turn about 30 times a second.
+const BG_AUDIO_MODE: u8 = 1;
+/// Keeps watching (and maybe chiming): a turn 4 times a second.
+const BG_MONITOR: u8 = 2;
+
+impl AppCtx {
+    fn new(name: &str, stack: u64, top: u64, sp: u64) -> AppCtx {
+        AppCtx {
+            name: String::from(name),
+            stack,
+            top,
+            sp,
+            win: None,
+            dot: false,
+            scope: None,
+            park: 0,
+            buf_mode: false,
+            buf: String::new(),
+            done: false,
+            esc_parks: false,
+            bg: BG_NONE,
+            bg_next_us: 0,
+            pause_hidden: false,
+            daw: false,
+            tones: false,
+            uid: unsafe {
+                APP_SEQ = APP_SEQ.wrapping_add(1).max(1);
+                APP_SEQ
+            },
+        }
+    }
+}
+
+/// Who owns a resource made right now (appres.rs): the app whose code is
+/// running -- the one with the screen, the parked one having a background
+/// turn, or the app that started the running green thread -- else 0 (the
+/// desktop, a boot service, kernel-side players).
+pub fn res_owner() -> u32 {
+    // a scheduler task (the SSH server, a chat listener) is never an app's
+    if !crate::proc::sched::is_main() {
+        return 0;
+    }
+    if let Some(owner) = crate::coro::current_owner() {
+        if let Some(a) = active_app().filter(|a| a.name == owner) {
+            return a.uid;
+        }
+        return parked_apps().iter().find(|a| a.name == owner).map(|a| a.uid).unwrap_or(0);
+    }
+    active_app().map(|a| a.uid).unwrap_or(0)
 }
 
 /// The desktop's state while an app has the screen.
@@ -1068,14 +1400,109 @@ struct Host {
     scope: crate::vfs::Scope,
 }
 
-const APP_STACK_ORDER: usize = 9; // 2 MiB
+// 8 MiB: Horizon styling and laying out a big page (Wikipedia's 1.5 MB articles) went past the
+// old 2 MiB and wrote over whatever memory lay below the stack (a corrupted store BTree, random
+// faults). The lowest APP_STACK_GUARD bytes are painted and checked at every present().
+const APP_STACK_ORDER: usize = 11;
+const APP_STACK_GUARD: u64 = 256 * 1024;
+const APP_STACK_PAINT: u64 = 0x4150_505f_5354_4b21; // APP_STK!
+static mut APP_STACK_WARNED: bool = false;
+
+/// The running app's stack (bottom, top), for the fault report.
+pub fn app_stack() -> Option<(u64, u64)> {
+    unsafe { (*(&raw const ACTIVE_APP)).as_ref().map(|c| (c.stack, c.top)) }
+}
+
+/// Has the running app's stack reached its guard zone? Says so once, loudly.
+pub fn app_stack_check() {
+    let Some((bottom, _)) = app_stack() else { return };
+    if unsafe { APP_STACK_WARNED } {
+        return;
+    }
+    // the top of the guard zone is reached first
+    let g = unsafe { core::slice::from_raw_parts((bottom + APP_STACK_GUARD - 4096) as *const u64, 512) };
+    if g.iter().any(|&w| w != APP_STACK_PAINT) {
+        unsafe { APP_STACK_WARNED = true };
+        crate::console_write(b"app: STACK NEARLY FULL -- the app used more than 7.75 MiB of its 8 MiB stack\n");
+    }
+}
 static mut ACTIVE_APP: Option<AppCtx> = None;
 static mut PARKED_APPS: Vec<AppCtx> = Vec::new();
 /// The desktop's sp while an app runs (the switch's saved frame).
 static mut HOST_SP: u64 = 0;
 static mut PENDING_ENTRY: Option<crate::AppEntry> = None;
-/// Settings > Sound: pause LingStationX's transport when it is suspended or closes.
-static mut PAUSE_AUDIO: bool = true;
+/// A `ling run` program about to start on a stack of its own; returns its error.
+type ScriptBody = alloc::boxed::Box<dyn FnOnce() -> Option<String>>;
+static mut PENDING_SCRIPT: Option<ScriptBody> = None;
+/// The error the last script to end left, for `run_script` to hand back.
+static mut SCRIPT_ERROR: Option<String> = None;
+
+/// May a `ling run` program get a stack of its own here? Only straight from the
+/// desktop or the console: not inside another app, an isolate or the SSH server.
+pub fn can_run_script() -> bool {
+    crate::proc::sched::is_main() && crate::coro::current() == 0 && active_app().is_none() && !bg_ticking()
+}
+
+/// Back into the parked `ling run` program `name`; false when it is not parked.
+pub fn resume_script(name: &str) -> bool {
+    can_run_script() && app_resume(name)
+}
+
+/// Run a `ling run` program like a bundled app: on its own stack, parkable with
+/// Alt+Tab. Returns when it ends (with its error, if one stopped it) or parks.
+pub fn run_script(name: &str, body: ScriptBody) -> Option<String> {
+    let Some(stack) = crate::mm::frame::alloc_frames(APP_STACK_ORDER) else {
+        return body();
+    };
+    let top = (stack + (4096u64 << APP_STACK_ORDER)) & !0xF;
+    unsafe {
+        core::slice::from_raw_parts_mut(stack as *mut u64, (APP_STACK_GUARD / 8) as usize).fill(APP_STACK_PAINT);
+        APP_STACK_WARNED = false;
+        PEN_ALPHA = 1.0;
+        *(&raw mut SCRIPT_ERROR) = None;
+    }
+    let host = host_put_aside();
+    unsafe {
+        let sp = fresh_stack(top);
+        *(&raw mut ACTIVE_APP) = Some(AppCtx::new(name, stack, top, sp));
+        *(&raw mut PENDING_SCRIPT) = Some(body);
+        ling_switch_stack(&raw mut HOST_SP, sp);
+    }
+    app_came_back(host);
+    unsafe {
+        PEN_ALPHA = 1.0;
+        (*(&raw mut SCRIPT_ERROR)).take()
+    }
+}
+
+/// `ling:home/x/pkg-LingStars/src/start.ling` -> `LingStars`: the package or
+/// project folder a script belongs to, else its file name.
+fn script_title(name: &str) -> Option<String> {
+    let path = name.strip_prefix("ling:")?;
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    if let Some(p) = parts.iter().find_map(|p| p.strip_prefix("pkg-")) {
+        return Some(String::from(p));
+    }
+    let file = parts.last()?.trim_end_matches(".ling");
+    let folder = parts.iter().rev().skip(1).find(|p| **p != "src");
+    Some(String::from(match (file, folder) {
+        ("main" | "start", Some(f)) => f,
+        _ => file,
+    }))
+}
+/// Settings > Sound > "Let apps play audio in the background" (`os_option("bg_audio")`):
+/// a parked app's music keeps playing and apps that asked for it
+/// (`os_app_background`) keep getting turns. Off: every parked app freezes and
+/// its sound stops.
+static mut BG_AUDIO: bool = true;
+/// A parked app is having a background turn (on its own stack, from some
+/// frame's `present`); `BG_RET_SP` is where its `present` switches back to,
+/// `BG_FG_TOP` the stack top of the app it interrupted (0 = the desktop's).
+static mut BG_TICK: bool = false;
+static mut BG_RET_SP: u64 = 0;
+static mut BG_FG_TOP: u64 = 0;
+/// Round robin over the parked apps that want turns.
+static mut BG_RR: usize = 0;
 
 fn parked_apps() -> &'static mut Vec<AppCtx> {
     unsafe { &mut *(&raw mut PARKED_APPS) }
@@ -1180,12 +1607,22 @@ extern "C" fn app_trampoline() -> ! {
     if let Some(e) = entry {
         crate::lingrt::run_isolated(e);
     }
+    let script = unsafe { (*(&raw mut PENDING_SCRIPT)).take() };
+    if let Some(body) = script {
+        let err = body();
+        if let Some(e) = &err {
+            crate::console_write(alloc::format!("ling run: {e}\n").as_bytes());
+        }
+        unsafe { *(&raw mut SCRIPT_ERROR) = err };
+    }
     if let Some(a) = active_app() {
         a.done = true;
     }
     unsafe {
         let mut gone = 0u64;
-        ling_switch_stack(&raw mut gone, HOST_SP);
+        // it may end during a background turn: back to whoever gave it the turn
+        let to = if BG_TICK { BG_RET_SP } else { HOST_SP };
+        ling_switch_stack(&raw mut gone, to);
     }
     loop {}
 }
@@ -1212,6 +1649,7 @@ fn input_reset() {
     input.held = [0; 8];
     input.prev_held = [0; 8];
     crate::drivers::ime::reset();
+    ime_forget();
 }
 
 /// Back on the desktop's stack after an app suspended or returned.
@@ -1221,9 +1659,6 @@ fn app_came_back(host: Host) {
     unsafe {
         core::ptr::write(&raw mut WIN, host.win);
         CURSOR_DOT = host.dot;
-        if PAUSE_AUDIO {
-            crate::lingdaw::pause_transport();
-        }
     }
     input_reset();
     // The desktop's text boxes want the typed-since-last behavior: drop any
@@ -1240,20 +1675,58 @@ fn app_came_back(host: Host) {
         crate::console_write(c.name.as_bytes());
         if c.done {
             crate::console_write(b" returned\n");
-            // its isolates and workers end with it
-            crate::coro::kill_owner(&c.name);
-            crate::mm::frame::free_frames(c.stack, APP_STACK_ORDER);
-            // and LingAnime's paint document with it
-            crate::drivers::artpaint::app_ended(&c.name);
+            app_finished(c);
         } else {
             crate::console_write(b" suspended\n");
+            app_parked_audio(&c);
             parked_apps().push(c);
         }
     }
 }
 
+/// An app's entry returned: what it leaves behind goes with it.
+fn app_finished(c: AppCtx) {
+    // a closed DAW / tone app falls silent
+    if c.daw {
+        crate::lingdaw::pause_transport();
+    }
+    if c.tones {
+        crate::drivers::sfx::tones_off();
+    }
+    // its volume levels too (a game's master at 0 left every later program silent) -- unless
+    // another app is still parked and playing at the levels it chose
+    if parked_apps().is_empty() {
+        crate::drivers::sfx::reset_levels();
+    }
+    // its isolates and workers end with it (and the locks they held)
+    let (threads, locks, socks) = crate::coro::kill_owner(&c.name);
+    crate::lingc::interp::forget_owner(c.uid);
+    crate::mm::frame::free_frames(c.stack, APP_STACK_ORDER);
+    // and LingAnime's paint document with it
+    crate::drivers::artpaint::app_ended(&c.name);
+    // its sounds, sockets, 3-D objects, pictures (appres.rs)
+    crate::appres::app_ended(c.uid, &c.name, "quit", (threads, locks, socks), (4096u64 << APP_STACK_ORDER) / 1024);
+}
+
+/// An app just went off screen (Alt+Tab, Minimize, the idle lock): its sound
+/// keeps playing unless background audio is off or it asked to pause when
+/// hidden. An app that gets no background turns can't switch its tone voices
+/// off any more, so they are switched off for it.
+fn app_parked_audio(c: &AppCtx) {
+    let bg_on = unsafe { BG_AUDIO };
+    if c.daw && (!bg_on || c.pause_hidden) {
+        crate::lingdaw::pause_transport();
+    }
+    if c.tones && !(bg_on && c.bg != BG_NONE) {
+        crate::drivers::sfx::tones_off();
+    }
+}
+
 /// Switch back into a suspended app; returns when it suspends again or ends.
 fn app_resume(name: &str) -> bool {
+    if bg_ticking() {
+        return false;
+    }
     let Some(i) = parked_apps().iter().position(|a| a.name == name) else { return false };
     let ctx = parked_apps().remove(i);
     let sp = ctx.sp;
@@ -1278,6 +1751,14 @@ fn app_suspend() {
     if let Some((ww, wh)) = dims {
         thumb_store(alloc::format!("app:{aname}"), 0, 0, ww, wh, 124, 64);
     }
+    app_park_out(a, unsafe { HOST_SP });
+}
+
+/// Inside the running app: put its window, file scope, Ling scope and text
+/// buffer into its context and switch to `to` (the desktop's stack, or the
+/// frame that gave it a background turn). Continues here when it is resumed
+/// -- for the screen or for another background turn -- and takes them back.
+fn app_park_out(a: &mut AppCtx, to: u64) {
     a.win = unsafe { core::ptr::replace(&raw mut WIN, None) };
     a.dot = unsafe { CURSOR_DOT };
     a.scope = Some(crate::vfs::take_scope());
@@ -1287,7 +1768,7 @@ fn app_suspend() {
     a.buf_mode = input.buf_mode;
     a.buf = core::mem::take(&mut input.buf);
     let sp_slot = &raw mut a.sp;
-    unsafe { ling_switch_stack(sp_slot, HOST_SP) };
+    unsafe { ling_switch_stack(sp_slot, to) };
     // Resumed: the context is back in ACTIVE_APP (it moved meanwhile).
     if let Some(a) = active_app() {
         unsafe {
@@ -1303,7 +1784,162 @@ fn app_suspend() {
         input.buf_mode = a.buf_mode;
         input.buf = core::mem::take(&mut a.buf);
     }
-    input_reset();
+    // (a background turn runs on a swapped-out, empty input: the input
+    // method's composition belongs to the app on screen and stays)
+    if !unsafe { BG_TICK } {
+        input_reset();
+    }
+}
+
+// ── Background turns for parked apps ─────────────────────────────────────────
+// Kernel-side sound (the DAW engine, sfx/music voices, the media player, video
+// sound) is pulled by the mixer from every frame's `present`, whoever's frame
+// it is, so it plays on under any app. An app that has to run Ling code to
+// keep its sound or watching going (LingSys) asks for turns with
+// `os_app_background("audio" | "monitor")`: while it is parked, one frame of
+// whoever is on screen in a while switches to its stack, the app runs its loop
+// once up to its next `present` and switches straight back. During that turn
+// it sees no input and no pointer, `os_app_visible()` is false (it can skip
+// drawing; what it draws goes into its own off-screen window), and the screen
+// app's window, input, scopes and draw state are put aside and restored.
+// Turns are rationed: at most one per frame, and an app whose turn is
+// expensive gets fewer (its turns use at most ~1/12 of the time).
+
+/// The running app called a `daw_*` builtin (lingdaw.rs).
+pub fn note_daw_use() {
+    if let Some(a) = active_app() {
+        a.daw = true;
+    }
+}
+
+/// The running app set a host tone voice (`audio_tone`, hostcompat.rs).
+pub fn note_tone_use() {
+    if let Some(a) = active_app() {
+        a.tones = true;
+    }
+}
+
+/// In a parked app's background turn (its `present` hands the turn back).
+pub fn bg_ticking() -> bool {
+    unsafe { BG_TICK }
+}
+
+/// `present` during a background turn: hand the turn back to the frame that
+/// gave it. Continues when the app gets its next turn or the screen.
+fn bg_yield() {
+    // a UI layer left open is folded back into the app's own window
+    ui_end();
+    let Some(a) = active_app() else { return };
+    app_park_out(a, unsafe { BG_RET_SP });
+}
+
+fn input_empty() -> Input {
+    Input {
+        text: String::new(),
+        buf_mode: false,
+        buf: String::new(),
+        esc_num: 0,
+        esc_args: [0; 3],
+        esc_argi: 0,
+        esc_mouse: false,
+        pressed: Vec::new(),
+        esc: 0,
+        quit: false,
+        held: [0; 8],
+        prev_held: [0; 8],
+        wheel: 0,
+    }
+}
+
+/// From a frame's `present` (the desktop's or a running app's): give one
+/// parked app that wants background turns its turn, when one is due.
+fn bg_apps_tick() {
+    if unsafe { BG_TICK || !BG_AUDIO } || crate::coro::in_coro() {
+        return;
+    }
+    let apps = parked_apps();
+    let n = apps.len();
+    if n == 0 {
+        return;
+    }
+    let now = crate::arch::timer::now_us();
+    let start = unsafe { BG_RR } % n;
+    let Some(i) = (0..n).map(|k| (start + k) % n).find(|&i| apps[i].bg != BG_NONE && apps[i].bg_next_us <= now) else { return };
+    unsafe { BG_RR = i + 1 };
+    bg_turn(i);
+}
+
+/// One background turn for `parked_apps()[i]`.
+fn bg_turn(i: usize) {
+    let ctx = parked_apps().remove(i);
+    let sp = ctx.sp;
+    let t0 = crate::arch::timer::now_us();
+    // whoever has the screen steps aside: the app (its Ling scope parks),
+    // or the desktop
+    let fg = unsafe { (*(&raw mut ACTIVE_APP)).take() };
+    let fg_park = if fg.is_some() { crate::lingrt::park_scope() } else { 0 };
+    let win = unsafe { core::ptr::replace(&raw mut WIN, None) };
+    let dot = unsafe { core::mem::replace(&mut *(&raw mut CURSOR_DOT), false) };
+    let scope = crate::vfs::take_scope();
+    let input = unsafe { core::ptr::replace(&raw mut INPUT, input_empty()) };
+    let ui_layer = unsafe { (*(&raw mut UI_LAYER)).take() };
+    let ui_overlays = unsafe { core::mem::take(&mut *(&raw mut UI_OVERLAYS)) };
+    let (color, was_down, frame_down, delta, esc_seen) = unsafe { (GFX_COLOR, MOUSE_WAS_DOWN, FRAME_DOWN.take(), MOUSE_DELTA, ESC_SEEN) };
+    unsafe {
+        MOUSE_WAS_DOWN = false;
+        MOUSE_DELTA = (0.0, 0.0);
+        BG_FG_TOP = fg.as_ref().map(|a| a.top).unwrap_or(0);
+        *(&raw mut ACTIVE_APP) = Some(ctx);
+        BG_TICK = true;
+        ling_switch_stack(&raw mut BG_RET_SP, sp);
+        BG_TICK = false;
+    }
+    let b = unsafe { (*(&raw mut ACTIVE_APP)).take() };
+    // everything back the way the screen's frame left it
+    crate::vfs::restore_scope(scope);
+    unsafe {
+        let _ = core::ptr::replace(&raw mut WIN, win);
+        CURSOR_DOT = dot;
+        *(&raw mut INPUT) = input;
+        *(&raw mut UI_LAYER) = ui_layer;
+        let theirs = core::mem::replace(&mut *(&raw mut UI_OVERLAYS), ui_overlays);
+        for (v, _, _) in theirs {
+            ui_give(v);
+        }
+        GFX_COLOR = color;
+        MOUSE_WAS_DOWN = was_down;
+        FRAME_DOWN = frame_down;
+        MOUSE_DELTA = delta;
+        ESC_SEEN = esc_seen;
+    }
+    if fg.is_some() {
+        crate::lingrt::unpark_scope(fg_park);
+    }
+    unsafe { *(&raw mut ACTIVE_APP) = fg };
+    let Some(mut c) = b else { return };
+    if c.done {
+        crate::console_write(b"app: ");
+        crate::console_write(c.name.as_bytes());
+        crate::console_write(b" returned (in the background)\n");
+        app_finished(c);
+        return;
+    }
+    let now = crate::arch::timer::now_us();
+    let cost = now.saturating_sub(t0);
+    // (the log shows that turns happen, and what they cost)
+    static mut TURNS: u64 = 0;
+    let n = unsafe {
+        TURNS += 1;
+        TURNS
+    };
+    if n == 1 || n == 100 || n % 1000 == 0 {
+        crate::console_write(alloc::format!("app: background turn #{n} ({}, {cost} us)\n", c.name).as_bytes());
+    }
+    let period = if c.bg == BG_AUDIO_MODE { 33_000 } else { 250_000 };
+    c.bg_next_us = now + period.max(cost * 12);
+    let apps = parked_apps();
+    let at = i.min(apps.len());
+    apps.insert(at, c);
 }
 
 /// For the collector: the top of the stack we are on, and every parked stack
@@ -1311,6 +1947,21 @@ fn app_suspend() {
 pub fn gc_stacks() -> (u64, Vec<(u64, u64)>) {
     let host_top = crate::proc::sched::current_stack_top();
     let mut others: Vec<(u64, u64)> = parked_apps().iter().map(|a| (a.sp, a.top)).collect();
+    // in a background turn: the frame that gave it waits at BG_RET_SP (an
+    // app's stack, with the desktop's under it at HOST_SP, or the desktop's)
+    if unsafe { BG_TICK } {
+        if let Some(a) = active_app() {
+            unsafe {
+                if BG_FG_TOP != 0 {
+                    others.push((BG_RET_SP, BG_FG_TOP));
+                    others.push((HOST_SP, host_top));
+                } else {
+                    others.push((BG_RET_SP, host_top));
+                }
+            }
+            return (a.top, others);
+        }
+    }
     match active_app() {
         Some(a) => {
             others.push((unsafe { HOST_SP }, host_top));
@@ -1342,9 +1993,22 @@ fn app_kill(name: &str) -> bool {
     crate::console_write(b"app: ended ");
     crate::console_write(c.name.as_bytes());
     crate::console_write(b" (task manager)\n");
-    crate::coro::kill_owner(&c.name);
+    // what app_finished does for an app that returned: its sound stops first
+    if c.daw {
+        crate::lingdaw::pause_transport();
+    }
+    if c.tones {
+        crate::drivers::sfx::tones_off();
+    }
+    if parked_apps().is_empty() {
+        crate::drivers::sfx::reset_levels();
+    }
+    let (threads, locks, socks) = crate::coro::kill_owner(&c.name);
     crate::lingrt::drop_park(c.park);
+    crate::lingc::interp::forget_owner(c.uid);
     crate::mm::frame::free_frames(c.stack, APP_STACK_ORDER);
+    crate::drivers::artpaint::app_ended(&c.name);
+    crate::appres::app_ended(c.uid, &c.name, "ended by Task Manager", (threads, locks, socks), (4096u64 << APP_STACK_ORDER) / 1024);
     true
 }
 
@@ -1529,7 +2193,70 @@ fn user_login(name: &str, password: &str) -> bool {
         crate::fs::users::set_last_error(crate::fs::users::TWOFA_NEEDED);
         return false;
     }
+    if crate::fs::seckey::enabled(name) {
+        return key_pending(name, password);
+    }
     user_session(name, password)
+}
+
+/// Password (and code) right, the account has a security key: hold the
+/// sign-in until the key answers (`os_login_key_poll`) or a recovery code
+/// comes in (`os_login_key_recovery`).
+static mut KEY_PENDING: Option<(String, String)> = None;
+
+fn key_pending(name: &str, password: &str) -> bool {
+    unsafe { KEY_PENDING = Some((String::from(name), String::from(password))) };
+    crate::fs::seckey::auth_begin(name);
+    crate::fs::users::set_last_error(crate::fs::users::SECKEY_NEEDED);
+    false
+}
+
+fn key_pending_take() -> Option<(String, String)> {
+    unsafe { (*(&raw mut KEY_PENDING)).take() }
+}
+
+fn key_pending_user() -> Option<String> {
+    unsafe { (*(&raw const KEY_PENDING)).as_ref().map(|(u, _)| u.clone()) }
+}
+
+/// One step of a held sign-in: 2 plug the key in, 1 touch it, 0 signed in,
+/// -1 failed (`os_login_error` says why; `os_login_key_retry` asks again).
+fn login_key_poll() -> f64 {
+    if key_pending_user().is_none() {
+        crate::fs::users::set_last_error("sign in with your password first");
+        return -1.0;
+    }
+    match crate::fs::seckey::poll() {
+        crate::fs::seckey::Step::Done => {
+            let Some((user, pw)) = key_pending_take() else { return -1.0 };
+            if user_session(&user, &pw) {
+                0.0
+            } else {
+                -1.0
+            }
+        },
+        crate::fs::seckey::Step::Failed(why) => {
+            crate::fs::users::set_last_error(why);
+            -1.0
+        },
+        s => s.code() as f64,
+    }
+}
+
+/// A recovery code in place of a lost key (each works once).
+fn login_key_recovery(code: &str) -> bool {
+    let Some(user) = key_pending_user() else { return false };
+    if !crate::fs::seckey::use_recovery(&user, code) {
+        crate::fs::users::set_last_error(if crate::fs::twofa::locked_for_ms(&user) > 0 {
+            "too many wrong codes -- wait a little"
+        } else {
+            "that recovery code did not match (each works once)"
+        });
+        return false;
+    }
+    crate::fs::seckey::cancel();
+    let Some((user, pw)) = key_pending_take() else { return false };
+    user_session(&user, &pw)
 }
 
 /// Sign in with the password and the authenticator code (or a recovery code).
@@ -1547,6 +2274,9 @@ fn user_login_code(name: &str, password: &str, code: &str) -> bool {
         }
         return false;
     }
+    if crate::fs::seckey::enabled(name) {
+        return key_pending(name, password);
+    }
     user_session(name, password)
 }
 
@@ -1556,6 +2286,8 @@ fn user_session(name: &str, password: &str) -> bool {
     let n = crate::fs::users::group_of(name, &mut group).unwrap_or(0);
     let group = core::str::from_utf8(&group[..n]).unwrap_or("users");
     crate::fs::lingfs::set_current_user(name, group);
+    #[cfg(target_arch = "x86_64")]
+    crate::drivers::installer::someone_signed_in();
     crate::fs::users::ensure_home(name);
     // the keyring opens with this password: chat history and private files
     crate::keyring::unlock(name, password);
@@ -1637,6 +2369,7 @@ pub fn app_folder(name: &str) -> String {
         "wallet" => "LingWallet",
         "lingforfun" => "LingForFun",
         "linganime" => "LingAnime",
+        "lingcal" => "LingCal",
         n => n,
     })
 }
@@ -1697,6 +2430,11 @@ fn px_text8(args: &[u64]) {
         None => (0, 0, w.w as i64, w.h as i64),
     };
     let (cx0, cy0, cx1, cy1) = (cx0.max(0), cy0.max(0), cx1.min(w.w as i64), cy1.min(w.h as i64));
+    #[cfg(target_arch = "x86_64")]
+    if crate::a11y::noting() && y0 < cy1 && y0 + 8 * sc > cy0 && x0 < cx1 {
+        let (sx, sy, k) = app_to_screen(x0 as f64, y0 as f64);
+        crate::a11y::note(sx, sy, (text.len() as i64 * 8 * sc) as f64 * k, (8 * sc) as f64 * k, &text);
+    }
     // non-ASCII: drawn from the UI font into the byte cells (the 8x8 pass below leaves them blank)
     let (r8, g8, b8) = ((color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF);
     let ww = w.w;
@@ -1824,6 +2562,17 @@ pub(crate) fn gfx_color() -> u32 {
 /// The pen's `set_alpha` opacity (0..1) -- 3-D triangles take it too.
 pub(crate) fn pen_alpha() -> f32 {
     unsafe { PEN_ALPHA }
+}
+
+/// A screen position (framebuffer pixels, e.g. a USB pen sample) in the app window's pixels, mapped the way
+/// `mouse_x` / `mouse_y` map the pointer.
+pub(crate) fn screen_to_app(x: f64, y: f64) -> (f64, f64) {
+    #[cfg(target_arch = "x86_64")]
+    let (x, y) = {
+        let (ox, oy) = framebuffer::safe_margin();
+        (x - ox as f64, y - oy as f64)
+    };
+    to_buffer_coords(x, y)
 }
 
 /// The pointer in the app window's pixels (`mouse_ray`).
@@ -1977,10 +2726,18 @@ fn outline_circle(w: &mut Window, cx: i64, cy: i64, r: i64, c: u32) {
 /// gfx state's `alpha`); 1 = opaque, the default.
 static mut PEN_ALPHA: f32 = 1.0;
 
-/// `c` laid over `dst` at the pen's opacity.
+/// `set_blend(mode)` for the 2-D calls: 1 adds the pen to what is there (the
+/// host's additive mode, for glows); anything else lays it over.
+static mut PEN_ADD: bool = false;
+
+/// `c` laid over `dst` at the pen's opacity, or added to it in additive mode.
 #[inline]
 fn pen(dst: u32, c: u32) -> u32 {
     let a = unsafe { PEN_ALPHA };
+    if unsafe { PEN_ADD } {
+        let ch = |sh: u32| (((dst >> sh) & 0xff) + ((((c >> sh) & 0xff) as f32 * a) as u32)).min(255) << sh;
+        return ch(16) | ch(8) | ch(0);
+    }
     if a >= 0.999 {
         c
     } else {
@@ -2186,12 +2943,15 @@ fn picture(path: &str) -> Option<&'static (usize, usize, Vec<u32>)> {
             let data = crate::drivers::image::gunzip(&data).unwrap_or(data);
             let data: &[u8] = &data;
             let l = path.to_ascii_lowercase();
+            // 0xAARRGGBB: PNGs keep their alpha (a game's sprites and portraits are cut out),
+            // BMP / SVG pictures are opaque
+            let opaque = |(w, h, px): (usize, usize, Vec<u32>)| (w, h, px.into_iter().map(|c| c | 0xFF00_0000).collect::<Vec<u32>>());
             if l.ends_with(".bmp") {
-                decode_bmp(data)
+                decode_bmp(data).map(opaque)
             } else if l.ends_with(".svg") || l.ends_with(".svgz") || crate::drivers::image::looks_svg(data) {
-                crate::drivers::image::decode_svg_capped(data, 1024).map(|i| (i.w as usize, i.h as usize, i.px))
+                crate::drivers::image::decode_svg_capped(data, 1024).map(|i| opaque((i.w as usize, i.h as usize, i.px)))
             } else {
-                crate::drivers::image::decode_png(data).map(|i| (i.w as usize, i.h as usize, i.px))
+                crate::drivers::image::decode_png_rgba(data).map(|i| (i.w as usize, i.h as usize, i.px))
             }
         });
         cache.insert(String::from(path), decoded);
@@ -2214,7 +2974,18 @@ fn px_image(args: &[u64]) -> bool {
         let sy = ((y as f64 / scale) as usize).min(ih - 1);
         for x in 0..dw.max(0) {
             let sx = ((x as f64 / scale) as usize).min(iw - 1);
-            put(w, ox + x, oy + y, px[sy * iw + sx]);
+            let c = px[sy * iw + sx];
+            let a = c >> 24;
+            if a == 255 {
+                put(w, ox + x, oy + y, c & 0x00FF_FFFF);
+            } else if a > 0 {
+                let (xx, yy) = (ox + x, oy + y);
+                if xx >= 0 && yy >= 0 && (xx as usize) < w.w && (yy as usize) < w.h {
+                    let i = yy as usize * w.w + xx as usize;
+                    let k = a as f32 / 255.0 * unsafe { PEN_ALPHA }.min(1.0);
+                    w.buf[i] = blend(w.buf[i], (c >> 16) & 255, (c >> 8) & 255, c & 255, k);
+                }
+            }
         }
     }
     true
@@ -2283,12 +3054,9 @@ fn os_time() -> u64 {
 }
 
 /// `os_info(key)`: facts about the running system for the desktop's About/tray.
-/// The USB gamepad's state (none on x86 yet).
+/// Player 1's gamepad (drivers::gamepad; disconnected before sign-in and while locked).
 fn pad() -> crate::drivers::hidpad::PadState {
-    #[cfg(target_arch = "aarch64")]
-    return crate::arch::xhci::pad_state();
-    #[cfg(not(target_arch = "aarch64"))]
-    crate::drivers::hidpad::PadState::default()
+    crate::hostcompat::pad_of(0)
 }
 
 fn fmt_mac(m: [u8; 6]) -> String {
@@ -2297,7 +3065,7 @@ fn fmt_mac(m: [u8; 6]) -> String {
 
 /// The machine's name for prompts: the Pi's setup.conf choice, else the
 /// lingfs `/hostname` file (the x86 console's `hostname`), else "lingos".
-fn host_name() -> String {
+pub(crate) fn host_name() -> String {
     #[cfg(target_arch = "aarch64")]
     return crate::setup::hostname();
     #[cfg(not(target_arch = "aarch64"))]
@@ -2353,12 +3121,65 @@ fn os_info(key: &str) -> String {
             if let Some(mc) = crate::arch::mailbox::temperature_mc() {
                 return format!("{}", mc / 1000);
             }
+            #[cfg(target_arch = "x86_64")]
+            if let Some(t) = crate::arch::cpudrv::package_temp() {
+                return format!("{t}");
+            }
             String::new()
         },
         "clock_mhz" => {
             #[cfg(target_arch = "aarch64")]
             if let Some(hz) = crate::arch::mailbox::arm_clock_hz() {
                 return format!("{}", hz / 1_000_000);
+            }
+            // x86: the boot core's average clock since the last ask (APERF / MPERF x base)
+            #[cfg(target_arch = "x86_64")]
+            {
+                static mut LAST: (u64, u64) = (0, 0);
+                let base = crate::arch::cpudrv::base_mhz() as u64;
+                if let Some((a, m)) = crate::arch::cpudrv::aperf_mperf() {
+                    let (la, lm) = unsafe { LAST };
+                    unsafe { LAST = (a, m) };
+                    let (da, dm) = (a.wrapping_sub(la), m.wrapping_sub(lm));
+                    if lm != 0 && dm > 0 && da > 0 {
+                        return format!("{}", base * da / dm);
+                    }
+                }
+                if base > 0 {
+                    return format!("{base}");
+                }
+            }
+            String::new()
+        },
+        // the processor's own name ("11th Gen Intel(R) Core(TM) i9-11900K @ 3.50GHz"); "" on the Pi
+        "cpu" => {
+            #[cfg(target_arch = "x86_64")]
+            return crate::arch::cpudrv::brand();
+            #[allow(unreachable_code)]
+            String::new()
+        },
+        // logical processors that came up (threads), and the base clock in MHz
+        "cpu_threads" => {
+            #[cfg(target_arch = "x86_64")]
+            return format!("{}", crate::arch::smp::cores_online());
+            #[allow(unreachable_code)]
+            String::from("4")
+        },
+        "cpu_base_mhz" => {
+            #[cfg(target_arch = "x86_64")]
+            return format!("{}", crate::arch::cpudrv::base_mhz());
+            #[allow(unreachable_code)]
+            String::new()
+        },
+        // the graphics card ("NVIDIA GA104 8 GiB"), "" when none is known
+        "gpu" => {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(g) = crate::drivers::nvgpu::probe().first() {
+                return format!(
+                    "NVIDIA {}{}",
+                    crate::drivers::nvgpu::chip_name(g.chipset()),
+                    g.vram_mib.map(|m| format!(" {} GiB", m / 1024)).unwrap_or_default()
+                );
             }
             String::new()
         },
@@ -2400,8 +3221,14 @@ fn os_info(key: &str) -> String {
         },
         "display" => format!("{} x {}", framebuffer::width(), framebuffer::height()),
         "gamepad" => {
-            let p = pad();
-            String::from(if !p.connected { "none" } else if p.xbox { "Xbox 360 controller" } else { "USB gamepad" })
+            crate::arch::xhci::pad_poll();
+            match crate::drivers::gamepad::info(0) {
+                None => String::from("none"),
+                Some((name, ..)) => {
+                    let n = crate::drivers::gamepad::count();
+                    if n > 1 { format!("{name} (+{} more)", n - 1) } else { String::from(name) }
+                },
+            }
         },
         "mouse" => {
             #[cfg(target_arch = "aarch64")]
@@ -2434,8 +3261,125 @@ fn os_info(key: &str) -> String {
             }
         },
         "user" => os_user(),
+        // the performance panel's text (Ctrl+Shift+P), for Task Manager and SSH
+        "perf" => perf_info(),
+        _ => os_info_cores(key),
+    }
+}
+
+/// `os_info` keys for the system monitor (LingSys): per logical CPU and per GPU.
+///   cpu_count       logical processors running ("" on the Pi: one core, no counters)
+///   core_load:<n>   that core's busy percent over the last ~0.5 s window ("" = none yet)
+///   core_mhz:<n>    its effective clock while running (APERF/MPERF; "" in a VM)
+///   core_temp:<n>   its temperature in C ("" without a readable sensor)
+///   gpu_count       display controllers on the PCI bus
+///   gpu:<n>         "name|VRAM MiB|PCIe link|bus:dev.fn" (empty fields = unknown)
+///   ui_dpi          the desktop's text-size preference in percent (100 / 200)
+fn os_info_cores(key: &str) -> String {
+    #[allow(unused_imports)]
+    use alloc::format;
+    let (name, idx) = match key.split_once(':') {
+        Some((k, n)) => (k, n.trim().parse::<usize>().ok()),
+        None => (key, None),
+    };
+    match (name, idx) {
+        #[cfg(target_arch = "x86_64")]
+        ("ui_dpi", None) => format!("{}", crate::drivers::ui_scale::dpi_pct()),
+        #[cfg(target_arch = "x86_64")]
+        ("cpu_count", None) => {
+            crate::arch::smp::sample();
+            format!("{}", crate::arch::smp::cores_online())
+        },
+        #[cfg(target_arch = "x86_64")]
+        ("core_load", Some(i)) => {
+            crate::arch::smp::sample();
+            crate::arch::smp::core_load(i).map(|v| format!("{v}")).unwrap_or_default()
+        },
+        #[cfg(target_arch = "x86_64")]
+        ("core_mhz", Some(i)) => crate::arch::smp::core_mhz(i).map(|v| format!("{v}")).unwrap_or_default(),
+        #[cfg(target_arch = "x86_64")]
+        ("core_temp", Some(i)) => {
+            if i >= crate::arch::smp::cores_online() {
+                return String::new();
+            }
+            let temps = crate::arch::cpudrv::core_temps();
+            if i > 0 {
+                crate::arch::smp::refresh_temps();
+            }
+            match temps.get(i) {
+                Some(&t) if t > 0 => format!("{t}"),
+                _ => String::new(),
+            }
+        },
+        #[cfg(target_arch = "x86_64")]
+        ("gpu_count", None) => format!("{}", gpu_list().len()),
+        #[cfg(target_arch = "x86_64")]
+        ("gpu", Some(i)) => gpu_list().get(i).cloned().unwrap_or_default(),
         _ => String::new(),
     }
+}
+
+/// Every display controller (PCI class 0x03), NVIDIA cards through the nvgpu
+/// probe: "name|VRAM MiB|PCIe link|bus:dev.fn". Scanned once (a full PCI walk).
+#[cfg(target_arch = "x86_64")]
+fn gpu_list() -> &'static [String] {
+    use alloc::format;
+    static mut GPUS: Option<Vec<String>> = None;
+    let g = unsafe { &mut *(&raw mut GPUS) };
+    if g.is_some() {
+        return g.as_ref().unwrap();
+    }
+    let link = |l: Option<((u8, u8), (u8, u8))>| match l {
+        Some(((g0, w0), (g1, w1))) if g0 > 0 && w0 > 0 => {
+            if (g0, w0) == (g1, w1) { format!("Gen{g0} x{w0}") } else { format!("Gen{g0} x{w0} (can do Gen{g1} x{w1})") }
+        },
+        _ => String::new(),
+    };
+    let bdf = |l: &crate::arch::pci::Location| format!("{:02x}:{:02x}.{}", l.bus, l.device, l.function);
+    let mut out = Vec::new();
+    let mut seen: Vec<(u8, u8, u8)> = Vec::new();
+    for n in crate::drivers::nvgpu::probe() {
+        seen.push((n.loc.bus, n.loc.device, n.loc.function));
+        let chip = crate::drivers::nvgpu::chip_name(n.chipset());
+        let name = if n.boot0 != 0 { format!("NVIDIA {chip}") } else { format!("NVIDIA 10de:{:04x}", n.device_id) };
+        out.push(format!("{name}|{}|{}|{}", n.vram_mib.map(|m| format!("{m}")).unwrap_or_default(), link(n.link), bdf(&n.loc)));
+    }
+    for sub in [0x00u8, 0x02, 0x80] {
+        for l in crate::arch::pci::find_all_class(0x03, sub) {
+            if seen.contains(&(l.bus, l.device, l.function)) {
+                continue;
+            }
+            seen.push((l.bus, l.device, l.function));
+            let id = l.read32(0x00);
+            let (ven, dev) = ((id & 0xFFFF) as u16, (id >> 16) as u16);
+            let name = match (ven, dev) {
+                (0x1234, 0x1111) => String::from("QEMU standard VGA"),
+                (0x1B36, 0x0100) => String::from("QEMU QXL"),
+                (0x1AF4, 0x1050) => String::from("virtio GPU"),
+                (0x15AD, 0x0405) => String::from("VMware SVGA II"),
+                (0x80EE, 0xBEEF) => String::from("VirtualBox VGA"),
+                (0x8086, 0x4C8A) => String::from("Intel UHD Graphics 750"),
+                (0x8086, 0x4C8B) => String::from("Intel UHD Graphics 730"),
+                (0x8086, _) => String::from("Intel graphics"),
+                (0x1002, _) => format!("AMD Radeon 1002:{dev:04x}"),
+                (0x10DE, _) => format!("NVIDIA 10de:{dev:04x}"),
+                _ => format!("Display controller {ven:04x}:{dev:04x}"),
+            };
+            // the bochs / QEMU adapter says its video memory size (64 KiB units)
+            let vram = if (ven, dev) == (0x1234, 0x1111) {
+                let k64 = unsafe {
+                    crate::arch::io::outw(0x01CE, 0x0A);
+                    crate::arch::io::inw(0x01CF)
+                };
+                if k64 > 0 { format!("{}", k64 as u32 * 64 / 1024) } else { String::new() }
+            } else {
+                String::new()
+            };
+            out.push(format!("{name}|{vram}|{}|{}", link(crate::drivers::nvgpu::pcie_link(&l)), bdf(&l)));
+        }
+    }
+    *g = Some(out);
+    g.as_ref().unwrap()
 }
 
 /// Kept for apps that call `os_cursor`: the pointer is now always the LingOS
@@ -2465,6 +3409,444 @@ fn perf_ema(slot: *mut f64, v: u64) {
     }
 }
 
+// ── The input method's UI (drivers/ime.rs): pre-edit at the caret, candidates, switch hint ──
+
+/// Where the input method's UI is drawn: an app's window (pixels remembered for restoring) or
+/// the framebuffer's back buffer (the native window manager's frames).
+trait ImeCanvas {
+    fn dims(&self) -> (i64, i64);
+    fn get(&self, x: i64, y: i64) -> u32;
+    fn put(&mut self, x: i64, y: i64, c: u32);
+}
+
+struct WinCanvas<'a> {
+    w: &'a mut Window,
+    saved: &'a mut Vec<(usize, u32)>,
+}
+
+impl ImeCanvas for WinCanvas<'_> {
+    fn dims(&self) -> (i64, i64) {
+        (self.w.w as i64, self.w.h as i64)
+    }
+    fn get(&self, x: i64, y: i64) -> u32 {
+        self.w.buf[y as usize * self.w.w + x as usize]
+    }
+    fn put(&mut self, x: i64, y: i64, c: u32) {
+        let i = y as usize * self.w.w + x as usize;
+        self.saved.push((i, self.w.buf[i]));
+        self.w.buf[i] = c;
+    }
+}
+
+struct FbCanvas;
+
+impl ImeCanvas for FbCanvas {
+    fn dims(&self) -> (i64, i64) {
+        (framebuffer::width() as i64, framebuffer::height() as i64)
+    }
+    fn get(&self, x: i64, y: i64) -> u32 {
+        framebuffer::back_get_pixel(x as u32, y as u32)
+    }
+    fn put(&mut self, x: i64, y: i64, c: u32) {
+        framebuffer::back_set_pixel(x as u32, y as u32, c);
+    }
+}
+
+fn ime_px(cv: &mut dyn ImeCanvas, x: i64, y: i64, c: u32, a: f32) {
+    let (w, h) = cv.dims();
+    if x < 0 || y < 0 || x >= w || y >= h {
+        return;
+    }
+    let v = if a >= 1.0 { c } else { blend(cv.get(x, y), (c >> 16) & 255, (c >> 8) & 255, c & 255, a) };
+    cv.put(x, y, v);
+}
+
+fn ime_rect(cv: &mut dyn ImeCanvas, x: i64, y: i64, rw: i64, rh: i64, c: u32) {
+    for yy in y..y + rh {
+        for xx in x..x + rw {
+            ime_px(cv, xx, yy, c, 1.0);
+        }
+    }
+}
+
+/// The font for `c` in the input method's UI: the Daemon stacked font for its code points, else
+/// the UI font.
+fn ime_font(c: char) -> Option<usize> {
+    if crate::drivers::ime::is_daemon(c) {
+        if let Some(d) = daemon_font() {
+            return Some(d);
+        }
+    }
+    ui_font()
+}
+
+/// Width of `s` at `px` in the UI font (ASCII included: the IME UI is proportional).
+fn ime_text_w(s: &str, px: f32) -> i64 {
+    let mut wsum = 0.0f32;
+    for c in s.chars() {
+        if let Some(fid) = ime_font(c) {
+            wsum += fonts()[fid].fd.metrics(c, px).advance_width;
+        } else {
+            wsum += 8.0;
+        }
+    }
+    libm::ceilf(wsum) as i64
+}
+
+/// Draw `s` with its top at `y`; returns the x where it ended.
+fn ime_text(cv: &mut dyn ImeCanvas, x: i64, y: i64, px: f32, color: u32, s: &str) -> i64 {
+    let mut pen = x as f32;
+    for c in s.chars() {
+        let Some(fid) = ime_font(c) else {
+            pen += 8.0;
+            continue;
+        };
+        let f = &mut fonts()[fid];
+        let base = y as f32 + ascent(f, px);
+        let adv = f.fd.metrics(c, px).advance_width;
+        let gl = f.cache.entry((c, px.to_bits())).or_insert_with(|| {
+            let (m, cov) = f.fd.rasterize(c, px);
+            Glyph { w: m.width, h: m.height, xmin: m.xmin, ymin: m.ymin, cov }
+        });
+        let (gw, gh, gx0, gy0) = (gl.w, gl.h, libm::floorf(pen) as i64 + gl.xmin as i64, libm::roundf(base) as i64 - gl.ymin as i64 - gl.h as i64);
+        let cov: Vec<u8> = gl.cov.clone();
+        for gy in 0..gh {
+            for gx in 0..gw {
+                let cv8 = cov[gy * gw + gx];
+                if cv8 != 0 {
+                    ime_px(cv, gx0 + gx as i64, gy0 + gy as i64, color, cv8 as f32 / 255.0);
+                }
+            }
+        }
+        pen += adv;
+    }
+    libm::ceilf(pen) as i64
+}
+
+fn ime_draw(w: &mut Window, saved: &mut Vec<(usize, u32)>) {
+    let (sw, sh) = (w.w as i32, w.h as i32);
+    let field = ime_anchor(sw, sh);
+    let badge = crate::lingrt::app_depth() > 0;
+    ime_draw_on(&mut WinCanvas { w, saved }, Some(field), badge);
+}
+
+/// The accessibility suite's own layer: the microphone sign, a hint, live captions (a11y.rs).
+#[cfg(target_arch = "x86_64")]
+fn a11y_draw(w: &mut Window, saved: &mut Vec<(usize, u32)>) {
+    let (mic, hint, cap) = crate::a11y::overlay();
+    if mic.is_none() && hint.is_empty() && cap.is_empty() {
+        return;
+    }
+    let cv = &mut WinCanvas { w, saved };
+    let (sw, sh) = cv.dims();
+    let mut boxed = |cy: i64, px: f32, edge: u32, t: &str| {
+        let tw = ime_text_w(t, px) + 28;
+        let h = (px * 1.7) as i64;
+        let bx = (sw - tw) / 2;
+        ime_rect(cv, bx - 2, cy - 2, tw + 4, h + 4, edge);
+        ime_rect(cv, bx, cy, tw, h, 0x101010);
+        ime_text(cv, bx + 14, cy + (px * 0.22) as i64, px, 0xFFFFFF, t);
+        h
+    };
+    if let Some(m) = mic {
+        boxed(40, 20.0, 0xE03030, m);
+    }
+    if !hint.is_empty() {
+        boxed(88, 20.0, 0x9A53D6, &hint);
+    }
+    if !cap.is_empty() {
+        // wrapped to three quarters of the screen
+        let px = (sh as f32 / 34.0).clamp(18.0, 44.0);
+        let mut rows: Vec<String> = Vec::new();
+        for word in cap.split_whitespace() {
+            match rows.last_mut() {
+                Some(r) if ime_text_w(&alloc::format!("{r} {word}"), px) < sw * 3 / 4 => {
+                    r.push(' ');
+                    r.push_str(word);
+                },
+                _ => rows.push(String::from(word)),
+            }
+        }
+        let n = rows.len().min(3);
+        let h = (px * 1.7) as i64 + 4;
+        for (i, r) in rows[rows.len() - n..].iter().enumerate() {
+            boxed(sh - 60 - (n - i) as i64 * h, px, 0x303030, r);
+        }
+    }
+}
+
+/// Where the composition goes in a Ling program, in screen pixels: the caret it reported
+/// (`ime_caret`), else the blinking caret it drew (drivers/ime.rs `auto_caret`), else just below
+/// where it was last clicked (the field the user clicked into), else low in the middle of its
+/// window -- never a fixed corner of the screen.
+fn ime_anchor(sw: i32, sh: i32) -> crate::drivers::ime::Field {
+    use crate::drivers::ime;
+    if let Some(f) = ime::field(&active_app_name()) {
+        return f;
+    }
+    if let Some(f) = ime::auto_caret() {
+        return f;
+    }
+    if let Some((x, y)) = unsafe { IME_CLICK } {
+        return ime::Field { x, y: y + 12, h: 16, secret: false };
+    }
+    ime::Field { x: sw / 2 - 60, y: sh * 2 / 3, h: 18, secret: false }
+}
+
+/// The input method's UI on the native window manager's frame (the x86 Terminal), drawn into
+/// the back buffer before the pointer.
+pub(crate) fn ime_draw_fb() {
+    crate::drivers::ime::begin_native();
+    ime_draw_on(&mut FbCanvas, crate::drivers::ime::native_field(), true);
+}
+
+/// The candidate box as last drawn (screen pixels), for the pointer: its grip, its rows.
+#[derive(Clone, Copy)]
+struct ImeBox {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    /// the grip strip along the top (drag it to move the box; double-click: back to the caret)
+    grip_h: i64,
+    rows_y: i64,
+    rh: i64,
+    /// the first row's candidate number, and how many rows
+    first: usize,
+    n: usize,
+}
+
+static mut IME_BOX: Option<ImeBox> = None;
+
+struct ImePtr {
+    /// the left button, as last seen
+    down: bool,
+    /// a press that began on the box: the program beneath does not get it, up to the release
+    hold: bool,
+    /// moving the box: where the pointer and the offset started
+    drag: Option<(f64, f64, i32, i32)>,
+    /// the last press on the grip (a second within 0.45 s puts the box back at the caret)
+    grip_at: u64,
+}
+
+static mut IME_PTR: ImePtr = ImePtr { down: false, hold: false, drag: None, grip_at: 0 };
+/// Where the program was last clicked (screen pixels): where to compose when it shows no caret.
+static mut IME_CLICK: Option<(i32, i32)> = None;
+
+fn ime_box_has(x: f64, y: f64) -> bool {
+    match unsafe { IME_BOX } {
+        Some(b) => {
+            let (x, y) = (x as i64, y as i64);
+            x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h
+        },
+        None => false,
+    }
+}
+
+/// The pointer (screen pixels) and the left button, once a frame: drag the candidate box by its
+/// grip, click a candidate to take it (what that finishes goes to `out`). True while the box has
+/// the pointer's button -- the program or window beneath must not see it.
+pub(crate) fn ime_pointer(mx: f64, my: f64, buttons: u8, out: &mut String) -> bool {
+    use crate::drivers::ime;
+    let p = unsafe { &mut *(&raw mut IME_PTR) };
+    let down = buttons & 1 != 0 && mx > -1000.0;
+    let edge = down && !p.down;
+    p.down = down;
+    if let Some((x0, y0, dx0, dy0)) = p.drag {
+        let (dx, dy) = (dx0 + (mx - x0) as i32, dy0 + (my - y0) as i32);
+        if down {
+            ime::set_box_offset(dx, dy, false);
+            return true;
+        }
+        p.drag = None;
+        p.hold = false;
+        // let go: kept for the next time (input.conf), unless it did not move
+        if (dx, dy) != (dx0, dy0) {
+            ime::set_box_offset(dx, dy, true);
+        }
+        return true;
+    }
+    if !down {
+        p.hold = false;
+    }
+    if edge {
+        if ime_box_has(mx, my) {
+            let b = unsafe { IME_BOX }.unwrap();
+            let (x, y) = (mx as i64, my as i64);
+            let _ = x;
+            p.hold = true;
+            let now = crate::arch::timer::now_ms();
+            if y < b.y + b.grip_h {
+                if now.saturating_sub(p.grip_at) < 450 {
+                    ime::box_reset();
+                    p.grip_at = 0;
+                } else {
+                    let (dx, dy) = ime::box_offset();
+                    p.drag = Some((mx, my, dx, dy));
+                    p.grip_at = now;
+                }
+            } else if y >= b.rows_y && y < b.rows_y + b.n as i64 * b.rh {
+                ime::pick(b.first + ((y - b.rows_y) / b.rh) as usize, out);
+            }
+        } else if mx >= 0.0 && my >= 0.0 {
+            unsafe { IME_CLICK = Some((mx as i32, my as i32)) };
+        }
+    }
+    p.hold || p.drag.is_some()
+}
+
+/// Does the input method's box have the pointer at (x, y) (screen pixels)?
+pub(crate) fn ime_covers(x: f64, y: f64) -> bool {
+    let p = unsafe { &*(&raw const IME_PTR) };
+    p.hold || p.drag.is_some() || ime_box_has(x, y)
+}
+
+/// A new program on screen: its caret and clicks are still to come.
+fn ime_forget() {
+    crate::drivers::ime::caret_forget();
+    unsafe {
+        IME_CLICK = None;
+        IME_BOX = None;
+    }
+}
+
+fn ime_draw_on(cv: &mut dyn ImeCanvas, field: Option<crate::drivers::ime::Field>, badge: bool) {
+    use crate::drivers::ime;
+    const BG: u32 = 0x1B1B1B;
+    const EDGE: u32 = 0x9A53D6;
+    const TEXT: u32 = 0xF5F5F5;
+    const DIM: u32 = 0x9098A0;
+    const HI: u32 = 0x3B6FD6;
+    const GRIP: u32 = 0x2C2A36;
+    unsafe { IME_BOX = None };
+    let (sw, sh) = cv.dims();
+    // the method just switched to: a short hint, top centre
+    if let Some(h) = ime::hint() {
+        let tw = ime_text_w(&h, 20.0) + 28;
+        let (bx, by) = ((sw - tw) / 2, 64i64);
+        ime_rect(cv, bx - 1, by - 1, tw + 2, 38, EDGE);
+        ime_rect(cv, bx, by, tw, 36, BG);
+        ime_text(cv, bx + 14, by + 6, 20.0, TEXT, &h);
+    }
+    if ime::bypassed() {
+        return;
+    }
+    let v = ime::view();
+    if v.text.is_empty() {
+        // no taskbar on screen (a full-screen app, the native Terminal): a small badge while a
+        // method other than English is on
+        if ime::active() && badge {
+            let b = ime::label();
+            let bw = ime_text_w(&b, 16.0) + 16;
+            let (bx, by) = (sw - bw - 10, sh - 34);
+            ime_rect(cv, bx - 1, by - 1, bw + 2, 26, EDGE);
+            ime_rect(cv, bx, by, bw, 24, BG);
+            ime_text(cv, bx + 8, by + 2, 16.0, TEXT, &b);
+        }
+        return;
+    }
+    // sized to the caret: a big caret (a scaled window, large text) gets a bigger box
+    let kf = field.map(|f| f.h as f32 / 20.0).unwrap_or(1.0).clamp(1.0, 2.0);
+    let s = |n: i64| -> i64 { libm::roundf(n as f32 * kf) as i64 };
+    let px = 18.0 * kf;
+    // the pre-edit: over the caret line, starting at the caret
+    let tw = ime_text_w(&v.text, px) + s(8);
+    let (mut x, mut y, ch) = match field {
+        Some(f) => {
+            let ch = (f.h as i64 + s(6)).max(s(24));
+            (f.x as i64, f.y as i64 + f.h as i64 / 2 - ch / 2, ch)
+        },
+        None => (sw / 2 - tw / 2, sh * 2 / 3, s(26)),
+    };
+    x = x.clamp(0, (sw - tw - 2).max(0));
+    y = y.clamp(0, (sh - ch).max(0));
+    // the pre-edit, underlined, the focused part (a word being converted) highlighted
+    ime_rect(cv, x, y, tw, ch, BG);
+    let mut pen = x + s(4);
+    let ty = y + (ch - s(22)) / 2;
+    for (k, c) in v.text.chars().enumerate() {
+        let mut b = [0u8; 4];
+        let cs: &str = c.encode_utf8(&mut b);
+        let cw = ime_text_w(cs, px);
+        let focused = v.focus.1 > v.focus.0 && k >= v.focus.0 && k < v.focus.1;
+        if focused {
+            ime_rect(cv, pen, y + 1, cw.max(1), ch - 2, HI);
+        }
+        ime_text(cv, pen, ty, px, TEXT, cs);
+        pen += cw;
+    }
+    ime_rect(cv, x + 2, y + ch - 2, tw - 4, 2, EDGE);
+    // the candidates: a page of up to 9, numbered, in a box just below the caret line (above it
+    // near the bottom of the screen, pulled left near its right edge), wherever the user dragged
+    // it from there
+    if v.cands.is_empty() {
+        return;
+    }
+    let page = v.sel / 9;
+    let pages = (v.cands.len() + 8) / 9;
+    let rows: Vec<(usize, &String)> = v.cands.iter().enumerate().skip(page * 9).take(9).collect();
+    let rh = s(26);
+    let grip = s(14);
+    let mut cw = 0i64;
+    for (_, c) in rows.iter() {
+        cw = cw.max(ime_text_w(c, px));
+    }
+    let cw = (cw + s(44)).max(s(120));
+    let chh = grip + rows.len() as i64 * rh + s(22);
+    let mut cy = y + ch + s(4);
+    if cy + chh > sh {
+        cy = y - chh - s(4);
+    }
+    let mut cx = x;
+    if cx + cw > sw - 2 {
+        cx = sw - cw - 2;
+    }
+    let (dx, dy) = ime::box_offset();
+    let cx = (cx + dx as i64).clamp(1, (sw - cw - 1).max(1));
+    let cy = (cy + dy as i64).clamp(1, (sh - chh - 1).max(1));
+    let dragging = unsafe { (*(&raw const IME_PTR)).drag.is_some() };
+    ime_rect(cv, cx - 1, cy - 1, cw + 2, chh + 2, EDGE);
+    ime_rect(cv, cx, cy, cw, chh, BG);
+    // the grip: a strip along the top with a four-way arrow and a row of dots
+    ime_rect(cv, cx, cy, cw, grip, if dragging { EDGE } else { GRIP });
+    let gc = if dragging { TEXT } else { DIM };
+    let (ax, ay, arm) = (cx + s(10), cy + grip / 2, s(5));
+    ime_rect(cv, ax - arm, ay, arm * 2 + 1, 1, gc);
+    ime_rect(cv, ax, ay - arm, 1, arm * 2 + 1, gc);
+    for d in 1..=2i64 {
+        // the four arrowheads
+        ime_rect(cv, ax - arm + d, ay - d, 1, d * 2 + 1, gc);
+        ime_rect(cv, ax + arm - d, ay - d, 1, d * 2 + 1, gc);
+        ime_rect(cv, ax - d, ay - arm + d, d * 2 + 1, 1, gc);
+        ime_rect(cv, ax - d, ay + arm - d, d * 2 + 1, 1, gc);
+    }
+    let dot = s(2).max(2);
+    let dots_x = cx + cw / 2 - (5 * dot * 2) / 2;
+    for i in 0..5i64 {
+        ime_rect(cv, dots_x + i * dot * 2, ay - dot, dot, dot, gc);
+        ime_rect(cv, dots_x + i * dot * 2, ay + dot / 2, dot, dot, gc);
+    }
+    if (dx, dy) != (0, 0) {
+        // moved: a small mark at the right of the grip (double-click the grip to put it back)
+        ime_rect(cv, cx + cw - s(10), ay - 1, s(5), 2, gc);
+    }
+    let rows_y = cy + grip;
+    for (r, (i, c)) in rows.iter().enumerate() {
+        let ry = rows_y + r as i64 * rh;
+        if *i == v.sel {
+            ime_rect(cv, cx + 2, ry + 2, cw - 4, rh - 2, HI);
+        }
+        let n = alloc::format!("{}", r + 1);
+        ime_text(cv, cx + s(8), ry + s(4), 15.0 * kf, DIM, &n);
+        ime_text(cv, cx + s(28), ry + s(3), px, TEXT, c);
+    }
+    let foot = alloc::format!("{}/{}", page + 1, pages);
+    ime_text(cv, cx + cw - ime_text_w(&foot, 13.0 * kf) - s(8), cy + chh - s(19), 13.0 * kf, DIM, &foot);
+    unsafe {
+        IME_BOX = Some(ImeBox { x: cx - 1, y: cy - 1, w: cw + 2, h: chh + 2, grip_h: grip + 1, rows_y, rh, first: page * 9, n: rows.len() });
+    }
+}
+
 /// The frame's decorations on `w` (the window, or a scaled window's screen-sized frame): a launched
 /// app's title bar, the input-method box and the pointer, at the screen pointer (mx, my). Every
 /// pixel changed goes to `saved` first.
@@ -2473,27 +3855,10 @@ fn decorate(w: &mut Window, mx: f64, my: f64, pointer: bool, saved: &mut Vec<(us
     if crate::lingrt::app_depth() > 0 {
         app_bar_draw(w, mx, my, saved);
     }
-    // The input mode (Ctrl+Space) and what is being composed, bottom right, while not Latin.
-    let pe = crate::drivers::ime::preedit();
-    if crate::drivers::ime::active() || !pe.is_empty() {
-        let mut s = String::from(crate::drivers::ime::label());
-        if !pe.is_empty() {
-            s.push_str("  ");
-            s.push_str(&pe);
-        }
-        let bw = (s.len() as i64 * 8 + 16).min(w.w as i64);
-        let bh = 26i64;
-        let (bx, by) = (w.w as i64 - bw - 10, w.h as i64 - bh - 10);
-        for yy in by.max(0)..(by + bh).min(w.h as i64) {
-            for xx in bx.max(0)..(bx + bw).min(w.w as i64) {
-                let i = yy as usize * w.w + xx as usize;
-                saved.push((i, w.buf[i]));
-                let edge = yy == by || yy == by + bh - 1 || xx == bx || xx == bx + bw - 1;
-                w.buf[i] = if edge { 0x9A53D6 } else { 0x1B1B1B };
-            }
-        }
-        text8(w, bx + 8, by + 5, 0xF5F5F5, &s);
-    }
+    // The input method: the pre-edit at the caret, its candidates, the switch hint.
+    ime_draw(w, saved);
+    #[cfg(target_arch = "x86_64")]
+    a11y_draw(w, saved);
     if pointer {
         use crate::drivers::cursor;
         let fill = cursor::fill_color(crate::arch::timer::now_ms());
@@ -2762,31 +4127,182 @@ fn perf_overlay(w: &mut Window) {
         }
         (PERF_FRAME_US, PERF_MAX_US)
     };
-    let fps = if ema > 0.0 { 1_000_000.0 / ema } else { 0.0 };
-    let (gc, coro, sched, blit) = unsafe { (PERF_GC_US, PERF_CORO_US, PERF_SCHED_US, PERF_BLIT_US) };
-    let app = (ema - gc - coro - sched - blit).max(0.0);
-    let line = alloc::format!(
-        " frame {:.1} ms ({:.0} fps) max {:.0} ms  app {:.1} gc {:.1} iso {:.1} tasks {:.1} blit {:.1}  builtins {} tris {}{} gc#{} free {} MiB ",
-        ema / 1000.0,
-        fps,
-        max_us / 1000.0,
-        app / 1000.0,
-        gc / 1000.0,
-        coro / 1000.0,
-        sched / 1000.0,
-        blit / 1000.0,
-        calls_now.saturating_sub(calls_before),
-        crate::drivers::g3d::take_stats(),
-        crate::drivers::g3d::scale_note(),
-        crate::lingrt::gc_runs(),
-        crate::mm::frame::free_frame_count() * 4 / 1024
-    );
-    let (x, y) = (8i64, 8i64);
-    rect(w, x, y, line.len() as i64 * 8 + 4, 14, 0x10_0C18);
-    text8(w, x + 2, y + 3, 0xFF_E0_60, &line);
+    // a long gap (the panel was just turned on, or a stall) restarts the averages
+    let dt = if dt > 2_000_000.0 { ema } else { dt };
+    let tris = crate::drivers::g3d::take_stats() as u64;
+    let calls = calls_now.saturating_sub(calls_before);
+    let p = unsafe { &mut *(&raw mut PANEL) };
+    p.graph[p.at % GRAPH_N] = (dt / 100.0).min(u16::MAX as f64) as u16;
+    p.at = p.at.wrapping_add(1);
+    p.tris_acc += tris;
+    p.calls_acc += calls;
+    p.frames_acc += 1;
+    // the text is rebuilt four times a second: readable, and cheap
+    if now.saturating_sub(p.built_at) >= 250_000 || p.lines.is_empty() {
+        let span = now.saturating_sub(p.built_at).max(1);
+        let per = |acc: u64, n: u32| if n > 0 { acc / n as u64 } else { 0 };
+        let (tris_f, calls_f) = (per(p.tris_acc, p.frames_acc), per(p.calls_acc, p.frames_acc));
+        p.tris_acc = 0;
+        p.calls_acc = 0;
+        p.frames_acc = 0;
+        p.built_at = now;
+        let (gc, coro, sched, blit) = unsafe { (PERF_GC_US, PERF_CORO_US, PERF_SCHED_US, PERF_BLIT_US) };
+        p.lines = perf_lines(ema, max_us, (gc, coro, sched, blit), tris_f, calls_f, span, &mut p.par_last);
+    }
+    // top right, under an app's title bar
+    let lines = &p.lines;
+    let cols = lines.iter().map(|l| l.len()).max().unwrap_or(0).max(GRAPH_N / 2 + 4) as i64;
+    let pw = cols * 8 + 16;
+    let gh = 44i64;
+    let ph = 12 + gh + 8 + lines.len() as i64 * 12;
+    let x = (w.w as i64 - pw - 8).max(0);
+    let y = 40i64;
+    rect(w, x, y, pw, ph, 0x0E_0B16);
+    rect(w, x, y, pw, 1, 0x5A_4A80);
+    rect(w, x, y + ph - 1, pw, 1, 0x5A_4A80);
+    rect(w, x, y, 1, ph, 0x5A_4A80);
+    rect(w, x + pw - 1, y, 1, ph, 0x5A_4A80);
+    // the last GRAPH_N frame times: 2 px a frame, scaled to 50 ms, with the 60 / 30 fps lines
+    let (gx, gy, gw) = (x + 8, y + 8, pw - 16);
+    rect(w, gx, gy, gw, gh, 0x16_1224);
+    let ms_y = |ms: f64| gy + gh - ((ms / 50.0).min(1.0) * gh as f64) as i64;
+    rect(w, gx, ms_y(16.7), gw, 1, 0x30_5030);
+    rect(w, gx, ms_y(33.3), gw, 1, 0x50_4020);
+    let bw = (gw / GRAPH_N as i64).max(1);
+    for k in 0..GRAPH_N {
+        let v = p.graph[(p.at + k) % GRAPH_N] as f64 / 10.0;
+        if v <= 0.0 {
+            continue;
+        }
+        let top = ms_y(v);
+        let c = if v <= 17.5 { 0x58_D068 } else if v <= 34.0 { 0xE8_C040 } else { 0xF0_5050 };
+        rect(w, gx + k as i64 * bw, top, bw, gy + gh - top, c);
+    }
+    let mut ty = gy + gh + 8;
+    for (i, l) in lines.iter().enumerate() {
+        let c = if i == 0 { 0xFF_E0_60 } else if l.starts_with("  ") { 0xB8_B0_C8 } else { 0xE8_E4_F0 };
+        text8(w, x + 8, ty, c, l);
+        ty += 12;
+    }
 }
 
+const GRAPH_N: usize = 120;
+
+/// `os_info("perf")`: the panel's text, current while it is shown, else built now from what the
+/// frame timing last saw.
+pub fn perf_info() -> String {
+    let p = unsafe { &mut *(&raw mut PANEL) };
+    if unsafe { PERF } && !p.lines.is_empty() {
+        return p.lines.join("\n");
+    }
+    let (ema, max_us, split) = unsafe { (PERF_FRAME_US, PERF_MAX_US, (PERF_GC_US, PERF_CORO_US, PERF_SCHED_US, PERF_BLIT_US)) };
+    let mut par = p.par_last;
+    let mut l = perf_lines(ema, max_us, split, 0, 0, 1, &mut par);
+    l.pop();
+    l.join("\n")
+}
+
+/// The performance panel's state: frame times for the graph and the text, rebuilt 4x a second.
+struct Panel {
+    graph: [u16; GRAPH_N],
+    at: usize,
+    lines: Vec<String>,
+    built_at: u64,
+    tris_acc: u64,
+    calls_acc: u64,
+    frames_acc: u32,
+    /// parallel jobs run so far, for jobs per second
+    par_last: u64,
+}
+
+static mut PANEL: Panel = Panel { graph: [0; GRAPH_N], at: 0, lines: Vec::new(), built_at: 0, tris_acc: 0, calls_acc: 0, frames_acc: 0, par_last: 0 };
+
+fn mib(b: u64) -> String {
+    if b >= 10 << 20 {
+        alloc::format!("{} MiB", b >> 20)
+    } else {
+        alloc::format!("{:.1} MiB", b as f64 / (1u64 << 20) as f64)
+    }
+}
+
+fn kilo(n: u64) -> String {
+    if n >= 10_000 {
+        alloc::format!("{}k", n / 1000)
+    } else {
+        alloc::format!("{n}")
+    }
+}
+
+/// The panel's text (also `os_info("perf")`): frame, render, memory, CPU, GPU.
+fn perf_lines(ema: f64, max_us: f64, split: (f64, f64, f64, f64), tris_f: u64, calls_f: u64, span_us: u64, par_last: &mut u64) -> Vec<String> {
+    use alloc::format;
+    let (gc, coro, sched, blit) = split;
+    let fps = if ema > 0.0 { 1_000_000.0 / ema } else { 0.0 };
+    let app = (ema - gc - coro - sched - blit).max(0.0);
+    let ms = |us: f64| us / 1000.0;
+    let mut v: Vec<String> = Vec::new();
+    v.push(format!("{:.0} fps   {:.1} ms   worst {:.0} ms", fps, ms(ema), ms(max_us)));
+    v.push(format!("  app {:.1}  gc {:.1}  iso {:.1}  tasks {:.1}  blit {:.1}", ms(app), ms(gc), ms(coro), ms(sched), ms(blit)));
+    // render
+    let c = crate::drivers::g3d::counts();
+    v.push(format!("render  {} tris/frame  {} calls/frame  3d x{:.2}", kilo(tris_f), calls_f, c.scale));
+    v.push(format!("  meshes {} ({} tris, {})  textures {} ({})", c.meshes, kilo(c.mesh_tris as u64), mib(c.mesh_bytes as u64), c.textures, mib(c.tex_bytes as u64)));
+    v.push(format!("  particles {}/{}  lights {}  colliders {}  buffers {}", c.particles, c.max_particles, c.lights, c.colliders, mib(c.buf_bytes as u64)));
+    // memory
+    let total = crate::kstats::total_frames() * 4096;
+    let free = crate::mm::frame::free_frame_count() as u64 * 4096;
+    v.push(format!("memory  {} free of {} ({} in use)", mib(free), mib(total), mib(total.saturating_sub(free))));
+    let (objs, since_kib, pause_us) = crate::lingrt::gc_numbers();
+    v.push(format!("  ling {} objects  +{} since gc  gc #{} paused {:.1} ms", kilo(objs as u64), mib(since_kib as u64 * 1024), crate::lingrt::gc_runs(), pause_us as f64 / 1000.0));
+    let hm = crate::mm::highmem::total();
+    if hm > 0 {
+        v.push(format!("  high pool {} free of {}", mib(crate::mm::highmem::free_bytes()), mib(hm)));
+    }
+    // cpu + gpu
+    #[cfg(target_arch = "x86_64")]
+    {
+        let (jobs, _, _) = crate::arch::smp::stats();
+        // (a rate needs a previous sample: the panel's own, a quarter second ago)
+        let rate = if *par_last > 0 && span_us >= 100_000 {
+            format!("{} parallel jobs/s", jobs.saturating_sub(*par_last) * 1_000_000 / span_us)
+        } else {
+            String::from("parallel jobs counting")
+        };
+        *par_last = jobs;
+        let temp = crate::arch::cpudrv::package_temp().map(|t| format!("  {t} C")).unwrap_or_default();
+        v.push(format!("cpu     {} of {} cores for pixels  {}{}", crate::arch::smp::cores(), crate::arch::smp::cores_online(), rate, temp));
+        let gpus = crate::drivers::nvgpu::probe();
+        match gpus.first() {
+            Some(g) => v.push(format!(
+                "gpu     {}{} -- found, not used yet (the CPU draws)",
+                crate::drivers::nvgpu::chip_name(g.chipset()),
+                g.vram_mib.map(|m| format!(" {} GiB", m / 1024)).unwrap_or_default()
+            )),
+            None => v.push(String::from("gpu     none in use (the CPU draws)")),
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (span_us, par_last);
+        v.push(String::from("cpu     1 core draws   gpu  not used (the CPU draws)"));
+    }
+    v.push(String::from("  Ctrl+Shift+P hides this"));
+    v
+}
+
+/// Set while `present_busy` presents: the pump keeps the app's pressed keys.
+static mut KEEP_KEYS: bool = false;
+
+/// Frames presented since boot (for "what did the screen do meanwhile" measurements).
+pub static PRESENTED_FRAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 fn present() {
+    // a parked app's background turn ends at its present
+    if bg_ticking() {
+        bg_yield();
+        return;
+    }
+    PRESENTED_FRAMES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let t0 = if crate::prof::on() { crate::arch::timer::now_us() } else { 0 };
     present_inner();
     if t0 != 0 {
@@ -2797,6 +4313,15 @@ fn present() {
 /// When the next frame may go out (frame pacing; 0 = restart the cadence).
 #[cfg(target_arch = "x86_64")]
 static mut PACE_NEXT_US: u64 = 0;
+
+/// The present slot the frame being drawn now will go out in (us; 0 = no pacing): video
+/// players pick their picture for that moment (drivers/avpace.rs).
+pub fn next_present_us() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    return unsafe { PACE_NEXT_US };
+    #[cfg(not(target_arch = "x86_64"))]
+    0
+}
 
 /// Frame pacing: present at most `framebuffer::present_hz()` frames a second
 /// (Settings > Appearance > Refresh rate; 0 = unlimited). Rendering 200+ frames
@@ -2820,20 +4345,38 @@ fn pace_frame() {
             next = t0;
         }
         let mut spins = 0u32;
+        // what other tasks used of the wait; the rest is the boot core idle (per-core load)
+        let mut lent = 0u64;
         while now() < next && spins < 1_000_000 {
-            crate::coro::yield_now();
-            crate::proc::sched::yield_now();
-            // the last stretch is spun finely; before it, let the core breathe
+            // background work only while there is room for it: a task that
+            // takes its turn in the last ~2.5 ms overshoots the slot, and the
+            // frame (and the pointer drawn in it) comes a whole refresh late
+            if next.saturating_sub(now()) > 2_500 {
+                let ty = now();
+                crate::coro::yield_now();
+                crate::proc::sched::yield_now();
+                lent += crate::arch::smp::yield_cost(ty, now());
+            }
+            // a USB mouse's reports move the overlay pointer while we wait
+            crate::arch::xhci::service();
+            // keep the audio queue topped up through the wait: the mixer sizes the
+            // queue from the gaps between pumps, so this is what lets it stay short
+            crate::drivers::mixer::pump();
+            // the last stretch is spun finely; before it the core halts (APIC
+            // deadline timer: real idle, not a spin) in slices short enough
+            // for the USB pointer above to stay smooth
             let left = next.saturating_sub(now());
             if left > 200 {
-                crate::arch::timer::delay_us(left.min(500) - 100);
+                crate::arch::smp::idle_us(left.min(1000) - 100);
             } else {
                 core::hint::spin_loop();
             }
             spins += 1;
         }
         PACE_NEXT_US = next + interval;
+        crate::arch::smp::note_idle(now().saturating_sub(t0).saturating_sub(lent));
     }
+    crate::arch::smp::sample();
     crate::prof::add(crate::prof::PACE, now().saturating_sub(t0));
 }
 
@@ -2843,20 +4386,26 @@ fn present_inner() {
         crate::coro::yield_now();
         return;
     }
+    let t_frame = crate::arch::timer::now_us();
     // an app's first frame takes the screen from the boot screen
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     crate::drivers::bootscreen::end();
     crate::startup::boot_once();
     crate::startup::tick(); // restart any daemon whose service crashed (throttled)
+    // drive encryption converting in place: a few chunks per frame
+    #[cfg(target_arch = "x86_64")]
+    crate::diskcrypt::tick();
+    let t_startup = crate::arch::timer::now_us();
     // a UI layer the program left open closes with the frame
     ui_end();
     crate::lingrt::mark_present();
     let t_gc = crate::arch::timer::now_us();
-    crate::lingrt::gc_maybe();
+    crate::lingrt::gc_maybe(unsafe { KEEP_KEYS });
     let t_gc_end = crate::arch::timer::now_us();
     crate::prof::add(crate::prof::GC, t_gc_end.saturating_sub(t_gc));
     crate::drivers::g3d::end_frame();
     crate::prof::add_endframe(crate::arch::timer::now_us().saturating_sub(t_gc_end));
+    let t_wifi = crate::arch::timer::now_us();
     crate::wifi::tick();
     // the program's isolates and workers (coro.rs) get a turn every frame
     let t_coro = crate::arch::timer::now_us();
@@ -2868,18 +4417,55 @@ fn present_inner() {
     // (x86 too: a full-screen app that never calls ling_kernel_yield, like FLY
     // for FUN, otherwise starved the SSH server and the LLM task while it ran)
     crate::proc::sched::yield_now();
+    // parked apps that keep sounding / watching (os_app_background) get their turn
+    bg_apps_tick();
     let t_tasks_end = crate::arch::timer::now_us();
     perf_ema(&raw mut PERF_SCHED_US, t_tasks_end.saturating_sub(t_sched));
     crate::prof::add(crate::prof::TASKS, t_tasks_end.saturating_sub(t_coro));
     // hold the frame for its slot at the display refresh, then sample the
     // pointer, so the cursor drawn below is as fresh as it can be
+    // a Files paste in progress: one slice of it per frame
+    crate::copyjob::tick();
+    // Files' Properties sizes, the Trash's deletes, the disk tools (fsx.rs)
+    crate::fsx::tick();
+    // the phone-captcha page (netapi capsrv), served whatever the app that started it is doing
+    crate::netapi::capsrv::tick();
+    let t_copy = crate::arch::timer::now_us();
+    crate::hitch::frame(
+        t_frame,
+        &[
+            ("startup", t_startup.saturating_sub(t_frame)),
+            ("gc", t_gc_end.saturating_sub(t_gc)),
+            ("wifi", t_coro.saturating_sub(t_wifi)),
+            ("isolates", t_sched.saturating_sub(t_coro)),
+            ("tasks", t_tasks_end.saturating_sub(t_sched)),
+            ("copy", t_copy.saturating_sub(t_tasks_end)),
+        ],
+    );
     #[cfg(target_arch = "x86_64")]
     pace_frame();
+    // a USB mouse's reports wait in the xHCI event ring until serviced: take
+    // them now, after the pacing wait, not only at the previous frame's input pump
+    #[cfg(target_arch = "x86_64")]
+    crate::arch::xhci::service();
     let (mx, my, _) = mouse_state();
     unsafe {
         let last = MOUSE_LAST;
         MOUSE_DELTA = if last.0.is_finite() && mx > -1000.0 && last.0 > -1000.0 { (mx - last.0, my - last.1) } else { (0.0, 0.0) };
         MOUSE_LAST = (mx, my);
+    }
+    // the input method's candidate box takes its own clicks: its grip moves it, a row is picked
+    {
+        let mut took = String::new();
+        ime_pointer(mx, my, if mx > -1000.0 { mouse_state().2 } else { 0 }, &mut took);
+        if !took.is_empty() {
+            unsafe { (*(&raw mut INPUT)).text.push_str(&took) };
+        }
+    }
+    // LingCal reminders / LingScheduler notices take their own clicks (lingsched/notify.rs)
+    {
+        let (bx, by) = to_buffer_coords(mx, my);
+        crate::lingsched::notify::pointer(bx, by, if mx > -1000.0 { mouse_state().2 } else { 0 });
     }
     if unsafe { PERF } {
         if let Some(w) = win() {
@@ -2901,12 +4487,33 @@ fn present_inner() {
         if let Some(t) = toast.as_mut() {
             crate::drivers::screenshot::swap_into(&mut w.buf, w.w, t);
         }
+        // LingCal reminders / LingScheduler notices, swapped in and out the same way
+        let mut cal_toast = if shot { None } else { crate::lingsched::notify::take_patch(w.w, w.h) };
+        if let Some(t) = cal_toast.as_mut() {
+            crate::lingsched::notify::swap_into(&mut w.buf, w.w, t);
+        }
         // Draw the pointer into the frame, blit, then put the pixels back so the
         // app's own buffer is untouched. A scaled window gets them after scaling,
         // in screen pixels (sharp, the size they are everywhere else, and above
         // the UI layers' pixels).
         let mut saved: Vec<(usize, u32)> = Vec::new();
         let pointer = mx >= 0.0 && my >= 0.0 && !shot && !cursor_hidden();
+        // x86 32 bpp: the pointer is an overlay the mouse interrupt moves on its
+        // own (drivers/cursor_overlay.rs), so it isn't held to this app's frame
+        // rate; it is painted into the frame only while recording the screen
+        #[cfg(target_arch = "x86_64")]
+        let overlay = crate::drivers::cursor_overlay::supported() && !crate::drivers::screenrec::active();
+        #[cfg(not(target_arch = "x86_64"))]
+        let overlay = false;
+        let overlay_ptr = pointer && overlay;
+        let pointer = pointer && !overlay;
+        #[cfg(target_arch = "x86_64")]
+        if overlay {
+            crate::drivers::cursor_overlay::begin_blit();
+        } else {
+            // the pointer goes into the frame instead: the interrupt must not draw a second one
+            crate::drivers::cursor_overlay::forget();
+        }
         if w.screen.is_none() {
             decorate(w, mx, my, pointer, &mut saved);
         }
@@ -2995,10 +4602,22 @@ fn present_inner() {
             },
         }
         ui_overlays_done();
+        #[cfg(target_arch = "x86_64")]
+        if overlay {
+            let (ox, oy) = framebuffer::safe_margin();
+            crate::drivers::cursor_overlay::end_blit(mx as i32 + ox as i32, my as i32 + oy as i32, overlay_ptr);
+        }
+        let _ = overlay_ptr;
+        #[cfg(target_arch = "x86_64")]
+        crate::drivers::screenrec::frame(&w.buf, w.w, w.w, w.h);
         let t_blit_end = crate::arch::timer::now_us();
         perf_ema(&raw mut PERF_BLIT_US, t_blit_end.saturating_sub(t_blit));
         for (i, v) in saved {
             w.buf[i] = v;
+        }
+        if let Some(mut t) = cal_toast.take() {
+            crate::lingsched::notify::swap_into(&mut w.buf, w.w, &mut t);
+            crate::lingsched::notify::give_back(t, w.w, w.h);
         }
         #[cfg(target_arch = "x86_64")]
         if let Some(t) = toast.as_mut() {
@@ -3015,12 +4634,20 @@ fn present_inner() {
     // Input for the next frame. Ctrl+Q closes a launched app (never the
     // desktop itself) back to whatever started it.
     crate::prof::mark_pump_start();
+    // the input method composes only where the program has a text field (drivers/ime.rs)
+    crate::drivers::ime::begin_keys(&active_app_name());
     let nested = crate::lingrt::app_depth() > 0;
     let input = unsafe { &mut *(&raw mut INPUT) };
+    #[cfg(target_arch = "x86_64")]
+    let mut typed_from: usize;
     // judged on the frame the app just drew, before its keys are cleared
     let esc_quit = nested && esc_quits(input);
     let esc_quit = esc_quit || (nested && esc_check_due());
-    input.pressed.clear();
+    // a `present_busy` (an app's long CPU phase showing signs of life) keeps the keys pressed so
+    // far: the app reads them at its real frame (Horizon's Enter, Esc, Ctrl+L during a layout)
+    if !unsafe { KEEP_KEYS } {
+        input.pressed.clear();
+    }
     #[cfg(target_arch = "aarch64")]
     {
         // Keep the HDMI audio ring fed (the app loop is the only loop running).
@@ -3052,11 +4679,36 @@ fn present_inner() {
         input.prev_held = input.held;
         input.held = crate::arch::xhci::held_report();
         input.wheel = crate::arch::xhci::mouse_take_wheel();
+        typed_from = input.text.len();
+        let chord = |c: u8| crate::drivers::keyboard::ctrl_down() && crate::drivers::keyboard::alt_down() && crate::a11y::hotkey(c);
         loop {
             match crate::drivers::keyboard::poll_char() {
                 0 => break,
+                // the accessibility chords: Ctrl+Alt+ a letter, Up, Down, Enter (a11y.rs)
+                c @ 0x81..=0x9A if chord(b'a' + (c - 0x81)) => {},
+                crate::drivers::keyboard::UP_ARROW if chord(b'u') => {},
+                crate::drivers::keyboard::DOWN_ARROW if chord(b'n') => {},
+                b'\n' | b'\r' if chord(b'\r') => {},
                 0x91 => input.feed(0x11),
-                crate::drivers::keyboard::CTRL_SPACE => crate::drivers::ime::cycle(&mut input.text),
+                crate::drivers::keyboard::CTRL_SPACE => {
+                    crate::drivers::ime::shortcut(crate::drivers::ime::Shortcut::CtrlSpace, &mut input.text);
+                },
+                crate::drivers::keyboard::IME_SUPER_SPACE => {
+                    crate::drivers::ime::shortcut(crate::drivers::ime::Shortcut::SuperSpace, &mut input.text);
+                },
+                crate::drivers::keyboard::IME_CTRL_SHIFT => {
+                    crate::drivers::ime::shortcut(crate::drivers::ime::Shortcut::CtrlShift, &mut input.text);
+                },
+                // Super let go on its own (keyboard.rs): the Applications menu
+                crate::drivers::keyboard::SUPER_KEY => input.pressed.push("super"),
+                f @ crate::drivers::keyboard::F5_KEY..=crate::drivers::keyboard::F10_KEY => {
+                    input.fkey(5 + (f - crate::drivers::keyboard::F5_KEY))
+                },
+                crate::drivers::keyboard::F12_KEY => input.fkey(12),
+                // Esc while composing goes to the input method (it drops the composition)
+                0x1B if crate::drivers::ime::composing() && !crate::drivers::ime::bypassed() => {
+                    input.ime_key(crate::drivers::ime::Key::Escape);
+                },
                 // Ctrl+letter chords (keyboard.rs): the letter pressed with
                 // Ctrl held this frame, as apps test with key_down("ctrl").
                 c @ 0x81..=0x9A => {
@@ -3066,23 +4718,53 @@ fn present_inner() {
                         input.pressed.push(name);
                     }
                 },
+                // Ctrl + '=' / '-' / '0' (keyboard.rs's zoom chords): apps zoom with
+                // key_pressed("=") / ("-") / ("0") while key_down("ctrl"), as on the host
+                c @ (crate::drivers::keyboard::CTRL_ZOOM_IN
+                | crate::drivers::keyboard::CTRL_ZOOM_OUT
+                | crate::drivers::keyboard::CTRL_ZOOM_RESET) => {
+                    input.pressed.push("ctrl");
+                    input.pressed.push("lctrl");
+                    input.pressed.push(match c {
+                        crate::drivers::keyboard::CTRL_ZOOM_IN => "=",
+                        crate::drivers::keyboard::CTRL_ZOOM_OUT => "-",
+                        _ => "0",
+                    });
+                },
                 // keyboard.rs's navigation codes are not terminal bytes: fed to
                 // `feed`, Up (0x11) read as Ctrl+Q and quit the app, and Down /
                 // Left / Right / Home / End / PgUp / PgDn did nothing
-                crate::drivers::keyboard::UP_ARROW => input.pressed.push("up"),
-                crate::drivers::keyboard::DOWN_ARROW => input.pressed.push("down"),
-                crate::drivers::keyboard::LEFT_ARROW => input.pressed.push("left"),
-                crate::drivers::keyboard::RIGHT_ARROW => input.pressed.push("right"),
+                crate::drivers::keyboard::UP_ARROW => input.nav(crate::drivers::ime::Key::Up, "up"),
+                crate::drivers::keyboard::DOWN_ARROW => input.nav(crate::drivers::ime::Key::Down, "down"),
+                crate::drivers::keyboard::LEFT_ARROW => input.nav(crate::drivers::ime::Key::Left, "left"),
+                crate::drivers::keyboard::RIGHT_ARROW => input.nav(crate::drivers::ime::Key::Right, "right"),
                 crate::drivers::keyboard::HOME_KEY => input.pressed.push("home"),
                 crate::drivers::keyboard::END_KEY => input.pressed.push("end"),
-                crate::drivers::keyboard::PGUP_KEY => input.pressed.push("pageup"),
-                crate::drivers::keyboard::PGDN_KEY => input.pressed.push("pagedown"),
+                crate::drivers::keyboard::PGUP_KEY => input.nav(crate::drivers::ime::Key::PageUp, "pageup"),
+                crate::drivers::keyboard::PGDN_KEY => input.nav(crate::drivers::ime::Key::PageDown, "pagedown"),
                 // the overlay opens at the next present, over every app
                 crate::drivers::keyboard::PRTSC_KEY => crate::drivers::screenshot::request(),
+                crate::drivers::keyboard::F11_KEY => input.pressed.push("f11"),
+                crate::drivers::keyboard::DELETE_KEY => input.pressed.push("delete"),
                 c => input.feed(c),
             }
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    super_track(input);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let app = active_app_name();
+        if typed_from < input.text.len() {
+            if let Some(t) = input.text.get(typed_from..) {
+                crate::a11y::typed(&app, t);
+            }
+        }
+        let (mx, my, _) = mouse_state();
+        crate::a11y::frame(&app, mx, my, &mut input.text);
+    }
+    crate::drivers::ime::end_frame();
+    crate::drivers::ime::caret_frame_end();
     // Esc is the app's Back key; when the app did not even look at it (nothing
     // to go back from), or it comes twice in a row, it quits the app -- or parks
     // it, like Minimize, when the app asked for that (`esc_minimizes`).
@@ -3115,6 +4797,20 @@ fn present_inner() {
     let moved = unsafe { MOUSE_DELTA != (0.0, 0.0) };
     if moved || !input.pressed.is_empty() || !input.text.is_empty() || input.held != input.prev_held || mouse_state().2 != 0 {
         crate::startup::touch();
+    }
+    // Ctrl+Shift+P anywhere: the performance panel on / off
+    // (a USB press is seen twice -- as the key report's edge and, a frame later, as the Ctrl+letter
+    // byte -- so presses closer than 0.4 s are one)
+    if key_down("ctrl") && key_down("shift") && key_pressed("p") {
+        static mut PERF_KEY_AT: u64 = 0;
+        let now = crate::arch::timer::now_ms();
+        unsafe {
+            if now.saturating_sub(PERF_KEY_AT) > 400 {
+                PERF = !PERF;
+                crate::console_write(if PERF { b"perf: panel on (Ctrl+Shift+P)\n".as_slice() } else { b"perf: panel off\n".as_slice() });
+            }
+            PERF_KEY_AT = now;
+        }
     }
     // Alt+Tab inside a launched app: back to the desktop, the app kept alive.
     if active_app().is_some() && key_down("alt") && key_pressed("tab") {
@@ -3177,10 +4873,10 @@ impl Input {
                 self.esc = 2;
                 return;
             },
-            (2, b'A') => self.pressed.push("up"),
-            (2, b'B') => self.pressed.push("down"),
-            (2, b'C') => self.pressed.push("right"),
-            (2, b'D') => self.pressed.push("left"),
+            (2, b'A') => self.nav(crate::drivers::ime::Key::Up, "up"),
+            (2, b'B') => self.nav(crate::drivers::ime::Key::Down, "down"),
+            (2, b'C') => self.nav(crate::drivers::ime::Key::Right, "right"),
+            (2, b'D') => self.nav(crate::drivers::ime::Key::Left, "left"),
             (2, b'H') => self.pressed.push("home"),
             (2, b'F') => self.pressed.push("end"),
             // `ESC [ < b ; x ; y M` (press) / `m` (release): a terminal's SGR
@@ -3248,8 +4944,15 @@ impl Input {
                     24 => "f12",
                     _ => "",
                 };
-                if !name.is_empty() {
-                    self.pressed.push(name);
+                match self.esc_num {
+                    15 => self.fkey(5),
+                    17..=21 => self.fkey(6 + (self.esc_num - 17) as u8),
+                    24 => self.fkey(12),
+                    5 | 6 if name == "pageup" || name == "pagedown" => {
+                        self.nav(if name == "pageup" { crate::drivers::ime::Key::PageUp } else { crate::drivers::ime::Key::PageDown }, name)
+                    },
+                    _ if !name.is_empty() => self.pressed.push(name),
+                    _ => {},
                 }
                 self.esc_num = 0;
             },
@@ -3270,7 +4973,7 @@ impl Input {
             (3, _) => {},
             (1, _) => {
                 // A lone ESC followed by something else: Escape, then the byte.
-                self.pressed.push("escape");
+                self.escape_key();
                 self.esc = 0;
                 return self.feed(c);
             },
@@ -3283,11 +4986,15 @@ impl Input {
             },
             (_, 0x11) => self.quit = true,
             // Ctrl+Space (NUL from a terminal or the USB keyboard): the next input mode
-            (_, 0x00) => crate::drivers::ime::cycle(&mut self.text),
+            (_, 0x00) => {
+                crate::drivers::ime::shortcut(crate::drivers::ime::Shortcut::CtrlSpace, &mut self.text);
+            },
             (_, b'\r' | b'\n') => {
-                crate::drivers::ime::flush(&mut self.text);
-                self.pressed.push("enter");
-                self.text.push('\n');
+                // Enter while composing commits the composition (and is not an Enter)
+                if self.ime_key(crate::drivers::ime::Key::Enter) != crate::drivers::ime::Took::Composed {
+                    self.pressed.push("enter");
+                    self.text.push('\n');
+                }
             },
             (_, 0x08 | 0x7F) => {
                 // a step back in a composition (a Hangul jamo, romaji) is the input method's
@@ -3302,10 +5009,19 @@ impl Input {
                 self.text.push('\t'); // in the text stream too: forms move on in order
             },
             (_, 0x20..=0x7E) => {
-                // typed text in the current input mode (drivers/ime.rs); key names stay the keys
-                crate::drivers::ime::feed(c as char, &mut self.text);
-                if let Some(n) = key_name_of_byte(c) {
-                    self.pressed.push(n);
+                // Super+Space on a USB keyboard (the Pi): the input-method switch
+                if c == b' ' && super_held(&self.held) {
+                    super_used();
+                    crate::drivers::ime::shortcut(crate::drivers::ime::Shortcut::SuperSpace, &mut self.text);
+                    self.esc = 0;
+                    return;
+                }
+                // typed text in the current input method (drivers/ime.rs); key names stay the
+                // keys, except the ones the input method used (a candidate's digit, Space converting)
+                if self.ime_key(crate::drivers::ime::Key::Char(c as char)) != crate::drivers::ime::Took::Composed {
+                    if let Some(n) = key_name_of_byte(c) {
+                        self.pressed.push(n);
+                    }
                 }
             },
             _ => {},
@@ -3313,12 +5029,92 @@ impl Input {
         self.esc = 0;
     }
 
+    /// One key through the input method (drivers/ime.rs); finished text goes into the stream.
+    fn ime_key(&mut self, k: crate::drivers::ime::Key) -> crate::drivers::ime::Took {
+        crate::drivers::ime::key(k, &mut self.text)
+    }
+
+    /// A navigation key: the input method's while it shows candidates, else the program's.
+    fn nav(&mut self, k: crate::drivers::ime::Key, name: &'static str) {
+        if self.ime_key(k) != crate::drivers::ime::Took::Composed {
+            self.pressed.push(name);
+        }
+    }
+
+    /// F5..F12: the input-method switch key (Settings > Input), the Japanese kana keys (F6 / F7)
+    /// while composing, else the key.
+    fn fkey(&mut self, n: u8) {
+        const NAMES: [&str; 8] = ["f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12"];
+        if crate::drivers::ime::shortcut(crate::drivers::ime::Shortcut::FKey(n), &mut self.text) {
+            return;
+        }
+        if self.ime_key(crate::drivers::ime::Key::F(n)) == crate::drivers::ime::Took::Composed {
+            return;
+        }
+        if (5..=12).contains(&n) {
+            self.pressed.push(NAMES[(n - 5) as usize]);
+        }
+    }
+
+    /// Escape: drops a composition; otherwise the Escape key.
+    fn escape_key(&mut self) {
+        if crate::drivers::ime::composing() && self.ime_key(crate::drivers::ime::Key::Escape) == crate::drivers::ime::Took::Composed {
+            return;
+        }
+        self.pressed.push("escape");
+    }
+
     /// A trailing ESC with nothing after it by frame end is the Escape key.
     fn flush_esc(&mut self) {
         if self.esc == 1 {
-            self.pressed.push("escape");
+            self.escape_key();
         }
         self.esc = 0;
+    }
+}
+
+/// Super held (left or right GUI in the report's modifier byte).
+fn super_held(held: &[u8; 8]) -> bool {
+    held[0] & 0x88 != 0
+}
+
+static mut SUPER_ARMED: bool = false;
+static mut CS_ARMED: bool = false;
+
+/// Another key went with Super: letting go of it is not a tap.
+fn super_used() {
+    unsafe { SUPER_ARMED = false };
+}
+
+/// Per frame on the Pi: Super let go with no other key is "super" (the Applications menu), and
+/// Ctrl+Shift pressed and let go alone switches the input method.
+#[cfg(target_arch = "aarch64")]
+fn super_track(input: &mut Input) {
+    let (prev, cur) = (input.prev_held, input.held);
+    let keys_now = cur[2..8].iter().any(|&u| u != 0);
+    let other = keys_now || !input.text.is_empty();
+    unsafe {
+        if super_held(&cur) && !super_held(&prev) {
+            SUPER_ARMED = true;
+        }
+        if other {
+            SUPER_ARMED = false;
+        }
+        if !super_held(&cur) && super_held(&prev) && SUPER_ARMED {
+            SUPER_ARMED = false;
+            input.pressed.push("super");
+        }
+        let cs = |h: &[u8; 8]| h[0] & 0x11 != 0 && h[0] & 0x22 != 0;
+        if cs(&cur) && !cs(&prev) {
+            CS_ARMED = true;
+        }
+        if keys_now || cur[0] & !0x33 != 0 {
+            CS_ARMED = false;
+        }
+        if !cs(&cur) && cs(&prev) && CS_ARMED {
+            CS_ARMED = false;
+            crate::drivers::ime::shortcut(crate::drivers::ime::Shortcut::CtrlShift, &mut input.text);
+        }
     }
 }
 
@@ -3371,10 +5167,13 @@ fn key_usages(name: &str) -> &'static [u8] {
         "down" => &[0x51],
         "up" => &[0x52],
         "delete" => &[0x4C],
+        "insert" => &[0x49],
         "home" => &[0x4A],
         "end" => &[0x4D],
         "pageup" => &[0x4B],
         "pagedown" => &[0x4E],
+        "=" | "equals" | "plus" => &[0x2E, 0x57],
+        "-" | "minus" => &[0x2D, 0x56],
         "ctrl" | "control" | "leftctrl" | "lctrl" => &[0xE0, 0xE4],
         "rctrl" | "rightctrl" => &[0xE4],
         "shift" | "leftshift" | "lshift" => &[0xE1, 0xE5],
@@ -3400,6 +5199,24 @@ fn key_down(name: &str) -> bool {
     if n == "escape" || n == "esc" {
         unsafe { ESC_SEEN = true };
     }
+    // x86's PS/2 keyboard has no HID report: its modifier state comes from
+    // the scancode decoder (Shift / Ctrl + click in Files)
+    #[cfg(target_arch = "x86_64")]
+    if !bg_ticking() {
+        if matches!(n.as_str(), "shift" | "lshift" | "rshift") && crate::drivers::keyboard::shift_down() {
+            return true;
+        }
+        if matches!(n.as_str(), "ctrl" | "lctrl" | "control") && crate::drivers::keyboard::ctrl_down() {
+            return true;
+        }
+        if matches!(n.as_str(), "alt" | "lalt" | "leftalt") && crate::drivers::keyboard::alt_down() {
+            return true;
+        }
+        // a PS/2 keyboard's held keys (make seen, break not yet): WASD / arrows held in a game
+        if key_usages(&n).iter().any(|&u| crate::arch::xhci::usage_scancode(u).is_some_and(|(e, c)| crate::drivers::keyboard::scancode_held(e, c))) {
+            return true;
+        }
+    }
     key_usages(&n).iter().any(|&u| report_has(&i.held, u)) || i.pressed.iter().any(|p| *p == n)
 }
 
@@ -3407,6 +5224,11 @@ fn key_pressed(name: &str) -> bool {
     let i = unsafe { &mut *(&raw mut INPUT) };
     i.flush_esc();
     let n = name.to_ascii_lowercase();
+    // Super counts when it is let go with no other key meanwhile (a tap), so Super+Space
+    // (the input-method switch) and Super+D do not also open the Applications menu
+    if matches!(n.as_str(), "super" | "win" | "meta" | "cmd") {
+        return i.pressed.iter().any(|p| *p == "super");
+    }
     if n == "escape" || n == "esc" {
         unsafe { ESC_SEEN = true };
     }
@@ -3423,6 +5245,15 @@ static mut MOUSE_LAST: (f64, f64) = (f64::NAN, f64::NAN);
 static mut MOUSE_DELTA: (f64, f64) = (0.0, 0.0);
 
 fn mouse_state() -> (f64, f64, u8) {
+    // a click the screen reader makes for someone
+    #[cfg(target_arch = "x86_64")]
+    if let Some(p) = crate::a11y::pointer() {
+        return p;
+    }
+    // the pointer belongs to the app on screen
+    if bg_ticking() {
+        return (-1.0, -1.0, 0);
+    }
     if let Some((x, y, b)) = unsafe { *(&raw const SERIAL_MOUSE) } {
         return (x as f64, y as f64, b);
     }
@@ -3449,6 +5280,61 @@ fn mouse_state() -> (f64, f64, u8) {
 }
 
 // ── Files (embedded, read-only until LingOS reads the SD card) ───────────────
+
+/// Decoded sounds by file: (resolved path, file size, sample id), oldest first.
+/// The sound store never frees a sample, and games load the same file again
+/// and again: Dance Ling and Ling Hazard load a song (a 10 MB WAV, ~0.5 s from
+/// disk) every time the song-select cursor moves, Soul Symphony re-decodes its
+/// Ogg theme on every room change, and every launch of a game reloads its
+/// sounds. A file with the same path and size is the same decoded sample.
+/// Music (big) is kept for the 12 most recent files, an older one's PCM is
+/// released; sound effects (small, many, played by id for a game's lifetime)
+/// are only shared, never released.
+static mut SOUND_CACHE: Vec<(String, usize, usize, bool)> = Vec::new();
+
+fn sound_load_cached(path: &str, music: bool) -> Option<usize> {
+    use crate::drivers::sfx;
+    // music: a big WAV / FLAC on a data volume streams from the disk (never cached: its PCM
+    // is only the few seconds around the play position)
+    if music {
+        if let Some(id) = crate::drivers::musicstream::open(path) {
+            return Some(sfx::own(id));
+        }
+    }
+    let key = crate::vfs::resolve(path);
+    let name = crate::vfs::basename(&key);
+    let size = crate::vfs::list(&crate::vfs::parent(&key)).into_iter().find(|e| !e.1 && e.0 == name).map(|e| e.2).filter(|&n| n > 0);
+    let cache = unsafe { &mut *(&raw mut SOUND_CACHE) };
+    if let Some(sz) = size {
+        if let Some(i) = cache.iter().position(|e| e.0 == key && e.1 == sz && e.3 == music) {
+            let e = cache.remove(i);
+            if sfx::duration(e.2) > 0.0 {
+                let id = e.2;
+                cache.push(e);
+                return Some(id);
+            }
+        }
+    }
+    let id = sfx::own(sfx::load_file(path)?);
+    if let Some(sz) = size {
+        cache.push((key, sz, id, music));
+        if cache.iter().filter(|e| e.3).count() > 12 {
+            if let Some(i) = cache.iter().position(|e| e.3) {
+                let old = cache.remove(i);
+                // the music voice may still be on it (a game kept an old id): then keep the PCM
+                if sfx::music_sample() != Some(old.2) {
+                    sfx::release(old.2);
+                }
+            }
+        }
+        if cache.len() > 1024 {
+            if let Some(i) = cache.iter().position(|e| !e.3) {
+                cache.remove(i);
+            }
+        }
+    }
+    Some(id)
+}
 
 pub(crate) fn path_arg(args: &[u64], i: usize) -> String {
     args.get(i).map(|&v| to_string(v)).unwrap_or_default().replace('\\', "/")
@@ -3500,6 +5386,21 @@ enum Dlg {
     Open,
     Save,
     Folder,
+}
+
+#[path = "textedit.rs"]
+mod textedit;
+
+/// The Ling programs' text fields (field_keys / field_draw), by id: caret, selection, undo.
+static mut TEXT_FIELDS: Option<alloc::collections::BTreeMap<String, textedit::TextField>> = None;
+static mut TEXT_FIELD_EVENTS: Option<alloc::collections::BTreeMap<String, textedit::Event>> = None;
+
+fn text_fields() -> &'static mut alloc::collections::BTreeMap<String, textedit::TextField> {
+    unsafe { (*(&raw mut TEXT_FIELDS)).get_or_insert_with(alloc::collections::BTreeMap::new) }
+}
+
+fn text_field_events() -> &'static mut alloc::collections::BTreeMap<String, textedit::Event> {
+    unsafe { (*(&raw mut TEXT_FIELD_EVENTS)).get_or_insert_with(alloc::collections::BTreeMap::new) }
 }
 
 fn exts_arg(args: &[u64], i: usize) -> Vec<String> {
@@ -3593,6 +5494,8 @@ fn app_bar_draw(w: &mut Window, mx: f64, my: f64, saved: &mut Vec<(usize, u32)>)
     ];
     if let Some((_, nice)) = known.iter().find(|(k, _)| title.eq_ignore_ascii_case(k)) {
         title = String::from(*nice);
+    } else if let Some(t) = script_title(&title) {
+        title = t;
     } else if let Some(c) = title.get_mut(0..1) {
         c.make_ascii_uppercase();
     }
@@ -3675,9 +5578,17 @@ fn app_bar_click() -> BarAction {
 fn app_mouse_state() -> (f64, f64, u8) {
     let (x, y, b) = mouse_state();
     // the bar is drawn in screen pixels (a scaled window's too)
-    let sy = y;
+    let (sx_ptr, sy) = (x, y);
     let (x, y) = to_buffer_coords(x, y);
     if crate::lingrt::app_depth() > 0 && unsafe { BAR_SHOWN } && sy >= 0.0 && (sy as i64) < BAR_H {
+        return (x, y, 0);
+    }
+    // the input method's candidate box (and a drag of it) is the input method's
+    if ime_covers(sx_ptr, sy) {
+        return (x, y, 0);
+    }
+    // a LingCal toast's buttons are the toast's
+    if crate::lingsched::notify::covers(x, y) {
         return (x, y, 0);
     }
     (x, y, b)
@@ -3798,7 +5709,60 @@ fn fit(s: &str, max: usize, tail: bool) -> String {
     }
 }
 
+/// The places a dialog lists on its left: home, then every mounted drive by a friendly name.
+fn dlg_places() -> Vec<(String, String)> {
+    let mut v = vec![(String::from("Home"), crate::vfs::home())];
+    for n in crate::fs::media::names() {
+        if n == "lingos-efi" {
+            continue; // the boot partition (mounted only while update-boot runs)
+        }
+        let num = |p: &str| n.strip_prefix(p).map(|r| if r.is_empty() { String::from("1") } else { String::from(r) });
+        let label = if n == "lingdata" {
+            String::from("LingData")
+        } else if let Some(k) = n.strip_prefix("lingdata") {
+            alloc::format!("LingData {k}")
+        } else if n == "data" {
+            String::from("Data")
+        } else if let Some(k) = num("usb") {
+            alloc::format!("USB stick {}", k.parse::<u32>().map(|x| x + 1).unwrap_or(1))
+        } else if let Some(k) = num("disk") {
+            alloc::format!("Disk {k}")
+        } else if n == "card" {
+            String::from("SD card")
+        } else {
+            n.clone()
+        };
+        v.push((label, alloc::format!("media/{n}")));
+    }
+    v
+}
+
+/// A small button: drawn, and whether a press landed on it.
+#[allow(clippy::too_many_arguments)]
+fn dlg_button(w: &mut Window, x: i64, y: i64, bw: i64, label: &str, enabled: bool, hot: bool, press: Option<(i64, i64)>) -> bool {
+    rect(w, x, y, bw, 22, if hot { 0x6C_3AFF } else { 0x3A_2F5C });
+    rect(w, x + 1, y + 1, bw - 2, 20, if enabled { 0x2A_2140 } else { 0x1F_1A2C });
+    let tx = x + (bw - label.len() as i64 * 8) / 2;
+    text8(w, tx, y + 7, if enabled { 0xFF_FFFF } else { 0x6A_6280 }, label);
+    enabled && press.is_some_and(|(mx, my)| mx >= x && mx < x + bw && my >= y && my < y + 22)
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum DlgFocus {
+    Path,
+    Places,
+    List,
+    Name,
+}
+
+/// The file dialogs apps open (`dlg_open` / `dlg_save` / `dlg_folder`): a modal panel over the
+/// app with Back / Forward / Up / Home, an editable path bar (Ctrl+L), the drives on the left,
+/// the folder's entries, and for Save a Name box -- the shared text field (textedit.rs: caret,
+/// Shift+arrows selection, Ctrl+C / X / V / Z, right-click menu, the input method).
+/// Keys: Alt+Left / Alt+Right back and forward, Alt+Up or Backspace (in the list) up, Alt+Home
+/// home, Tab / Shift+Tab between path bar, drives, list and Name, type-to-jump in the list.
 fn file_dialog(kind: Dlg, title: &str, exts: &[String], start: &str, default_name: &str) -> String {
+    use textedit::{Event, TextField};
     let Some(w) = win() else {
         crate::console_write(b"[dialog] no window open\n");
         return String::new();
@@ -3809,33 +5773,122 @@ fn file_dialog(kind: Dlg, title: &str, exts: &[String], start: &str, default_nam
     let saved_buf = w.buf.clone();
     let saved_clip = w.clip.take();
     let (ww, wh) = (w.w as i64, w.h as i64);
-    let pw = (ww - 40).clamp(240, 720);
-    let ph = (wh - 40).clamp(200, 520);
+    let pw = (ww - 40).clamp(300, 780);
+    let ph = (wh - 40).clamp(240, 560);
     let (px, py) = ((ww - pw) / 2, (wh - ph) / 2);
-    let cols = ((pw - 28) / 8).max(10) as usize;
     let row_h = 18i64;
-    let list_y = py + 60;
-    let list_h = ph - 60 - 54;
-    let rows = (list_h / row_h).max(1) as usize;
+    let tool_y = py + 32;
+    let body_y = py + 62;
+    let foot_h = if kind == Dlg::Save { 78 } else { 58 };
+    let body_h = ph - (body_y - py) - foot_h;
+    let side_w = if pw >= 460 { 150i64 } else { 0 };
+    let list_x = px + 8 + side_w + if side_w > 0 { 6 } else { 0 };
+    let list_w = px + pw - 8 - list_x;
+    let rows = ((body_h - 4) / row_h).max(1) as usize;
+    let cols = ((list_w - 16) / 8).max(8) as usize;
+    let side_cols = ((side_w - 16) / 8).max(4) as usize;
+    let path_x = px + 152;
+    let path_w = px + pw - 8 - path_x;
+    let by = py + ph - foot_h + 6;
+    let name_x = px + 58;
+    let name_w = pw - 70;
 
     let mut dir = if !start.is_empty() && crate::vfs::is_dir(start) { crate::vfs::resolve(start) } else { crate::vfs::home() };
     let mut entries = dlg_entries(&dir, kind, exts);
     let (mut sel, mut scroll) = (0usize, 0usize);
-    let mut name = String::from(default_name);
+    let mut back: Vec<String> = Vec::new();
+    let mut fwd: Vec<String> = Vec::new();
+    let mut places = dlg_places();
+    let mut places_at = crate::arch::timer::now_ms();
+    let mut place_sel = 0usize;
+    let mut path = TextField::new(&alloc::format!("/{dir}"));
+    let mut name = TextField::new(default_name);
+    let mut focus = if kind == Dlg::Save { DlgFocus::Name } else { DlgFocus::List };
     let mut msg = String::new();
     let mut result = String::new();
     let mut prev_buttons = mouse_state().2;
     let mut last_click: (usize, u64) = (usize::MAX, 0);
+    let mut jump = (String::new(), 0u64);
     let one_ext = if exts.len() == 1 { Some(exts[0].clone()) } else { None };
+    // a file name takes any character but the path separators
+    let name_ok = |c: char| c != '/' && c != '\\';
+    let any_ok = |_: char| true;
+
+    // go to a folder (and remember where we were)
+    macro_rules! go {
+        ($to:expr, $hist:expr) => {{
+            let to: String = $to;
+            if crate::vfs::is_dir(&to) || to.is_empty() {
+                if $hist && to != dir {
+                    back.push(dir.clone());
+                    fwd.clear();
+                }
+                dir = to;
+                entries = dlg_entries(&dir, kind, exts);
+                sel = 0;
+                scroll = 0;
+                msg.clear();
+                path.set(&alloc::format!("/{dir}"));
+                true
+            } else {
+                msg = alloc::format!("no folder {to}");
+                false
+            }
+        }};
+    }
 
     loop {
         let Some(w) = win() else { break };
         w.buf.copy_from_slice(&saved_buf);
+        // drives come and go (a USB stick)
+        if crate::arch::timer::now_ms().saturating_sub(places_at) > 1500 {
+            places = dlg_places();
+            places_at = crate::arch::timer::now_ms();
+        }
+        let (mx, my, buttons) = mouse_state();
+        let (mx, my) = (mx as i64, my as i64);
+        let lpress = buttons & 1 != 0 && prev_buttons & 1 == 0;
+        let rpress = buttons & 2 != 0 && prev_buttons & 2 == 0;
+        let mut press = if lpress { Some((mx, my)) } else { None };
+        prev_buttons = buttons;
+        // mouse: the text fields first (their menus sit over everything); a press they take is
+        // not also a press on what lies under them (a button, the list)
+        if path.mouse(mx, my, buttons & 1 != 0, lpress, rpress, path_x, tool_y, path_w, 22, 8, false) {
+            focus = DlgFocus::Path;
+            press = None;
+        }
+        if kind == Dlg::Save && name.mouse(mx, my, buttons & 1 != 0, lpress, rpress, name_x, by, name_w, 22, 8, false) {
+            focus = DlgFocus::Name;
+            press = None;
+        }
+
         rect(w, px - 2, py - 2, pw + 4, ph + 4, 0x6C_3AFF);
         rect(w, px, py, pw, ph, 0x1B_1626);
         rect(w, px, py, pw, 26, 0x2A_2140);
-        text8(w, px + 10, py + 9, 0xFF_FFFF, &fit(title, cols, false));
-        text8(w, px + 10, py + 38, 0xB8_B0D0, &fit(&alloc::format!("/{dir}"), cols, true));
+        text8(w, px + 10, py + 9, 0xFF_FFFF, &fit(title, ((pw - 20) / 8) as usize, false));
+        // toolbar: Back, Forward, Up, Home, the path bar
+        let hot = |x: i64, bw: i64| mx >= x && mx < x + bw && my >= tool_y && my < tool_y + 22;
+        let b_back = dlg_button(w, px + 8, tool_y, 26, "<", !back.is_empty(), hot(px + 8, 26), press);
+        let b_fwd = dlg_button(w, px + 38, tool_y, 26, ">", !fwd.is_empty(), hot(px + 38, 26), press);
+        let b_up = dlg_button(w, px + 68, tool_y, 26, "^", !dir.is_empty(), hot(px + 68, 26), press);
+        let b_home = dlg_button(w, px + 98, tool_y, 48, "Home", true, hot(px + 98, 48), press);
+        let colors = (0x0F_0C18, 0xFF_FFFF, 0x4A_3A8C, 0x3A_2F5C);
+        let path_border = if focus == DlgFocus::Path { (0x0F_0C18, 0xFF_FFFF, 0x4A_3A8C, 0x8F_6CFF) } else { colors };
+        // places
+        if side_w > 0 {
+            rect(w, px + 8, body_y, side_w, body_h, 0x15_111F);
+            for (i, (label, p)) in places.iter().enumerate().take(rows) {
+                let y = body_y + 2 + i as i64 * row_h;
+                let here = *p == dir || dir.starts_with(&alloc::format!("{p}/"));
+                if focus == DlgFocus::Places && i == place_sel {
+                    rect(w, px + 10, y - 1, side_w - 4, row_h, 0x3A_2F5C);
+                } else if here {
+                    rect(w, px + 10, y - 1, 3, row_h, 0x6C_3AFF);
+                }
+                text8(w, px + 18, y + 4, if here { 0xFF_FFFF } else { 0xB8_B0D0 }, &fit(label, side_cols, false));
+            }
+        }
+        // the folder's entries
         if sel >= entries.len() {
             sel = entries.len().saturating_sub(1);
         }
@@ -3844,32 +5897,47 @@ fn file_dialog(kind: Dlg, title: &str, exts: &[String], start: &str, default_nam
         } else if sel >= scroll + rows {
             scroll = sel + 1 - rows;
         }
+        rect(w, list_x, body_y, list_w, body_h, 0x13_0F1C);
         if entries.is_empty() {
-            text8(w, px + 14, list_y + 4, 0x8A_82A0, "(empty folder)");
+            text8(w, list_x + 8, body_y + 6, 0x8A_82A0, "(empty folder)");
         }
         for (i, (n, is_dir)) in entries.iter().enumerate().skip(scroll).take(rows) {
-            let y = list_y + (i - scroll) as i64 * row_h;
+            let y = body_y + 2 + (i - scroll) as i64 * row_h;
             if i == sel {
-                rect(w, px + 6, y - 2, pw - 12, row_h, 0x3A_2F5C);
+                rect(w, list_x + 2, y - 1, list_w - 4, row_h, if focus == DlgFocus::List { 0x3A_2F5C } else { 0x2A_2440 });
             }
             let label = if *is_dir { alloc::format!("{n}/") } else { n.clone() };
-            text8(w, px + 14, y + 3, if *is_dir { 0x8F_D0FF } else { 0xE8_E4F0 }, &fit(&label, cols - 1, false));
+            text8(w, list_x + 8, y + 4, if *is_dir { 0x8F_D0FF } else { 0xE8_E4F0 }, &fit(&label, cols, false));
         }
-        let by = py + ph - 48;
-        rect(w, px + 6, by, pw - 12, 1, 0x3A_2F5C);
-        let help = match kind {
-            Dlg::Open => "Enter: open   Backspace: up   Esc: cancel",
-            Dlg::Save => "Enter: save   Backspace: edit / up   Esc: cancel",
-            Dlg::Folder => "Enter: into   Space: choose this folder   Esc: cancel",
-        };
+        // footer: Name (Save), the buttons, the keys
+        rect(w, px + 6, by - 4, pw - 12, 1, 0x3A_2F5C);
+        let mut fy = by;
         if kind == Dlg::Save {
-            text8(w, px + 10, by + 10, 0xB8_B0D0, "Name:");
-            rect(w, px + 58, by + 5, pw - 70, 18, 0x0F_0C18);
-            text8(w, px + 62, by + 10, 0xFF_FFFF, &fit(&alloc::format!("{name}_"), cols - 7, true));
-            text8(w, px + 10, by + 30, 0x8A_82A0, help);
+            text8(w, px + 10, fy + 7, 0xB8_B0D0, "Name:");
+            fy += 26;
+        }
+        let ok_label = match kind {
+            Dlg::Open => "Open",
+            Dlg::Save => "Save",
+            Dlg::Folder => "Choose",
+        };
+        let b_ok = dlg_button(w, px + pw - 172, fy, 76, ok_label, true, mx >= px + pw - 172 && mx < px + pw - 96 && my >= fy && my < fy + 22, press);
+        let b_cancel = dlg_button(w, px + pw - 88, fy, 80, "Cancel", true, mx >= px + pw - 88 && mx < px + pw - 8 && my >= fy && my < fy + 22, press);
+        let help = if msg.is_empty() {
+            match kind {
+                Dlg::Open => "Enter open  Alt+Left/Right back/fwd  Alt+Up up  Ctrl+L path  Tab",
+                Dlg::Save => "Enter save  Alt+Left/Right back/fwd  Alt+Up up  Ctrl+L path  Tab",
+                Dlg::Folder => "Enter into  Space choose  Alt+Left/Right  Alt+Up up  Ctrl+L path",
+            }
         } else {
-            text8(w, px + 10, by + 10, 0x8A_82A0, help);
-            text8(w, px + 10, by + 30, 0xFF_8080, &fit(&msg, cols, false));
+            msg.as_str()
+        };
+        text8(w, px + 10, fy + 7, if msg.is_empty() { 0x8A_82A0 } else { 0xFF_8080 }, &fit(help, ((pw - 200) / 8).max(8) as usize, false));
+        // the text fields last, so their menus draw on top
+        path.draw(w, path_x, tool_y, path_w, 22, focus == DlgFocus::Path, false, path_border);
+        if kind == Dlg::Save {
+            let nb = if focus == DlgFocus::Name { (0x0F_0C18, 0xFF_FFFF, 0x4A_3A8C, 0x8F_6CFF) } else { colors };
+            name.draw(w, name_x, by, name_w, 22, focus == DlgFocus::Name, false, nb);
         }
         present();
 
@@ -3879,109 +5947,258 @@ fn file_dialog(kind: Dlg, title: &str, exts: &[String], start: &str, default_nam
         }
         let typed = core::mem::take(&mut input.text);
         let wheel = core::mem::take(&mut input.wheel);
-        if key_pressed("escape") {
+        let alt = key_down("alt");
+        let ctrl = key_down("ctrl");
+        let shift = key_down("shift");
+        if b_cancel {
             break;
         }
-        let before = sel;
-        let last = entries.len().saturating_sub(1);
-        if key_pressed("down") {
-            sel = (sel + 1).min(last);
+        let mut activate = false;
+        let mut confirm = b_ok;
+        if b_back {
+            if let Some(p) = back.pop() {
+                fwd.push(dir.clone());
+                go!(p, false);
+            }
         }
-        if key_pressed("up") {
-            sel = sel.saturating_sub(1);
+        if b_fwd {
+            if let Some(p) = fwd.pop() {
+                back.push(dir.clone());
+                go!(p, false);
+            }
         }
-        if key_pressed("pagedown") {
-            sel = (sel + rows).min(last);
+        if b_up {
+            let p = crate::vfs::parent(&dir);
+            go!(p, true);
         }
-        if key_pressed("pageup") {
-            sel = sel.saturating_sub(rows);
+        if b_home {
+            let p = crate::vfs::home();
+            go!(p, true);
         }
-        if wheel < 0 {
-            sel = (sel + 3).min(last);
-        } else if wheel > 0 {
-            sel = sel.saturating_sub(3);
-        }
-        let mut activate = key_pressed("enter");
-        let (mx, my, buttons) = mouse_state();
-        if buttons & 1 != 0 && prev_buttons & 1 == 0 {
-            let (mx, my) = (mx as i64, my as i64);
-            if mx >= px && mx < px + pw && my >= list_y && my < list_y + rows as i64 * row_h {
-                let i = scroll + ((my - list_y) / row_h) as usize;
+        if let Some((cx, cy)) = press {
+            if side_w > 0 && cx >= px + 8 && cx < px + 8 + side_w && cy >= body_y && cy < body_y + body_h {
+                let i = ((cy - body_y - 2) / row_h).max(0) as usize;
+                if let Some((_, p)) = places.get(i).cloned() {
+                    place_sel = i;
+                    go!(p, true);
+                }
+                focus = DlgFocus::Places;
+            }
+            if cx >= list_x && cx < list_x + list_w && cy >= body_y && cy < body_y + body_h {
+                let i = scroll + ((cy - body_y - 2).max(0) / row_h) as usize;
                 if i < entries.len() {
                     let now = crate::arch::timer::now_ms();
-                    if last_click.0 == i && now.saturating_sub(last_click.1) < 450 {
+                    if last_click.0 == i && now.saturating_sub(last_click.1) < crate::drivers::hiddigi::DBL_CLICK_MS {
                         activate = true;
                     }
                     sel = i;
                     last_click = (i, now);
                 }
+                focus = DlgFocus::List;
             }
         }
-        prev_buttons = buttons;
-        if !typed.is_empty() {
-            match kind {
-                Dlg::Save => {
-                    for ch in typed.chars() {
-                        if ch == '\n' || ch == '\r' {
+        if wheel < 0 {
+            sel = (sel + 3).min(entries.len().saturating_sub(1));
+        } else if wheel > 0 {
+            sel = sel.saturating_sub(3);
+        }
+
+        // keys that work wherever the focus is
+        let before = sel;
+        if alt && key_pressed("left") {
+            if let Some(p) = back.pop() {
+                fwd.push(dir.clone());
+                go!(p, false);
+            }
+        } else if alt && key_pressed("right") {
+            if let Some(p) = fwd.pop() {
+                back.push(dir.clone());
+                go!(p, false);
+            }
+        } else if alt && key_pressed("up") {
+            let p = crate::vfs::parent(&dir);
+            go!(p, true);
+        } else if alt && key_pressed("home") {
+            let p = crate::vfs::home();
+            go!(p, true);
+        } else if ctrl && key_pressed("l") {
+            focus = DlgFocus::Path;
+            path.select_all();
+        } else {
+            let order: &[DlgFocus] = if kind == Dlg::Save { &[DlgFocus::Name, DlgFocus::Path, DlgFocus::Places, DlgFocus::List] } else { &[DlgFocus::List, DlgFocus::Path, DlgFocus::Places] };
+            let step = |f: DlgFocus, d: isize| -> DlgFocus {
+                let i = order.iter().position(|&x| x == f).unwrap_or(0) as isize;
+                let n = order.len() as isize;
+                order[(((i + d) % n + n) % n) as usize]
+            };
+            match focus {
+                DlgFocus::Path => match path.keys(&typed, &any_ok, false) {
+                    Event::Enter => {
+                        let t = String::from(path.text.trim());
+                        let t = if let Some(r) = t.strip_prefix('~') { alloc::format!("{}{}", crate::vfs::home(), r) } else { t };
+                        let target = if t.starts_with('/') { crate::vfs::resolve(&t) } else { crate::vfs::resolve(&crate::vfs::join(&dir, &t)) };
+                        if crate::vfs::is_dir(&target) {
+                            go!(target, true);
+                            focus = if kind == Dlg::Save { DlgFocus::Name } else { DlgFocus::List };
+                        } else if kind == Dlg::Open && crate::vfs::exists(&target) {
+                            result = target;
+                            break;
+                        } else if kind == Dlg::Save && crate::vfs::is_dir(&crate::vfs::parent(&target)) {
+                            // a whole path typed: its folder, and its last part as the name
+                            let leaf = String::from(target.rsplit('/').next().unwrap_or(""));
+                            let p = crate::vfs::parent(&target);
+                            go!(p, true);
+                            name.set(&leaf);
+                            focus = DlgFocus::Name;
+                        } else {
+                            msg = alloc::format!("not found: {}", path.text.trim());
+                        }
+                    },
+                    Event::Escape => {
+                        path.set(&alloc::format!("/{dir}"));
+                        focus = step(focus, 1);
+                    },
+                    Event::Tab => focus = step(focus, 1),
+                    Event::BackTab => focus = step(focus, -1),
+                    Event::None => {},
+                },
+                DlgFocus::Name => match name.keys(&typed, &name_ok, false) {
+                    Event::Enter => confirm = true,
+                    Event::Escape => break,
+                    Event::Tab => focus = step(focus, 1),
+                    Event::BackTab => focus = step(focus, -1),
+                    Event::None => {},
+                },
+                DlgFocus::Places | DlgFocus::List => {
+                    if key_pressed("escape") {
+                        break;
+                    }
+                    if typed.contains('\t') || key_pressed("tab") {
+                        focus = step(focus, if shift { -1 } else { 1 });
+                    } else if focus == DlgFocus::Places {
+                        if key_pressed("down") {
+                            place_sel = (place_sel + 1).min(places.len().saturating_sub(1));
+                        }
+                        if key_pressed("up") {
+                            place_sel = place_sel.saturating_sub(1);
+                        }
+                        if key_pressed("right") {
+                            focus = DlgFocus::List;
+                        }
+                        if key_pressed("enter") || typed.contains('\n') {
+                            if let Some((_, p)) = places.get(place_sel).cloned() {
+                                go!(p, true);
+                                focus = DlgFocus::List;
+                            }
+                        }
+                    } else {
+                        let last = entries.len().saturating_sub(1);
+                        if key_pressed("down") {
+                            sel = (sel + 1).min(last);
+                        }
+                        if key_pressed("up") {
+                            sel = sel.saturating_sub(1);
+                        }
+                        if key_pressed("pagedown") {
+                            sel = (sel + rows).min(last);
+                        }
+                        if key_pressed("pageup") {
+                            sel = sel.saturating_sub(rows);
+                        }
+                        if key_pressed("home") {
+                            sel = 0;
+                        }
+                        if key_pressed("end") {
+                            sel = last;
+                        }
+                        if key_pressed("left") && side_w > 0 {
+                            focus = DlgFocus::Places;
+                        }
+                        if key_pressed("backspace") {
+                            let p = crate::vfs::parent(&dir);
+                            go!(p, true);
+                        }
+                        if key_pressed("enter") || typed.contains('\n') {
                             activate = true;
-                        } else if !ch.is_control() && ch != '/' && ch != '\\' {
-                            name.push(ch);
+                        }
+                        if kind == Dlg::Folder && (key_pressed("space") || typed == " ") {
+                            confirm = true;
+                        }
+                        // type-to-jump: the letters typed within a second (any script)
+                        let t: String = typed.chars().filter(|c| !c.is_control() && *c != ' ').collect();
+                        if !t.is_empty() {
+                            let now = crate::arch::timer::now_ms();
+                            if now.saturating_sub(jump.1) > 1000 {
+                                jump.0.clear();
+                            }
+                            jump.0.push_str(&t.to_lowercase());
+                            jump.1 = now;
+                            if let Some(i) = entries.iter().position(|(n, _)| n.to_lowercase().starts_with(&jump.0)) {
+                                sel = i;
+                            }
                         }
                     }
                 },
-                _ => {
-                    let t = typed.to_ascii_lowercase();
-                    if let Some(i) = entries.iter().position(|(n, _)| n.to_ascii_lowercase().starts_with(&t)) {
-                        sel = i;
-                    }
-                },
             }
         }
+        // Save: picking a file in the list offers its name
         if kind == Dlg::Save && sel != before {
             if let Some((n, false)) = entries.get(sel) {
-                name = n.clone();
+                name.set(n);
             }
-        }
-        if key_pressed("backspace") {
-            if kind == Dlg::Save && !name.is_empty() {
-                name.pop();
-            } else {
-                dir = crate::vfs::parent(&dir);
-                entries = dlg_entries(&dir, kind, exts);
-                sel = 0;
-                scroll = 0;
-            }
-        }
-        if kind == Dlg::Folder && key_pressed("space") {
-            result = dir.clone();
-            break;
         }
         if activate {
             match entries.get(sel).cloned() {
                 Some((n, true)) => {
-                    dir = crate::vfs::join(&dir, &n);
-                    entries = dlg_entries(&dir, kind, exts);
-                    sel = 0;
-                    scroll = 0;
+                    let p = crate::vfs::join(&dir, &n);
+                    go!(p, true);
                 },
                 Some((n, false)) if kind == Dlg::Open => {
                     result = crate::vfs::join(&dir, &n);
                     break;
                 },
-                _ if kind == Dlg::Save => {
-                    let nm = name.trim();
+                Some((n, false)) if kind == Dlg::Save => {
+                    name.set(&n);
+                    confirm = true;
+                },
+                _ => {},
+            }
+        }
+        if confirm {
+            match kind {
+                Dlg::Folder => {
+                    // the selected folder when one is highlighted in the list, else this one
+                    result = match (focus, entries.get(sel)) {
+                        (DlgFocus::List, Some((n, true))) if b_ok => crate::vfs::join(&dir, n),
+                        _ => dir.clone(),
+                    };
+                    break;
+                },
+                Dlg::Open => match entries.get(sel).cloned() {
+                    Some((n, false)) => {
+                        result = crate::vfs::join(&dir, &n);
+                        break;
+                    },
+                    Some((n, true)) => {
+                        let p = crate::vfs::join(&dir, &n);
+                        go!(p, true);
+                    },
+                    None => msg = String::from("pick a file"),
+                },
+                Dlg::Save => {
+                    let nm = String::from(name.text.trim());
                     if nm.is_empty() {
                         msg = String::from("Type a name first");
+                        focus = DlgFocus::Name;
                     } else {
                         let full = match &one_ext {
-                            Some(e) if !nm.to_ascii_lowercase().ends_with(&alloc::format!(".{e}")) => alloc::format!("{nm}.{e}"),
-                            _ => String::from(nm),
+                            Some(e) if !nm.to_lowercase().ends_with(&alloc::format!(".{}", e.to_lowercase())) => alloc::format!("{nm}.{e}"),
+                            _ => nm,
                         };
                         result = crate::vfs::join(&dir, &full);
                         break;
                     }
                 },
-                _ => {},
             }
         }
     }
@@ -4028,8 +6245,9 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
         },
         // the host's borderless fullscreen (title, w, h, render height): here a
         // scaled window at the screen's aspect, its frame no taller than the
-        // render height (default 720 -- the software rasterizer's fill cost
-        // grows with pixels), stretched to the whole screen by present()
+        // render height (default 720 on the Pi -- the software rasterizer's
+        // fill cost grows with pixels; 1080 on a PC, whose cores share the
+        // rasterizing), stretched to the whole screen by present()
         b"fullscreen" | b"open_fullscreen" | b"open_fullscreen_scaled" => {
             unsafe {
                 (*(&raw mut INPUT)).buf_mode = false;
@@ -4037,12 +6255,14 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
             }
             let (fw, fh) = (framebuffer::width().max(1) as f64, framebuffer::height().max(1) as f64);
             let want = a(3, 0.0);
-            let rh = if want >= 120.0 { want.min(fh) } else { fh.min(720.0) };
+            let rh = if want >= 120.0 { want.min(fh) } else { fh.min(DEFAULT_RENDER_H) };
             open_window(libm::round(fw * rh / fh), rh, 2.0);
             UNIT
         },
         // the render height of a scaled window: a new frame of that height at
-        // the same aspect (0 / out of range = the screen's own height, capped)
+        // the same aspect (0 / at or past the screen's height = the screen's own
+        // height: native, 1:1 -- a game's "Native" / "1080p" choice used to be
+        // capped at 720 and stretched)
         b"set_render_height" => {
             // (a layer open over the old frame closes first)
             ui_end();
@@ -4050,7 +6270,7 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
                 if w.screen.is_some() {
                     let (fw, fh) = (framebuffer::width().max(1) as f64, framebuffer::height().max(1) as f64);
                     let want = a(0, 0.0);
-                    let rh = if want >= 120.0 && want < fh { want } else { fh.min(720.0) } as usize;
+                    let rh = if want >= 120.0 && want < fh { want } else { fh } as usize;
                     let rw = libm::round(fw * rh as f64 / fh) as usize;
                     if rh != w.h || rw != w.w {
                         w.w = rw;
@@ -4069,7 +6289,17 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
             }
             UNIT
         },
+        // the frame already drawn goes to the screen (the pointer moves, other tasks run) in the
+        // middle of an app's long computation; its pressed keys stay for its next real frame
+        b"present_busy" => {
+            app_stack_check();
+            unsafe { KEEP_KEYS = true };
+            present();
+            unsafe { KEEP_KEYS = false };
+            UNIT
+        },
         b"present" | b"show" | b"gfx_present" => {
+            app_stack_check();
             present();
             unsafe {
                 FRAMES += 1;
@@ -4092,6 +6322,123 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
                 fill_poly(w, &[(x, y), (x + bw, y), (x + bw, y + bh), (x, y + bh)], c);
             }
             num(if clicked { 1.0 } else { 0.0 })
+        },
+        // the host's check box (x, y, size, checked [, r, g, b]): an outline in the theme's
+        // track colour (lighter under the pointer) and a tick in the primary colour when
+        // checked; a click toggles it. Returns the (new) state, 1 or 0.
+        b"ui_checkbox" => {
+            let (x, y, s) = (a(0, 0.0), a(1, 0.0), a(2, 20.0));
+            let mut checked = a(3, 0.0) > 0.5;
+            let (mx, my, b) = app_mouse_state();
+            let down = unsafe { *(*(&raw mut FRAME_DOWN)).get_or_insert(b & 1 != 0) };
+            let hover = mx >= x && mx <= x + s && my >= y && my <= y + s;
+            if hover && down && unsafe { !MOUSE_WAS_DOWN } {
+                checked = !checked;
+            }
+            let th = crate::compat::theme();
+            let prim = if args.len() >= 7 { (a(4, 0.0), a(5, 0.0), a(6, 0.0)) } else { (th[0], th[1], th[2]) };
+            let frame = if hover {
+                (prim.0 + (255.0 - prim.0) * 0.4, prim.1 + (255.0 - prim.1) * 0.4, prim.2 + (255.0 - prim.2) * 0.4)
+            } else {
+                (th[6], th[7], th[8])
+            };
+            let fc = pack_rgb(frame.0, frame.1, frame.2) as f64;
+            for [x0, y0, x1, y1] in [[x, y, x + s, y], [x + s, y, x + s, y + s], [x + s, y + s, x, y + s], [x, y + s, x, y]] {
+                draw_segment(x0, y0, x1, y1, fc);
+            }
+            if checked {
+                let pc = pack_rgb(prim.0, prim.1, prim.2) as f64;
+                draw_segment(x + s * 0.22, y + s * 0.55, x + s * 0.42, y + s * 0.75, pc);
+                draw_segment(x + s * 0.42, y + s * 0.75, x + s * 0.8, y + s * 0.25, pc);
+            }
+            num(if checked { 1.0 } else { 0.0 })
+        },
+        // the host's corner-cut outline (x, y, w, h [, bevel]) in the pen colour
+        b"ui_bevel" => {
+            let (x, y, w0, h0) = (a(0, 0.0), a(1, 0.0), a(2, 0.0), a(3, 0.0));
+            let bv = a(4, 10.0).min(w0 * 0.5).min(h0 * 0.5);
+            let (x1, y1) = (x + w0, y + h0);
+            let c = gfx_color() as f64;
+            for [ax, ay, bx, by] in [
+                [x + bv, y, x1 - bv, y],
+                [x1 - bv, y, x1, y + bv],
+                [x1, y + bv, x1, y1 - bv],
+                [x1, y1 - bv, x1 - bv, y1],
+                [x1 - bv, y1, x + bv, y1],
+                [x + bv, y1, x, y1 - bv],
+                [x, y1 - bv, x, y + bv],
+                [x, y + bv, x + bv, y],
+            ] {
+                draw_segment(ax, ay, bx, by, c);
+            }
+            UNIT
+        },
+        // draw_arc(cx, cy, r, a0, a1 [, segments]): part of a circle in the pen colour,
+        // angles in radians growing clockwise on screen (the host's raster::draw_arc)
+        b"draw_arc" | b"arc" => {
+            let (cx, cy, r) = (a(0, 0.0), a(1, 0.0), a(2, 10.0));
+            let (a0, a1) = (a(3, 0.0), a(4, core::f64::consts::TAU));
+            let auto = libm::ceil(libm::fabs(r) * libm::fabs(a1 - a0)).clamp(8.0, 1024.0);
+            let segs = a(5, auto).clamp(1.0, 4096.0) as u32;
+            let c = gfx_color() as f64;
+            let step = (a1 - a0) / segs as f64;
+            let mut px = cx + r * libm::cos(a0);
+            let mut py = cy + r * libm::sin(a0);
+            for i in 1..=segs {
+                let t = a0 + step * i as f64;
+                let (qx, qy) = (cx + r * libm::cos(t), cy + r * libm::sin(t));
+                draw_segment(px, py, qx, qy, c);
+                px = qx;
+                py = qy;
+            }
+            UNIT
+        },
+        // set_blend(mode): 1 makes the 2-D calls additive (glows); the 3-D renderer
+        // keeps its own copy of the mode
+        b"set_blend" => {
+            unsafe { PEN_ADD = a(0, 0.0) as i32 == 1 };
+            let _ = crate::drivers::g3d::dispatch(name, args);
+            UNIT
+        },
+        // the host's immediate-mode slider (x, y = the track's left end and centre line, width,
+        // value, min, max [, r, g, b]): a track, its filled part and a knob; while the button is
+        // held on it the value follows the pointer. Returns the (new) value. Without it the
+        // generic fallback returned () -- FLY for FUN stored that as every volume (silence).
+        b"ui_slider" => {
+            let (x, y, sw) = (a(0, 0.0), a(1, 0.0), a(2, 160.0).max(1.0));
+            let (mut val, lo, hi) = (a(3, 0.0), a(4, 0.0), a(5, 1.0));
+            if !val.is_finite() {
+                val = lo;
+            }
+            let (mx, my, b) = app_mouse_state();
+            let down = unsafe { *(*(&raw mut FRAME_DOWN)).get_or_insert(b & 1 != 0) };
+            let hover = mx >= x - 8.0 && mx < x + sw + 8.0 && my >= y - 10.0 && my < y + 10.0;
+            if hover && down {
+                val = lo + (hi - lo) * ((mx - x) / sw).clamp(0.0, 1.0);
+            }
+            let span = hi - lo;
+            let frac = if span.abs() > 1e-9 { ((val - lo) / span).clamp(0.0, 1.0) } else { 0.0 };
+            let (r, g, bl) = if args.len() >= 9 { (a(6, 76.0), a(7, 110.0), a(8, 200.0)) } else { (76.0, 110.0, 200.0) };
+            let fill = pack_rgb(r.clamp(0.0, 255.0), g.clamp(0.0, 255.0), bl.clamp(0.0, 255.0));
+            let track = pack_rgb(64.0, 68.0, 88.0);
+            let rim = pack_rgb((r + 255.0) / 2.0, (g + 255.0) / 2.0, (bl + 255.0) / 2.0);
+            let kx = x + sw * frac;
+            if let Some(w) = win() {
+                let bar = |w: &mut Window, x0: f64, x1: f64, c: u32| fill_poly(w, &[(x0, y - 2.0), (x1, y - 2.0), (x1, y + 2.0), (x0, y + 2.0)], c);
+                bar(w, x, x + sw, track);
+                bar(w, x, kx, fill);
+                let disc = |w: &mut Window, rad: f64, c: u32| {
+                    let pts: Vec<(f64, f64)> = (0..20).map(|i| {
+                        let t = i as f64 * core::f64::consts::TAU / 20.0;
+                        (kx + rad * libm::cos(t), y + rad * libm::sin(t))
+                    }).collect();
+                    fill_poly(w, &pts, c);
+                };
+                let kr = if hover { 8.0 } else { 6.0 };
+                disc(w, kr + 1.0, rim);
+                disc(w, kr, fill);
+            }
+            num(val)
         },
         b"get_width" => num(win().map(|w| w.w).unwrap_or(0) as f64),
         b"get_height" => num(win().map(|w| w.h).unwrap_or(0) as f64),
@@ -4201,6 +6548,9 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
                 crate::coro::yield_now();
                 #[cfg(target_arch = "aarch64")]
                 crate::arch::timer::delay_us(200);
+                // nothing else to run: halt for a moment instead of spinning
+                #[cfg(target_arch = "x86_64")]
+                crate::arch::smp::idle_us(200);
             }
             UNIT
         },
@@ -4254,6 +6604,18 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
         b"px_line" => {
             px_line(arg);
             UNIT
+        },
+        // LingModeler's native viewport (drivers/meshview.rs): a whole mesh's edges / vertex markers in one call
+        b"px_lines" => {
+            px_lines(args);
+            UNIT
+        },
+        b"px_dots" => {
+            px_dots(args);
+            UNIT
+        },
+        b"mesh3d_project" | b"mesh3d_fill" | b"gpu_raster_begin" | b"gpu_raster_end" | b"gpu_raster_name" | b"glb_read" | b"glb_error" | b"lmesh_bin_read" => {
+            crate::drivers::meshview::dispatch(name, args).unwrap_or(UNIT)
         },
         b"px_snap_save" => {
             if let Some(w) = win() {
@@ -4345,7 +6707,7 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
         // Sound (drivers::sfx): the host runtime's audio_* / music_* API.
         b"audio_sample_load" => {
             let path = path_arg(args, 0);
-            match crate::vfs::read(&path).and_then(|d| crate::drivers::sfx::load_wav(&d)) {
+            match sound_load_cached(&path, false) {
                 Some(id) => num(id as f64),
                 None => num(-1.0),
             }
@@ -4365,7 +6727,7 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
             if id < 0.0 {
                 num(-1.0)
             } else {
-                num(crate::drivers::sfx::play(id as usize, f(1, 1.0) as f32, 0.0, f(2, 0.0) > 0.5, f(3, 1.0), false).map(|v| v as f64).unwrap_or(-1.0))
+                num(crate::drivers::sfx::play_flat(id as usize, f(1, 1.0) as f32, f(2, 0.0) > 0.5, f(3, 1.0), f(4, 0.0), f(5, 0.0)).map(|v| v as f64).unwrap_or(-1.0))
             }
         },
         b"audio_sample_stop" => {
@@ -4385,10 +6747,22 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
             crate::drivers::sfx::set_master(args.first().map(|&v| to_f64(v)).unwrap_or(1.0) as f32);
             UNIT
         },
+        // the player's Music / Sound-effects sliders, under the master (FLY for FUN's Settings)
+        b"audio_music_volume" => {
+            crate::drivers::sfx::set_music_user(args.first().map(|&v| to_f64(v)).unwrap_or(1.0) as f32);
+            UNIT
+        },
+        b"audio_sfx_volume" => {
+            crate::drivers::sfx::set_sfx_user(args.first().map(|&v| to_f64(v)).unwrap_or(1.0) as f32);
+            UNIT
+        },
+        // the host's GPU pickers: LingOS renders on the CPU cores (drivers::g3d)
+        b"gpu_adapters" => list_from(Vec::new()),
+        b"gpu_render_device" => mk_str(&alloc::format!("LingOS g3d on {} CPU cores", crate::par::cores())),
         b"audio_sfx" => {
             // (x, y, z, w, freq, amp, dur, wave): a synthesised blip at a point.
             let f = |i: usize, d: f64| args.get(i).map(|&v| to_f64(v)).unwrap_or(d);
-            let id = crate::drivers::sfx::synth(f(4, 440.0), f(5, 0.5), f(6, 0.1), f(7, 0.0) as u32);
+            let id = crate::drivers::sfx::own(crate::drivers::sfx::synth(f(4, 440.0), f(5, 0.5), f(6, 0.1), f(7, 0.0) as u32));
             let _ = crate::drivers::sfx::play_at(id, f(0, 0.0) as f32, f(1, 0.0) as f32, f(2, 0.0) as f32, f(3, 0.0) as f32, 1.0, false);
             UNIT
         },
@@ -4401,13 +6775,13 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
                 "pickup" | "coin" => (1568.0, 0.08, 3),
                 _ => (880.0, 0.05, 0),
             };
-            let id = crate::drivers::sfx::synth(freq, 0.35, dur, wave);
+            let id = crate::drivers::sfx::own(crate::drivers::sfx::synth(freq, 0.35, dur, wave));
             let _ = crate::drivers::sfx::play(id, 1.0, 0.0, false, 1.0, false);
             UNIT
         },
         b"music_load" => {
             let path = path_arg(args, 0);
-            match crate::vfs::read(&path).and_then(|d| crate::drivers::sfx::load_wav(&d)) {
+            match sound_load_cached(&path, true) {
                 Some(id) => num(id as f64),
                 None => num(-1.0),
             }
@@ -4418,6 +6792,42 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
                 let _ = crate::drivers::sfx::play(id as usize, 1.0, 0.0, true, 1.0, true);
             }
             UNIT
+        },
+        // the music library (apps/lingmusic): play a song once (music_playing() turns false at
+        // its end, so the app can go on to the next), and read a file's tags without decoding it
+        b"music_play_once" => {
+            let id = args.first().map(|&v| to_f64(v)).unwrap_or(-1.0);
+            if id >= 0.0 {
+                let _ = crate::drivers::sfx::play(id as usize, 1.0, 0.0, false, 1.0, true);
+            }
+            UNIT
+        },
+        // os_audio_tags(path, cover_out): [title, artist, album, album artist, track, disc, year,
+        // genre, duration s, cover saved 0/1] or [] for a file that is not audio the kernel plays
+        b"os_audio_tags" => {
+            let path = path_arg(args, 0);
+            let cover_out = path_arg(args, 1);
+            match crate::drivers::tags::read(&path) {
+                Some(t) => {
+                    let saved = match (&t.cover, cover_out.is_empty()) {
+                        (Some(c), false) => crate::drivers::tags::save_cover_bmp(c, &cover_out, 160),
+                        _ => false,
+                    };
+                    list_from(alloc::vec![
+                        mk_str(&t.title),
+                        mk_str(&t.artist),
+                        mk_str(&t.album),
+                        mk_str(&t.album_artist),
+                        num(t.track as f64),
+                        num(t.disc as f64),
+                        mk_str(&t.year),
+                        mk_str(&t.genre),
+                        num(t.duration),
+                        num(saved as i32 as f64),
+                    ])
+                },
+                None => list_from(Vec::new()),
+            }
         },
         b"music_stop" => {
             crate::drivers::sfx::stop_music();
@@ -4438,18 +6848,33 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
             UNIT
         },
         b"music_duration" => num(crate::drivers::sfx::duration(args.first().map(|&v| to_f64(v)).unwrap_or(-1.0).max(0.0) as usize)),
-        b"music_fft" | b"music_fft_groups" | b"music_midi_bars" => list_from(Vec::new()),
-        b"music_midi_load" | b"music_midi_count" => num(-1.0),
+        // Visualizer taps: band levels / a scope trace of the playing music
+        // (sfx reads them from the decoded sample at the play position).
+        b"music_fft_groups" => {
+            let f = |i: usize, d: f64| args.get(i).map(|&v| to_f64(v)).unwrap_or(d);
+            let id = f(0, -1.0);
+            let groups = f(2, 7.0).clamp(1.0, 256.0) as usize;
+            let bands = if id < 0.0 { alloc::vec![0.0f32; groups] } else { crate::drivers::sfx::fft_groups(id as usize, f(1, 1024.0) as usize, groups) };
+            list_from(bands.into_iter().map(|x| num(x as f64)).collect())
+        },
+        b"music_wave" => {
+            let f = |i: usize, d: f64| args.get(i).map(|&v| to_f64(v)).unwrap_or(d);
+            let id = f(0, -1.0);
+            let n = f(1, 64.0).clamp(1.0, 1024.0) as usize;
+            let pts = if id < 0.0 { alloc::vec![0.0f32; n] } else { crate::drivers::sfx::wave(id as usize, n) };
+            list_from(pts.into_iter().map(|x| num(x as f64)).collect())
+        },
         // Gamepad (USB, the Pi): sticks / triggers -1..1 (triggers 0..1), buttons
         // A B X Y LB RB Back Start LS RS Guide .. d-pad 12..15, hat 0..7 / -1.
-        b"pad_connected" => boolean(pad().connected),
+        b"pad_connected" => boolean(crate::hostcompat::pad_of(args.first().map(|&v| to_f64(v)).unwrap_or(0.0).clamp(0.0, 7.0) as usize).connected),
         b"pad_axis" => {
             let i = args.first().map(|&v| to_f64(v)).unwrap_or(0.0).clamp(0.0, 7.0) as usize;
             num(pad().axes[i] as f64)
         },
         // The host's form is pad_button(pad, "a"): a named button of pad `pad`.
         b"pad_button" if args.get(1).is_some_and(|&v| crate::lingrt::is_str(v)) => {
-            boolean(crate::hostcompat::pad_button_named(&to_string(args[1])))
+            let i = to_f64(args[0]).clamp(0.0, 7.0) as usize;
+            boolean(crate::hostcompat::pad_button_named(i, &to_string(args[1])))
         },
         b"pad_button" => {
             let i = args.first().map(|&v| to_f64(v)).unwrap_or(0.0).clamp(0.0, 31.0) as u32;
@@ -4482,6 +6907,64 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
             input.buf = args.first().map(|&v| to_string(v)).unwrap_or_default();
             UNIT
         },
+        // The input method (drivers/ime.rs). `ime_caret(x, y [, h [, secret]])`: this frame the
+        // program's text caret is at (x, y), h tall; the pre-edit and candidates are drawn there,
+        // and a secret field (a password) gets plain typing. `ime_caret8(x, y, text [, scale [,
+        // secret]])`: the caret after `text` drawn with px_text8 at (x, y).
+        b"ime_caret" | b"ime_caret8" => {
+            let a = |i: usize, d: f64| args.get(i).map(|&v| to_f64(v)).unwrap_or(d);
+            let app = active_app_name();
+            // (the program's pixels, mapped to the screen the box is drawn on: a scaled window or UI
+            // layer moves and sizes its caret)
+            let (x, y, h, secret) = if name == b"ime_caret" {
+                (a(0, 0.0), a(1, 0.0), a(2, 18.0), args.get(3).is_some_and(|&v| crate::lingrt::truthy(v)))
+            } else {
+                let text = args.get(2).map(|&v| to_string(v)).unwrap_or_default();
+                let sc = a(3, 1.0).max(1.0);
+                let secret = args.get(4).is_some_and(|&v| crate::lingrt::truthy(v));
+                // px_text8 lays text out a byte per 8-px cell
+                (a(0, 0.0) + text.len() as f64 * 8.0 * sc, a(1, 0.0) - 2.0 * sc, 8.0 * sc + 4.0 * sc, secret)
+            };
+            let (sx, sy, k) = app_to_screen(x, y);
+            crate::drivers::ime::report_field(&app, sx as i32, sy as i32, (h * k) as i32, secret);
+            UNIT
+        },
+        b"os_ime_info" => mk_str(&crate::drivers::ime::info()),
+        // the candidate box's offset from the caret ("dx,dy"; "0,0": it sits at the caret), and
+        // putting it back there (Settings > Input)
+        b"os_ime_box" => {
+            let (dx, dy) = crate::drivers::ime::box_offset();
+            mk_str(&alloc::format!("{dx},{dy}"))
+        },
+        b"os_ime_box_moved" => num(if crate::drivers::ime::box_offset() != (0, 0) { 1.0 } else { 0.0 }),
+        b"os_ime_box_reset" => {
+            crate::drivers::ime::box_reset();
+            UNIT
+        },
+        b"os_ime_current" => mk_str(crate::drivers::ime::current_id()),
+        b"os_ime_badge" => mk_str(&crate::drivers::ime::label()),
+        b"os_ime_help" => mk_str(crate::drivers::ime::help(&path_arg(args, 0))),
+        b"os_ime_keys" => num(crate::drivers::ime::keys() as f64),
+        b"os_ime_fkey" => num(crate::drivers::ime::fkey() as f64),
+        b"os_ime_select" | b"os_ime_toggle" | b"os_ime_default" | b"os_ime_option" | b"os_ime_move" | b"os_ime_keys_set" | b"os_ime_fkey_set" | b"os_ime_load" => {
+            use crate::drivers::ime;
+            let id = path_arg(args, 0);
+            let n1 = args.get(1).map(|&v| to_f64(v)).unwrap_or(0.0);
+            let n0 = args.first().map(|&v| to_f64(v)).unwrap_or(0.0);
+            match name {
+                b"os_ime_select" => ime::select(&id),
+                b"os_ime_toggle" => ime::toggle(&id),
+                b"os_ime_default" => ime::set_default(&id),
+                b"os_ime_option" => ime::next_option(&id),
+                b"os_ime_move" => ime::move_by(&id, n1 as i32),
+                b"os_ime_keys_set" => ime::set_keys(n0 as u8),
+                b"os_ime_fkey_set" => ime::set_fkey(n0 as u8),
+                _ => ime::load(),
+            }
+            UNIT
+        },
+        // The width px_text8 gives `text` (a cell per UTF-8 byte), for layouts in .ling.
+        b"os_text8_w" => num(args.first().map(|&v| to_string(v)).unwrap_or_default().len() as f64 * 8.0),
         b"text_clear" => {
             let input = unsafe { &mut *(&raw mut INPUT) };
             input.buf.clear();
@@ -4503,7 +6986,8 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
             input.held = [0; 8];
             input.prev_held = [0; 8];
             input.esc = 0;
-            crate::drivers::ime::reset();
+            // the sign-in screen: plain typing until the user's input methods load (os_ime_load)
+            crate::drivers::ime::suspend();
             UNIT
         },
 
@@ -4532,9 +7016,19 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
         },
         b"os_thumb_has" => boolean(unsafe { (*(&raw const THUMBS)).contains_key(&args.first().map(|&v| to_string(v)).unwrap_or_default()) }),
         b"px_image" => boolean(px_image(args)),
-        // Picture handles (the PC decodes files into images it draws by id): not on the kernel yet.
-        b"image_fetch" | b"image_job" | b"image_svg" | b"image_resized" | b"image_tint" | b"file_fetch" | b"file_job" | b"proc_start" | b"proc_poll" | b"re_compile" => num(-1.0),
-        b"image_replace" | b"image_fetch_cancel" => UNIT,
+        // the desktop's media player for local files (drivers/mediaplay.rs)
+        _ if name.starts_with(b"os_media_") => return crate::drivers::mediaplay::dispatch(name, args),
+        // Picture handles from the web (netmedia.rs), and video played on LingOS itself (videoplay.rs).
+        b"image_fetch" | b"image_job" | b"image_svg" | b"image_resized" | b"image_tint" | b"image_fetch_cancel" | b"os_video_open" | b"os_video_state"
+        | b"os_video_error" | b"os_video_note" | b"os_video_frame" | b"os_video_width" | b"os_video_height" | b"os_video_duration" | b"os_video_time" | b"os_video_playing"
+        | b"os_video_play" | b"os_video_pause" | b"os_video_seek" | b"os_video_volume" | b"os_video_close"
+        | b"os_video_buffered" | b"os_video_buffering" | b"os_video_quality" | b"os_video_cc_list" | b"os_video_cc_set" | b"os_video_cc_text" => return crate::drivers::netmedia::dispatch(name, args),
+        // YouTube downloads (ytsave.rs, through videoplay's dispatch)
+        _ if name.starts_with(b"os_video_save") => return crate::drivers::netmedia::dispatch(name, args),
+        // YouTube sign-in with the user's own browser cookies (ytauth.rs)
+        _ if name.starts_with(b"os_yt_auth_") => return crate::drivers::ytauth::dispatch(name, args),
+        b"file_fetch" | b"file_job" | b"proc_start" | b"proc_poll" | b"re_compile" => num(-1.0),
+        b"image_replace" => UNIT,
         b"re_exec" | b"re_names" => list_from(alloc::vec::Vec::new()),
         b"re_error" => mk_str("regular expressions are not available on LingOS yet"),
         b"os_home_folders" => list_from(HOME_FOLDERS.iter().map(|f| mk_str(f)).collect()),
@@ -4584,8 +7078,48 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
         b"lingfu_upgrade_all" => num(crate::drivers::lingfu::upgrade_all().0 as f64),
         b"lingfu_install_all" => num(crate::drivers::lingfu::install_all().0 as f64),
         b"os_packages" => list_from(crate::drivers::lingfu::installed_apps().iter().map(|s| mk_str(s)).collect()),
+        // an installed app's start-menu facts: [category, icon path ("" = none)] (lingfu::app_meta)
+        b"os_package_info" => {
+            let (cat, icon) = crate::drivers::lingfu::app_meta(&path_arg(args, 0));
+            list_from(alloc::vec![mk_str(&cat), mk_str(&icon)])
+        },
         b"os_platform" => mk_str(if cfg!(target_arch = "aarch64") { "LingOS rpi5" } else { "LingOS x86-64" }),
         b"os_app_run" => boolean(app_run(&path_arg(args, 0))),
+        // Files' file associations: (app, path) -- the app gets `--open <path>`
+        b"os_app_open" => {
+            let p = path_arg(args, 1);
+            crate::vfs::recent_note(&p);
+            boolean(app_open(&path_arg(args, 0), &p))
+        },
+        // The Recent folder: the signed-in user's recently opened / changed files, newest first
+        // as Files rows: [path, is_dir, size]* for the entries that still exist
+        b"os_recent" => {
+            let mut out = Vec::new();
+            let mut dirs: Vec<(String, Vec<(String, bool, usize)>)> = Vec::new();
+            for p in crate::vfs::recent_list() {
+                let par = crate::vfs::parent(&p);
+                if !dirs.iter().any(|(d, _)| *d == par) {
+                    let l = crate::vfs::list(&par);
+                    dirs.push((par.clone(), l));
+                }
+                let base = crate::vfs::basename(&p);
+                let Some((_, l)) = dirs.iter().find(|(d, _)| *d == par) else { continue };
+                if let Some((_, isd, size)) = l.iter().find(|(n, _, _)| *n == base) {
+                    out.push(mk_str(&p));
+                    out.push(num(*isd as i32 as f64));
+                    out.push(num(*size as f64));
+                }
+            }
+            list_from(out)
+        },
+        b"os_recent_add" => {
+            crate::vfs::recent_note(&path_arg(args, 0));
+            UNIT
+        },
+        b"os_recent_forget" => {
+            crate::vfs::recent_forget(&path_arg(args, 0));
+            UNIT
+        },
         b"os_app_resume" => boolean(app_resume(&path_arg(args, 0))),
         // Task Manager: end a suspended app (frees its stack, isolates, scope).
         b"os_app_kill" => boolean(app_kill(&path_arg(args, 0))),
@@ -4624,10 +7158,45 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
         },
         b"os_lock_requested" => boolean(crate::startup::take_lock_request()),
         b"os_apps_running" => list_from(apps_running().iter().map(|s| mk_str(s)).collect()),
+        // os_app_background("audio" | "monitor" | "none"): what the calling app keeps
+        // doing while it is parked (see bg_apps_tick); false from the desktop
+        b"os_app_background" => {
+            let mode = match path_arg(args, 0).as_str() {
+                "audio" | "sound" | "music" => BG_AUDIO_MODE,
+                "monitor" | "watch" => BG_MONITOR,
+                _ => BG_NONE,
+            };
+            match active_app() {
+                Some(a) => {
+                    if a.bg != mode {
+                        let what = ["frozen", "audio", "monitor"][mode as usize];
+                        crate::console_write(alloc::format!("app: {} in the background: {what}\n", a.name).as_bytes());
+                    }
+                    a.bg = mode;
+                    boolean(true)
+                },
+                None => boolean(false),
+            }
+        },
+        // false during a parked app's background turn (nothing it draws is seen)
+        b"os_app_visible" => boolean(!bg_ticking()),
+        // is background audio on (Settings > Sound)
+        b"os_bg_audio" => boolean(unsafe { BG_AUDIO }),
         b"os_option" => {
             let v = args.get(1).map(|&v| crate::lingrt::truthy(v)).unwrap_or(false);
             match path_arg(args, 0).as_str() {
-                "pause_audio" => unsafe { PAUSE_AUDIO = v },
+                // Settings > Sound: parked apps keep playing / get background turns
+                "bg_audio" => unsafe { BG_AUDIO = v },
+                // (the older desktop setting: pause the DAW when LingStationX goes off screen)
+                "pause_audio" => unsafe { BG_AUDIO = !v },
+                // the calling app: its kernel-side music pauses when it is parked
+                // (LingStationX's "Pause when minimized or not focused")
+                "pause_when_hidden" => {
+                    if let Some(a) = active_app() {
+                        a.pause_hidden = v;
+                        a.daw = true;
+                    }
+                },
                 "perf" => unsafe { PERF = v },
                 // the calling app: an Esc it does not use parks it instead of closing it
                 "esc_minimizes" => {
@@ -4642,6 +7211,45 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
         b"os_net_get" => mk_str(&net_get()),
         b"os_net_test" => mk_str(&net_test()),
         b"os_net_set" => mk_str(&net_set(&path_arg(args, 0), &path_arg(args, 1), &path_arg(args, 2), &path_arg(args, 3), &path_arg(args, 4))),
+        // The network monitor (drivers/netmon.rs, IPLing): a signed-in, unlocked session only.
+        // os_net_snapshot() -> collector-format lines ("" when not allowed)
+        b"os_net_snapshot" => mk_str(&if crate::drivers::netmon::allowed() { crate::drivers::netmon::snapshot() } else { String::new() }),
+        // os_net_job("ping" | "trace" | "dns" | "whois", target, dns server) -> id digits, or "!reason"
+        b"os_net_job" => match crate::drivers::netmon::job_start(&active_app_name(), &path_arg(args, 0), &path_arg(args, 1), &path_arg(args, 2)) {
+            Ok(id) => mk_str(&alloc::format!("{id}")),
+            Err(e) => mk_str(&alloc::format!("!{e}")),
+        },
+        // os_net_job_text(id): its lines so far (advances it); os_net_job_done(id); os_net_job_stop(id)
+        b"os_net_job_text" => {
+            let id = args.first().map(|&v| to_f64(v)).unwrap_or(0.0) as u32;
+            mk_str(&crate::drivers::netmon::job_poll(&active_app_name(), id).map(|r| r.0).unwrap_or_default())
+        },
+        b"os_net_job_done" => {
+            let id = args.first().map(|&v| to_f64(v)).unwrap_or(0.0) as u32;
+            boolean(crate::drivers::netmon::job_poll(&active_app_name(), id).map(|r| r.1).unwrap_or(true))
+        },
+        b"os_net_job_stop" => {
+            let id = args.first().map(|&v| to_f64(v)).unwrap_or(0.0) as u32;
+            boolean(crate::drivers::netmon::job_stop(&active_app_name(), id))
+        },
+        // os_net_capture(on): the packet inspector -- started only by the app with the screen
+        // (a click, never a background turn). "" or "!reason".
+        b"os_net_capture" => {
+            let on = args.first().map(|&v| crate::lingrt::truthy(v)).unwrap_or(false);
+            let me = active_app_name();
+            if !on {
+                crate::drivers::netmon::capture_stop(&me);
+                mk_str("")
+            } else if bg_ticking() || active_app().is_none() {
+                mk_str("!the capture starts from the app's own window")
+            } else {
+                match crate::drivers::netmon::capture_start(&me) {
+                    Ok(()) => mk_str(""),
+                    Err(e) => mk_str(&alloc::format!("!{e}")),
+                }
+            }
+        },
+        b"os_net_capture_text" => mk_str(&crate::drivers::netmon::capture_text(&active_app_name())),
         b"os_storage_ready" => boolean(crate::fs::lingfs::is_mounted()),
         b"os_users" => list_from(users_list().iter().map(|s| mk_str(s)).collect()),
         b"os_login" => boolean(user_login(&path_arg(args, 0), &path_arg(args, 1))),
@@ -4669,8 +7277,138 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
             crate::fs::twofa::cancel(&os_user());
             UNIT
         },
+        // Security keys (fs/seckey.rs). Sign-in: os_login / os_login_code fail with
+        // os_login_error() == os_seckey_needed_msg(); then os_login_key_poll() every
+        // frame (2 plug in, 1 touch, 0 signed in, -1 failed), os_login_key_retry()
+        // after a failure, os_login_key_recovery(code) for a lost key.
+        b"os_seckey_needed_msg" => mk_str(crate::fs::users::SECKEY_NEEDED),
+        b"os_login_key_poll" => num(login_key_poll()),
+        b"os_login_key_retry" => boolean(key_pending_user().is_some_and(|u| crate::fs::seckey::auth_begin(&u))),
+        b"os_login_key_recovery" => boolean(login_key_recovery(&path_arg(args, 0))),
+        b"os_login_key_cancel" => {
+            crate::fs::seckey::cancel();
+            key_pending_take();
+            UNIT
+        },
+        // Settings > Keys, always for the signed-in user.
+        b"os_seckey_enabled" => boolean(crate::fs::seckey::enabled(&os_user())),
+        b"os_seckey_names" => list_from(crate::fs::seckey::names(&os_user()).iter().map(|n| mk_str(n)).collect()),
+        b"os_seckey_recovery_left" => num(crate::fs::seckey::recovery_left(&os_user()) as f64),
+        b"os_seckey_present" => boolean(crate::arch::xhci::fido_present()),
+        b"os_seckey_add_begin" => boolean(crate::fs::seckey::add_begin(&os_user(), &path_arg(args, 0))),
+        // one step of adding: 2 plug in, 1 touch, 0 added, -1 failed (os_seckey_error)
+        b"os_seckey_poll" => num(crate::fs::seckey::poll().code() as f64),
+        b"os_seckey_error" => mk_str(crate::fs::seckey::last_error()),
+        // the recovery codes made with the first key, once
+        b"os_seckey_codes" => list_from(crate::fs::seckey::take_fresh_codes().iter().map(|c| mk_str(c)).collect()),
+        b"os_seckey_remove" => boolean(match args.first().map(|&v| to_f64(v)) {
+            Some(i) if i >= 0.0 => crate::fs::seckey::remove(&os_user(), i as usize),
+            _ => false,
+        }),
+        b"os_seckey_cancel" => {
+            crate::fs::seckey::cancel();
+            UNIT
+        },
+        // Security keys for apps (fs/appkeys.rs): Ling Wallet / Ling Messenger bind their vault to an app
+        // secret that one of the user's keys (or, unless strict, the account password) releases.
+        // os_appkey_add_begin(app, name, secret) / os_appkey_unlock_begin(app) / os_appkey_check_begin(app)
+        // then os_appkey_poll() every frame (2 plug in, 1 touch, 0 done, -1 failed: os_appkey_error());
+        // os_appkey_message() says what to do now; os_appkey_secret(app) hands the secret out once.
+        b"os_appkey_available" => boolean(crate::fs::appkeys::available()),
+        b"os_appkey_test_build" => boolean(crate::fs::appkeys::TEST_TOUCH),
+        b"os_appkey_enabled" => boolean(crate::fs::appkeys::enabled(&path_arg(args, 0))),
+        // [name, mode, name, mode, ...]
+        b"os_appkey_keys" => list_from(crate::fs::appkeys::keys(&path_arg(args, 0)).iter().flat_map(|(n, m)| [mk_str(n), mk_str(m)]).collect()),
+        b"os_appkey_strict" => boolean(crate::fs::appkeys::strict(&path_arg(args, 0))),
+        b"os_appkey_set_strict" => boolean(crate::fs::appkeys::set_strict(
+            &path_arg(args, 0),
+            args.get(1).map(|&v| to_f64(v) > 0.5).unwrap_or(false),
+            &args.get(2).map(|&v| to_string(v)).unwrap_or_default(),
+        )),
+        b"os_appkey_setting" => mk_str(&crate::fs::appkeys::setting(&path_arg(args, 0))),
+        b"os_appkey_set_setting" => boolean(crate::fs::appkeys::set_setting(&path_arg(args, 0), &path_arg(args, 1))),
+        b"os_appkey_add_begin" => boolean(crate::fs::appkeys::add_begin(&path_arg(args, 0), &path_arg(args, 1), &args.get(2).map(|&v| to_string(v)).unwrap_or_default())),
+        b"os_appkey_unlock_begin" => boolean(crate::fs::appkeys::unlock_begin(&path_arg(args, 0), true)),
+        b"os_appkey_check_begin" => boolean(crate::fs::appkeys::unlock_begin(&path_arg(args, 0), false)),
+        b"os_appkey_poll" => num(crate::fs::appkeys::poll().code() as f64),
+        b"os_appkey_message" => mk_str(crate::fs::appkeys::message()),
+        b"os_appkey_error" => mk_str(crate::fs::appkeys::error()),
+        b"os_appkey_mode" => mk_str(crate::fs::appkeys::last_mode()),
+        b"os_appkey_secret" => mk_str(&crate::fs::appkeys::take_secret(&path_arg(args, 0))),
+        b"os_appkey_recover" => boolean(crate::fs::appkeys::recover(&path_arg(args, 0), &args.get(1).map(|&v| to_string(v)).unwrap_or_default())),
+        b"os_appkey_remove" => boolean(match args.get(1).map(|&v| to_f64(v)) {
+            Some(i) if i >= 0.0 => crate::fs::appkeys::remove(&path_arg(args, 0), i as usize),
+            _ => false,
+        }),
+        b"os_appkey_reset" => boolean(crate::fs::appkeys::reset(&path_arg(args, 0), &args.get(1).map(|&v| to_string(v)).unwrap_or_default())),
+        b"os_appkey_disable" => boolean(crate::fs::appkeys::disable(&path_arg(args, 0), &args.get(1).map(|&v| to_string(v)).unwrap_or_default())),
+        b"os_appkey_cancel" => {
+            crate::fs::appkeys::cancel();
+            UNIT
+        },
+        // the account's sign-in keys (Settings > Keys), to suggest which key to plug in
+        b"os_appkey_os_keys" => list_from(crate::fs::seckey::names(&os_user()).iter().map(|n| mk_str(n)).collect()),
+        // the apps that require a key ("wallet", "messenger")
+        b"os_appkey_apps" => list_from(crate::fs::appkeys::apps_using().iter().map(|n| mk_str(n)).collect()),
+        // SSH logins with a security key on the connecting computer (fs/sshkeys.rs). A key not
+        // approved yet waits for the desktop: os_sshkey_request() = [id, user, ip, kind, fingerprint,
+        // client version, seconds left, test build 0/1] or []; os_sshkey_allow(id) starts the touch of
+        // that account's key, os_sshkey_poll() every frame (2 plug in, 1 touch, 0 done, -1 failed:
+        // os_sshkey_error, 3 idle); os_sshkey_deny(id).
+        b"os_sshkey_request" => match crate::fs::sshkeys::pending() {
+            Some(r) => list_from(alloc::vec![
+                num(r.id as f64),
+                mk_str(&r.user),
+                mk_str(&r.ip),
+                mk_str(r.kind),
+                mk_str(&r.fingerprint),
+                mk_str(&r.version),
+                num(r.secs_left as f64),
+                num(if crate::fs::sshkeys::TEST_TOUCH { 1.0 } else { 0.0 }),
+            ]),
+            None => list_from(Vec::new()),
+        },
+        b"os_sshkey_allow" => boolean(match args.first().map(|&v| to_f64(v)) {
+            Some(i) if i >= 1.0 => crate::fs::sshkeys::allow_begin(i as u32),
+            _ => false,
+        }),
+        b"os_sshkey_deny" => {
+            if let Some(i) = args.first().map(|&v| to_f64(v)).filter(|i| *i >= 1.0) {
+                crate::fs::sshkeys::deny(i as u32);
+            }
+            UNIT
+        },
+        b"os_sshkey_poll" => num(crate::fs::sshkeys::touch_poll() as f64),
+        b"os_sshkey_error" => mk_str(crate::fs::sshkeys::touch_error()),
+        b"os_sshkey_cancel" => {
+            crate::fs::sshkeys::touch_cancel();
+            UNIT
+        },
+        // Settings > Keys: the signed-in user's approved SSH keys, 6 strings each: label, kind,
+        // fingerprint, last used, "yes"/"no" (fingerprint / PIN on the key), approved on.
+        b"os_sshkeys" => {
+            let mut v = Vec::new();
+            for k in crate::fs::sshkeys::list(&os_user()) {
+                v.push(mk_str(&k.label));
+                v.push(mk_str(k.kind.short()));
+                v.push(mk_str(&k.fingerprint()));
+                v.push(mk_str(&crate::fs::sshkeys::date(k.last_used)));
+                v.push(mk_str(if k.uv { "yes" } else { "no" }));
+                v.push(mk_str(&crate::fs::sshkeys::date(k.approved)));
+            }
+            list_from(v)
+        },
+        // Remove approved key i: takes a touch of the account's security key (os_sshkey_poll)
+        b"os_sshkey_remove" => boolean(match args.first().map(|&v| to_f64(v)) {
+            Some(i) if i >= 0.0 => crate::fs::sshkeys::remove_begin(&os_user(), i as usize),
+            _ => false,
+        }),
         // codes depend on the time: is the clock from the network or a board clock?
         b"os_clock_set" => boolean(crate::clock::is_set()),
+        // the busiest claude session (claude/mod.rs), for the tray: 0 none, 1 waiting for a prompt, 2 working, 3 asking
+        b"os_claude_state" => num(crate::claude::any_state() as f64),
+        // true once a time server gave the time (else it is the board clock, maybe hours off)
+        b"os_clock_net" => boolean(crate::clock::from_network()),
         // Wi-Fi (crate::wifi): the desktop's network picker.
         b"wifi_available" => boolean(crate::wifi::available()),
         b"wifi_status" => mk_str(&crate::wifi::status()),
@@ -4698,6 +7436,89 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
             UNIT
         },
         b"wifi_joined" => boolean(crate::wifi::joined()),
+        // The block list: blocked SSIDs never show in scans and cannot be joined.
+        // block/unblock return a message ("!reason" on failure).
+        b"wifi_block" => match crate::wifi::block(&path_arg(args, 0)) {
+            Ok(m) => mk_str(&m),
+            Err(e) => mk_str(&alloc::format!("!{e}")),
+        },
+        b"wifi_unblock" => match crate::wifi::unblock(&path_arg(args, 0)) {
+            Ok(m) => mk_str(&m),
+            Err(e) => mk_str(&alloc::format!("!{e}")),
+        },
+        b"wifi_blocked" => list_from(crate::wifi::blocked().iter().map(|s| mk_str(s)).collect()),
+        b"wifi_hidden" => num(crate::wifi::hidden_last() as f64),
+        // The allow list: when on, only listed SSIDs show in scans or can be joined.
+        // wifi_allow / wifi_disallow / wifi_allow_set(on) return a message ("!reason" on failure).
+        b"wifi_allow" => match crate::wifi::allow(&path_arg(args, 0)) {
+            Ok(m) => mk_str(&m),
+            Err(e) => mk_str(&alloc::format!("!{e}")),
+        },
+        b"wifi_disallow" => match crate::wifi::disallow(&path_arg(args, 0)) {
+            Ok(m) => mk_str(&m),
+            Err(e) => mk_str(&alloc::format!("!{e}")),
+        },
+        b"wifi_allowed" => list_from(crate::wifi::allowed().iter().map(|s| mk_str(s)).collect()),
+        b"wifi_allow_on" => boolean(crate::wifi::allow_on()),
+        b"wifi_allow_set" => match crate::wifi::allow_set(args.first().map(|&v| crate::lingrt::truthy(v)).unwrap_or(false)) {
+            Ok(m) => mk_str(&m),
+            Err(e) => mk_str(&alloc::format!("!{e}")),
+        },
+        // Bluetooth (drivers::bluetooth, x86): the desktop reports its lock state every frame
+        // (os_bt_session) -- the radio runs only for a signed-in user with the screen unlocked.
+        // os_bt_do(op, arg) returns a message ("!reason" on failure).
+        #[cfg(target_arch = "x86_64")]
+        b"os_bt_session" if active_app_name() != "desktop" || crate::coro::in_coro() => UNIT,
+        #[cfg(target_arch = "x86_64")]
+        b"os_bt_session" => {
+            crate::drivers::bluetooth::set_screen_locked(args.first().map(|&v| crate::lingrt::truthy(v)).unwrap_or(true));
+            UNIT
+        },
+        #[cfg(target_arch = "x86_64")]
+        b"os_bt_present" => boolean(crate::arch::xhci::bt_info().is_some()),
+        #[cfg(target_arch = "x86_64")]
+        b"os_bt_status" => mk_str(&crate::drivers::bluetooth::status()),
+        #[cfg(target_arch = "x86_64")]
+        b"os_bt_devices" => list_from(crate::drivers::bluetooth::devices().iter().map(|s| mk_str(s)).collect()),
+        #[cfg(target_arch = "x86_64")]
+        b"os_bt_paired" => list_from(crate::drivers::bluetooth::paired().iter().map(|s| mk_str(s)).collect()),
+        #[cfg(target_arch = "x86_64")]
+        b"os_bt_blocked" => list_from(crate::drivers::bluetooth::blocked().iter().map(|s| mk_str(s)).collect()),
+        #[cfg(target_arch = "x86_64")]
+        b"os_bt_allowed" => list_from(crate::drivers::bluetooth::listed(false).iter().map(|s| mk_str(s)).collect()),
+        #[cfg(target_arch = "x86_64")]
+        b"os_bt_insecure" => list_from(crate::drivers::bluetooth::listed(true).iter().map(|s| mk_str(s)).collect()),
+        #[cfg(target_arch = "x86_64")]
+        b"os_bt_allow_only" => boolean(crate::drivers::bluetooth::allow_only()),
+        #[cfg(target_arch = "x86_64")]
+        b"os_bt_prompt" => mk_str(&crate::drivers::bluetooth::prompt()),
+        #[cfg(target_arch = "x86_64")]
+        b"os_bt_notice" => mk_str(&crate::drivers::bluetooth::take_notice()),
+        #[cfg(target_arch = "x86_64")]
+        b"os_bt_show_blocked" => boolean(crate::drivers::bluetooth::show_blocked()),
+        #[cfg(target_arch = "x86_64")]
+        b"os_bt_do" => {
+            let op = args.first().map(|&v| to_string(v)).unwrap_or_default();
+            let arg = args.get(1).map(|&v| to_string(v)).unwrap_or_default();
+            if op.contains("allow") && (active_app_name() != "desktop" || crate::coro::in_coro()) {
+                // who may connect, and how, is decided in Settings -- not by a program
+                return Some(mk_str("!only Settings may change what is allowed"));
+            }
+            mk_str(&crate::drivers::bluetooth::action(&op, &arg))
+        },
+        // the Pi has no Bluetooth driver yet: the shared desktop sees "no controller"
+        #[cfg(not(target_arch = "x86_64"))]
+        b"os_bt_session" => UNIT,
+        #[cfg(not(target_arch = "x86_64"))]
+        b"os_bt_present" | b"os_bt_show_blocked" | b"os_bt_allow_only" => boolean(false),
+        #[cfg(not(target_arch = "x86_64"))]
+        b"os_bt_status" => mk_str("no Bluetooth driver on this board yet"),
+        #[cfg(not(target_arch = "x86_64"))]
+        b"os_bt_devices" | b"os_bt_paired" | b"os_bt_blocked" | b"os_bt_allowed" | b"os_bt_insecure" => list_from(alloc::vec::Vec::new()),
+        #[cfg(not(target_arch = "x86_64"))]
+        b"os_bt_prompt" | b"os_bt_notice" => mk_str(""),
+        #[cfg(not(target_arch = "x86_64"))]
+        b"os_bt_do" => mk_str("!no Bluetooth driver on this board yet"),
         b"wifi_signal" => num(crate::wifi::signal() as f64),
         // Messenger (drivers::messenger + the ling-messenger crate): the Pi's
         // Ling window drives the same LAN discovery, handshake and chats as
@@ -4805,13 +7626,43 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
         // the frame-rate cap (the display's refresh; 0 = unlimited)
         b"os_display_hz" => num(crate::drivers::framebuffer::present_hz() as f64),
         b"os_display_set_hz" => {
-            let hz = a(0, 60.0).clamp(0.0, 500.0) as u32;
-            crate::drivers::framebuffer::set_present_hz(hz);
+            // -1 = Auto: follow the monitor's own refresh (EDID; 60 Hz when unknown)
+            if a(0, 60.0) < 0.0 {
+                crate::drivers::framebuffer::set_present_auto();
+            } else {
+                let hz = a(0, 60.0).clamp(0.0, 500.0) as u32;
+                crate::drivers::framebuffer::set_present_hz(hz);
+            }
             #[cfg(target_arch = "x86_64")]
             unsafe {
                 PACE_NEXT_US = 0
             };
             UNIT
+        },
+        // the frame cap follows the monitor (Settings > Display "Auto")
+        b"os_display_hz_auto" => boolean(crate::drivers::framebuffer::present_auto()),
+        // what the monitor reports (lingboot's EDID words): its refresh (0 = unknown), top refresh,
+        // native mode, name, size-derived DPI, the live colour depth and where the facts came from
+        b"os_display_refresh" => num(crate::drivers::framebuffer::monitor_hz() as f64),
+        b"os_display_max_hz" => num(crate::drivers::framebuffer::monitor_max_hz() as f64),
+        b"os_display_native" => mk_str(&crate::drivers::framebuffer::monitor_native().map(|(w, h)| alloc::format!("{w}x{h}")).unwrap_or_default()),
+        b"os_display_monitor" => mk_str(&crate::drivers::framebuffer::monitor_name()),
+        b"os_display_dpi" => num(crate::drivers::framebuffer::dpi() as f64),
+        b"os_display_depth" => num(crate::drivers::framebuffer::depth() as f64),
+        b"os_display_source" => mk_str(crate::drivers::framebuffer::info_source()),
+        // the host runtime's display_info(): [width, height, refresh, dpi, bits per pixel] of the
+        // screen. The refresh is the rate frames go out at (the cap; the monitor's when uncapped).
+        b"display_info" => {
+            use crate::drivers::framebuffer as fb;
+            let (w, h) = fb::mode_dims();
+            let hz = match fb::present_hz() {
+                0 => match fb::monitor_hz() {
+                    0 => 60,
+                    m => m,
+                },
+                c => c,
+            };
+            list_from(alloc::vec![num(w as f64), num(h as f64), num(hz as f64), num(fb::dpi() as f64), num(fb::depth() as f64)])
         },
         b"os_display_set" => {
             let w = a(0, 0.0).max(0.0) as u32;
@@ -4924,10 +7775,87 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
             UNIT
         },
         b"clipboard_get" => mk_str(core::str::from_utf8(crate::drivers::clipboard::get()).unwrap_or("")),
+        // The shared text field (textedit.rs) for Ling programs, by field id:
+        //   field_keys(id, value, allow_chars, secret) -> the value after this frame's keys and
+        //     typing (call it for the focused field instead of text_poll); allow_chars "" = any
+        //     printable text in any script;
+        //   field_event(id) -> "enter" / "tab" / "backtab" / "escape" / "" (once);
+        //   field_select_all(id) -- e.g. a field just focused, so typing replaces it;
+        //   field_draw(id, x, y, w, value, focused, secret, bg, fg, border, sel) -> true when a
+        //     left press landed on it (focus it); border < 0 draws no box (the program drew one).
+        // Ids holding "pass" never copy or cut out, like a secret field.
+        b"field_keys" => {
+            let id = path_arg(args, 0);
+            let value = path_arg(args, 1);
+            let allow = path_arg(args, 2);
+            let secret = args.get(3).is_some_and(|&v| crate::lingrt::truthy(v)) || id.contains("pass");
+            let typed = core::mem::take(unsafe { &mut (*(&raw mut INPUT)).text });
+            let f = text_fields().entry(id.clone()).or_insert_with(|| textedit::TextField::new(&value));
+            if f.text != value {
+                f.set(&value);
+            }
+            let ok = |c: char| if allow.is_empty() { !c.is_control() } else { allow.contains(c) };
+            let ev = f.keys(&typed, &ok, secret);
+            let out = f.text.clone();
+            if ev != textedit::Event::None {
+                text_field_events().insert(id, ev);
+            }
+            mk_str(&out)
+        },
+        b"field_event" => {
+            let ev = text_field_events().remove(&path_arg(args, 0));
+            mk_str(match ev {
+                Some(textedit::Event::Enter) => "enter",
+                Some(textedit::Event::Tab) => "tab",
+                Some(textedit::Event::BackTab) => "backtab",
+                Some(textedit::Event::Escape) => "escape",
+                _ => "",
+            })
+        },
+        // field_select_all(id, value): a field just focused or prefilled -- typing replaces it
+        b"field_select_all" => {
+            let value = path_arg(args, 1);
+            let f = text_fields().entry(path_arg(args, 0)).or_insert_with(|| textedit::TextField::new(&value));
+            if args.len() > 1 {
+                f.set(&value);
+            }
+            f.select_all();
+            UNIT
+        },
+        b"field_draw" => {
+            let a = |i: usize, d: f64| args.get(i).map(|&v| to_f64(v)).unwrap_or(d);
+            let id = path_arg(args, 0);
+            let (x, y, bw) = (a(1, 0.0) as i64, a(2, 0.0) as i64, a(3, 100.0) as i64);
+            let value = path_arg(args, 4);
+            let focused = args.get(5).is_some_and(|&v| crate::lingrt::truthy(v));
+            let secret = args.get(6).is_some_and(|&v| crate::lingrt::truthy(v));
+            let (bg, fg, border, selc) = (a(7, 0x0F0C18 as f64), a(8, 0xFFFFFF as f64), a(9, 0x3A2F5C as f64), a(10, 0x4A3A8C as f64));
+            let f = text_fields().entry(id.clone()).or_insert_with(|| textedit::TextField::new(&value));
+            if f.text != value {
+                f.set(&value);
+            }
+            let (mx, my, buttons) = mouse_state();
+            // presses are edges per field: each field remembers the buttons it last saw
+            let prev = f.prev_buttons;
+            f.prev_buttons = buttons;
+            let no_copy = secret || id.contains("pass");
+            let took = f.mouse(mx as i64, my as i64, buttons & 1 != 0, buttons & 1 != 0 && prev & 1 == 0, buttons & 2 != 0 && prev & 2 == 0, x, y, bw, 26, 8, no_copy);
+            let Some(w) = win() else { return Some(boolean(took)) };
+            let col = |v: f64| (v.max(0.0) as u32) & 0xFF_FFFF;
+            if border < 0.0 {
+                // the program drew the box: only the text, selection and caret
+                f.draw(w, x, y, bw, 26, focused, secret, (textedit::NO_BOX, col(fg), col(selc), textedit::NO_BOX));
+            } else {
+                f.draw(w, x, y, bw, 26, focused, secret, (col(bg), col(fg), col(selc), col(border)));
+            }
+            boolean(took)
+        },
         // the picture clipboard (drivers/clipboard.rs): Files, LingDiffusion and LingAnime share one picture
         b"clipboard_image_copy_file" => boolean(crate::drivers::clipboard::image_copy_file(&path_arg(args, 0), false)),
         b"clipboard_image_cut_file" => boolean(crate::drivers::clipboard::image_copy_file(&path_arg(args, 0), true)),
         b"clipboard_has_image" => boolean(crate::drivers::clipboard::image().is_some()),
+        // the picture was copied after the last text (a paste target taking either pastes it)
+        b"clipboard_latest_is_image" => boolean(crate::drivers::clipboard::latest_is_image()),
         b"clipboard_image_w" => num(crate::drivers::clipboard::image().map(|c| c.w as f64).unwrap_or(0.0)),
         b"clipboard_image_h" => num(crate::drivers::clipboard::image().map(|c| c.h as f64).unwrap_or(0.0)),
         b"clipboard_image_path" => mk_str(crate::drivers::clipboard::image().map(|c| c.src.as_str()).unwrap_or("")),
@@ -4966,6 +7894,11 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
             crate::arch::power::poweroff();
         },
         b"os_info" => mk_str(&os_info(&path_arg(args, 0))),
+        // the Specs app: the hardware report (`#Node/Sub` lines, then `key<TAB>value` lines) and its readable text
+        #[cfg(target_arch = "x86_64")]
+        b"os_hwinfo" => mk_str(&crate::drivers::hwinfo::report()),
+        #[cfg(target_arch = "x86_64")]
+        b"os_hwinfo_text" => mk_str(&crate::drivers::hwinfo::text()),
         #[cfg(target_arch = "aarch64")]
         b"os_boot" => {
             crate::desktop_boot();
@@ -5004,20 +7937,63 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
         b"fs_mkdir" => num(crate::vfs::mkdir(&path_arg(args, 0)) as i32 as f64),
         b"fs_delete" => num(crate::vfs::delete(&path_arg(args, 0)) as i32 as f64),
         b"fs_copy" => num(crate::vfs::copy(&path_arg(args, 0), &path_arg(args, 1)) as i32 as f64),
+        // background copy / move (Files' paste): see copyjob.rs
+        b"fs_copy_start" => {
+            let cut = args.get(2).map(|&v| crate::lingrt::to_f64(v)).unwrap_or(0.0) > 0.5;
+            num(crate::copyjob::start(&path_arg(args, 0), &path_arg(args, 1), cut) as i32 as f64)
+        },
+        b"fs_copy_state" => num(crate::copyjob::state() as f64),
+        b"fs_copy_progress" => num(crate::copyjob::progress()),
+        b"fs_copy_message" => mk_str(&crate::copyjob::message()),
+        b"fs_copy_ack" => {
+            crate::copyjob::ack();
+            UNIT
+        },
+        b"fs_copy_cancel" => {
+            crate::copyjob::cancel();
+            UNIT
+        },
         b"fs_move" | b"fs_rename" => num(crate::vfs::rename(&path_arg(args, 0), &path_arg(args, 1)) as i32 as f64),
         b"fs_basename" => mk_str(&crate::vfs::basename(&path_arg(args, 0))),
         b"fs_reveal" => num(0.0),
         b"dlg_open" => mk_str(&file_dialog(Dlg::Open, &path_arg(args, 0), &exts_arg(args, 1), &path_arg(args, 2), "")),
-        b"dlg_save" => mk_str(&file_dialog(Dlg::Save, &path_arg(args, 0), &exts_arg(args, 1), "", &path_arg(args, 2))),
+        // an optional 4th argument: the folder it opens in (else home)
+        b"dlg_save" => mk_str(&file_dialog(Dlg::Save, &path_arg(args, 0), &exts_arg(args, 1), &path_arg(args, 3), &path_arg(args, 2))),
         b"dlg_folder" => mk_str(&file_dialog(Dlg::Folder, &path_arg(args, 0), &[], &path_arg(args, 1), "")),
 
         _ => {
             let _ = str_of;
+            // fsx_* (Files' Properties, the Trash, the disk tools, the burn animation: fsx.rs)
+            if name.starts_with(b"fsx_") {
+                if let Some(v) = crate::fsx::dispatch(name, args) {
+                    return Some(v);
+                }
+            }
+            // os_pen_* (the USB pen's pressure / tilt / buttons) and os_dblclick_time
+            if name.starts_with(b"os_pen_") || name == b"os_dblclick_time" {
+                if let Some(v) = crate::drivers::pen::dispatch(name, args) {
+                    return Some(v);
+                }
+            }
             // art_* (LingAnime's paint / 2.5D engine)
             if name.starts_with(b"art_") {
                 if let Some(v) = crate::drivers::artpaint::dispatch(name, args) {
                     return Some(v);
                 }
+            }
+            // gpu_active() / gpu_name(): this PC's NVIDIA GPU through the compute runtime (drivers/nvcu.rs). Active = up and
+            // usable now; the name is GSP-RM's ("NVIDIA GeForce RTX 3060 Ti") once the card was started, "" otherwise / elsewhere.
+            if name == b"gpu_active" {
+                #[cfg(target_arch = "x86_64")]
+                return Some(boolean(crate::drivers::nvcu::up()));
+                #[cfg(not(target_arch = "x86_64"))]
+                return Some(boolean(false));
+            }
+            if name == b"gpu_name" {
+                #[cfg(target_arch = "x86_64")]
+                return Some(mk_str(&crate::drivers::nvcu::name()));
+                #[cfg(not(target_arch = "x86_64"))]
+                return Some(mk_str(""));
             }
             // diffusion_* (LingDiffusion: a GPU server on the LAN, or Stable Diffusion on this CPU)
             #[cfg(target_arch = "x86_64")]
@@ -5030,7 +8006,14 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
             if let Some(v) = crate::drivers::llm::dispatch(name, args) {
                 return Some(v);
             }
-            if let Some(v) = crate::hostcompat::dispatch(name, args) {
+            #[cfg(target_arch = "x86_64")]
+        if let Some(v) = crate::drivers::installer::dispatch(name, args) {
+            return Some(v);
+        }
+        if let Some(v) = crate::gamekit::dispatch(name, args) {
+            return Some(v);
+        }
+        if let Some(v) = crate::hostcompat::dispatch(name, args) {
                 return Some(v);
             }
             return crate::drivers::g3d::dispatch(name, args);

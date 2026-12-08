@@ -16,8 +16,9 @@ const TAG_MEMORY_MAP: u32 = 6;
 const TAG_MODULE: u32 = 3;
 const MEMORY_AVAILABLE: u32 = 1;
 
-const MAX_MODULES: usize = 8;
-const MAX_SEGMENTS: usize = 32;
+/// the kernel and loader files and one pack an app (bootmodule.rs)
+const MAX_MODULES: usize = 64;
+const MAX_SEGMENTS: usize = 80;
 
 /// Fallback when there's no Multiboot2 info at all (the disk-boot path,
 /// which never sets `mb2_info_ptr` — see `boot.rs`'s doc on tolerating
@@ -162,4 +163,48 @@ fn register_region_excluding_modules(base: u64, len: u64, kernel_end: u64, modul
             crate::mm::frame::add_free_region(start, end - start, kernel_end);
         }
     }
+}
+
+/// The firmware memory map as booted (base, length, type: 1 usable,
+/// 2 reserved, 3 ACPI reclaimable, 4 ACPI NVS, 5 bad), for `hwinfo`:
+/// the Multiboot2 tag, else the disk-boot stage2's E820 handoff.
+pub fn map() -> alloc::vec::Vec<(u64, u64, u32)> {
+    let mut out = alloc::vec::Vec::new();
+    unsafe {
+        let info_ptr = ptr::read_volatile(&raw const mb2_info_ptr);
+        if info_ptr == 0 {
+            if ptr::read_volatile(E820_INFO_ADDR as *const u32) == E820_INFO_MAGIC {
+                let count = ptr::read_volatile((E820_INFO_ADDR + 4) as *const u32).min(E820_MAX);
+                for i in 0..count as u64 {
+                    let e = E820_INFO_ADDR + 8 + i * 24;
+                    out.push((ptr::read_unaligned(e as *const u64), ptr::read_unaligned((e + 8) as *const u64), ptr::read_unaligned((e + 16) as *const u32)));
+                }
+            }
+            return out;
+        }
+        let total_size = ptr::read_unaligned(info_ptr as *const u32);
+        let mut offset: u32 = 8;
+        while offset + 8 <= total_size {
+            let tag_ptr = (info_ptr + offset) as *const u32;
+            let tag_type = ptr::read_unaligned(tag_ptr);
+            let tag_size = ptr::read_unaligned(tag_ptr.add(1));
+            if tag_type == 0 || tag_size < 8 {
+                break;
+            }
+            if tag_type == TAG_MEMORY_MAP && tag_size >= 16 {
+                let tag_base = info_ptr + offset;
+                let entry_size = ptr::read_unaligned((tag_base + 8) as *const u32);
+                if entry_size >= 20 {
+                    let end = tag_base + tag_size;
+                    let mut e = tag_base + 16;
+                    while e + entry_size <= end && out.len() < 256 {
+                        out.push((ptr::read_unaligned(e as *const u64), ptr::read_unaligned((e + 8) as *const u64), ptr::read_unaligned((e + 16) as *const u32)));
+                        e += entry_size;
+                    }
+                }
+            }
+            offset += (tag_size + 7) & !7;
+        }
+    }
+    out
 }

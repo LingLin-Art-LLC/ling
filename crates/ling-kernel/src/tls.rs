@@ -48,8 +48,40 @@ fn derive_secret(secret: &[u8; 32], label: &[u8], transcript: &[u8; 32]) -> [u8;
     out
 }
 
+/// Where a session's bytes go: the legacy client socket (`netstack::tcp_write`
+/// / `tcp_read_some`), or a socket handle of its own (`lingsock`'s streams, any
+/// number at once). Writes are split into segments the socket takes
+/// (`tcp_write_h` refuses anything over its MSS).
+#[derive(Clone, Copy)]
+pub(crate) enum Io {
+    Legacy,
+    H(usize),
+}
+
+impl Io {
+    pub(crate) fn write(self, data: &[u8]) -> bool {
+        for c in data.chunks(1400) {
+            let ok = match self {
+                Io::Legacy => netstack::tcp_write(c),
+                Io::H(h) => netstack::tcp_write_h(h, c),
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn read(self, sink: &mut [u8], budget_us: u64) -> usize {
+        match self {
+            Io::Legacy => netstack::tcp_read_some(sink, budget_us),
+            Io::H(h) => netstack::tcp_read_h(h, sink, budget_us),
+        }
+    }
+}
+
 /// A directional traffic key set + record sequence counter.
-struct Keys {
+pub(crate) struct Keys {
     key: [u8; 32],
     iv: [u8; 12],
     seq: u64,
@@ -75,7 +107,7 @@ fn record_nonce(iv: &[u8; 12], seq: u64) -> [u8; 12] {
 /// Decrypt one TLS 1.3 application_data record in place. `hdr` is the 5-byte
 /// record header (the AEAD's AAD); `body` is ciphertext||tag(16). On success
 /// returns (inner_content_type, plaintext_len) with the plaintext at body[..len].
-fn decrypt_record(keys: &mut Keys, hdr: &[u8; 5], body: &mut [u8]) -> Option<(u8, usize)> {
+pub(crate) fn decrypt_record(keys: &mut Keys, hdr: &[u8; 5], body: &mut [u8]) -> Option<(u8, usize)> {
     if body.len() < 16 {
         return None;
     }
@@ -100,7 +132,7 @@ fn decrypt_record(keys: &mut Keys, hdr: &[u8; 5], body: &mut [u8]) -> Option<(u8
 
 /// Encrypt `data` as a TLS 1.3 record of inner type `ct` into `out` (which must
 /// hold 5 + data.len() + 1 + 16 bytes). Returns the total record length.
-fn encrypt_record(keys: &mut Keys, ct: u8, data: &[u8], out: &mut [u8]) -> usize {
+pub(crate) fn encrypt_record(keys: &mut Keys, ct: u8, data: &[u8], out: &mut [u8]) -> usize {
     let inner_len = data.len() + 1;
     let rec_len = inner_len + 16;
     out[0] = 0x17;
@@ -197,7 +229,7 @@ fn build_client_hello(host: &str, pubkey: &[u8; 32], out: &mut [u8]) -> (usize, 
     n += 8;
 
     // signature_algorithms (server needs one to sign its CertificateVerify)
-    let algos: [u16; 6] = [0x0403, 0x0804, 0x0807, 0x0401, 0x0805, 0x0501];
+    let algos: [u16; 7] = [0x0403, 0x0503, 0x0804, 0x0807, 0x0401, 0x0805, 0x0501];
     out[n] = 0x00;
     out[n + 1] = 0x0d;
     n += 2;
@@ -422,7 +454,7 @@ pub fn https_request(
     req.extend_from_slice(body);
     for piece in req.chunks(chunk.clamp(256, 3800)) {
         let m = encrypt_record(&mut c_app, 0x17, piece, tx);
-        if !netstack::tcp_write(&tx[..m]) {
+        if !Io::Legacy.write(&tx[..m]) {
             return Err("write request failed");
         }
     }
@@ -439,16 +471,60 @@ fn tls_handshake(host: &str, port: u16, log: &mut dyn FnMut(&[u8])) -> Result<(K
     if !netstack::tcp_connect(ip, port) {
         return Err("connect failed");
     }
+    let tx = unsafe { &mut *&raw mut TXBUF };
+    let rx = unsafe { &mut *&raw mut RX };
+    handshake_io(Io::Legacy, host, tx, rx, log)
+}
 
+/// The TLS 1.3 handshake over an already connected socket. `tx` holds at least
+/// 4 KiB, `rx` is the receive buffer; on success the returned pos/rxlen mark
+/// application bytes already in `rx` after the server's Finished.
+pub(crate) fn handshake_io(
+    io: Io,
+    host: &str,
+    tx: &mut [u8],
+    rx: &mut [u8],
+    log: &mut dyn FnMut(&[u8]),
+) -> Result<(Keys, Keys, usize, usize), &'static str> {
+    handshake_io_opts(io, host, tx, rx, log, false)
+}
+
+/// Why the last verified handshake was refused (for the caller's message).
+static mut VERIFY_ERR: Option<alloc::string::String> = None;
+
+pub(crate) fn last_verify_error() -> alloc::string::String {
+    unsafe { (*(&raw const VERIFY_ERR)).clone().unwrap_or_default() }
+}
+
+/// The handshake with `verify`: the server's certificate chain must lead to a
+/// bundled root (x509.rs), name `host` and be in date; its CertificateVerify must
+/// be signed by the leaf's key over this handshake's transcript; and its Finished
+/// must check out. Without `verify` (Horizon's sites for now) none of that is
+/// checked -- see the module note.
+pub(crate) fn handshake_io_opts(
+    io: Io,
+    host: &str,
+    tx: &mut [u8],
+    rx: &mut [u8],
+    log: &mut dyn FnMut(&[u8]),
+    verify: bool,
+) -> Result<(Keys, Keys, usize, usize), &'static str> {
+    unsafe { VERIFY_ERR = None };
+    let mut certs: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+    let mut cv_ok = false;
+    let mut s_hs_secret = [0u8; 32];
+    let fail = |why: alloc::string::String| -> &'static str {
+        unsafe { VERIFY_ERR = Some(why) };
+        "the server's certificate did not check out"
+    };
     let mut secret = [0u8; 32];
     if !random_bytes(&mut secret) {
         return Err("no entropy (RDRAND)");
     }
     let pubkey = x25519_public(secret);
 
-    let tx = unsafe { &mut *&raw mut TXBUF };
     let (ch_rec, ch_off, ch_len) = build_client_hello(host, &pubkey, tx);
-    if !netstack::tcp_write(&tx[..ch_rec]) {
+    if !io.write(&tx[..ch_rec]) {
         return Err("write ClientHello failed");
     }
     log(b"tls: ClientHello sent\n");
@@ -457,9 +533,8 @@ fn tls_handshake(host: &str, port: u16, log: &mut dyn FnMut(&[u8])) -> Result<(K
     let mut transcript = Sha256::new();
     transcript.update(&tx[ch_off..ch_off + ch_len]);
 
-    // Read the server's first flight into RX.
-    let rx = unsafe { &mut *&raw mut RX };
-    let mut rxlen = netstack::tcp_read_some(rx, 8_000_000);
+    // Read the server's first flight into rx.
+    let mut rxlen = io.read(rx, 8_000_000);
     if rxlen == 0 {
         return Err("no ServerHello");
     }
@@ -492,7 +567,7 @@ fn tls_handshake(host: &str, port: u16, log: &mut dyn FnMut(&[u8])) -> Result<(K
                 rxlen -= pos;
                 pos = 0;
             }
-            let n = netstack::tcp_read_some(&mut rx[rxlen..], 6_000_000);
+            let n = io.read(&mut rx[rxlen..], 6_000_000);
             if n == 0 {
                 log_trunc(log, b"trunc-hdr", 0, 0, rxlen, pos);
                 return Err("truncated handshake");
@@ -515,7 +590,7 @@ fn tls_handshake(host: &str, port: u16, log: &mut dyn FnMut(&[u8])) -> Result<(K
                     return Err("record too large");
                 }
             }
-            let n = netstack::tcp_read_some(&mut rx[rxlen..], 6_000_000);
+            let n = io.read(&mut rx[rxlen..], 6_000_000);
             if n == 0 {
                 log_trunc(log, b"trunc-rec", rtype as usize, rlen, rxlen, pos);
                 return Err("truncated record");
@@ -552,6 +627,7 @@ fn tls_handshake(host: &str, port: u16, log: &mut dyn FnMut(&[u8])) -> Result<(K
             server_hs = Some(traffic_keys(&s_hs));
             client_hs = Some(traffic_keys(&c_hs));
             c_hs_secret = c_hs;
+            s_hs_secret = s_hs;
             pos = body_end;
             continue;
         }
@@ -584,6 +660,54 @@ fn tls_handshake(host: &str, port: u16, log: &mut dyn FnMut(&[u8])) -> Result<(K
                 }
                 let mtype = hs_acc[hp];
                 let msg = &hs_acc[hp..hp + 4 + mlen];
+                if verify && mtype == 0x0B {
+                    // Certificate: request_context<0..255>, certificate_list<0..2^24-1> of
+                    // { cert_data<1..2^24-1>, extensions<0..2^16-1> }
+                    let b = &msg[4..];
+                    let ctx = *b.first().unwrap_or(&0) as usize;
+                    let mut p = 1 + ctx + 3;
+                    while p + 3 <= b.len() {
+                        let cl = ((b[p] as usize) << 16) | ((b[p + 1] as usize) << 8) | b[p + 2] as usize;
+                        p += 3;
+                        if p + cl + 2 > b.len() {
+                            break;
+                        }
+                        certs.push(b[p..p + cl].to_vec());
+                        p += cl;
+                        let el = ((b[p] as usize) << 8) | b[p + 1] as usize;
+                        p += 2 + el;
+                    }
+                    let refs: alloc::vec::Vec<&[u8]> = certs.iter().map(|c| c.as_slice()).collect();
+                    match crate::x509::verify_chain(&refs, host, crate::clock::unix_now() as i64) {
+                        Ok(root) => log(alloc::format!("tls: {host}'s certificate checks out (root {root})\n").as_bytes()),
+                        Err(e) => return Err(fail(e)),
+                    }
+                }
+                if verify && mtype == 0x0F {
+                    // CertificateVerify: signed over the transcript up to (not including) itself
+                    let th: [u8; 32] = transcript.clone().finalize().into();
+                    let b = &msg[4..];
+                    if b.len() < 4 || certs.is_empty() {
+                        return Err(fail(alloc::string::String::from("no certificate before the CertificateVerify")));
+                    }
+                    let scheme = ((b[0] as u16) << 8) | b[1] as u16;
+                    let sl = ((b[2] as usize) << 8) | b[3] as usize;
+                    let Some(leaf) = crate::x509::Cert::parse(&certs[0]) else { return Err(fail(alloc::string::String::from("unreadable leaf certificate"))) };
+                    if b.len() < 4 + sl || !crate::x509::verify_certificate_verify(&leaf, scheme, &th, &b[4..4 + sl]) {
+                        return Err(fail(alloc::format!("the server's handshake signature (scheme {scheme:#06x}) is wrong")));
+                    }
+                    cv_ok = true;
+                }
+                if verify && mtype == 0x14 {
+                    // server Finished = HMAC(finished_key(s hs traffic), transcript before it)
+                    let th: [u8; 32] = transcript.clone().finalize().into();
+                    let mut fkey = [0u8; 32];
+                    hkdf_expand_label(&s_hs_secret, b"finished", &[], &mut fkey);
+                    let want = hmac_sha256(&fkey, &th);
+                    if !cv_ok || msg.len() != 4 + 32 || msg[4..] != want {
+                        return Err(fail(alloc::string::String::from(if cv_ok { "the server's Finished does not match" } else { "the server skipped its certificate" })));
+                    }
+                }
                 // Server Finished is type 0x14.
                 if mtype == 0x14 {
                     // th up to and including server Finished -> app secrets.
@@ -634,9 +758,9 @@ fn tls_handshake(host: &str, port: u16, log: &mut dyn FnMut(&[u8])) -> Result<(K
         finmsg[3] = 32;
         finmsg[4..36].copy_from_slice(&verify);
         // Dummy ChangeCipherSpec (middlebox compatibility), then the Finished.
-        let _ = netstack::tcp_write(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+        let _ = io.write(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
         let m = encrypt_record(c_hs_keys, 0x16, &finmsg, tx);
-        if !netstack::tcp_write(&tx[..m]) {
+        if !io.write(&tx[..m]) {
             return Err("write Finished failed");
         }
     }

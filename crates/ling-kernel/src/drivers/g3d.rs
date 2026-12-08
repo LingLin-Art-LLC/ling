@@ -227,7 +227,8 @@ fn load_tex(path: &str, size: u32) -> Option<Tex> {
     let data = crate::vfs::read(path)?;
     let data = image::gunzip(&data).unwrap_or(data);
     let l = path.to_ascii_lowercase();
-    let size = pow2(size.clamp(8, 1024));
+    // a PC may ask for 2048 (the Pi: 1024)
+    let size = pow2(size.clamp(8, if cfg!(target_arch = "x86_64") { 2048 } else { 1024 }));
     let img = if l.ends_with(".svg") || l.ends_with(".svgz") || image::looks_svg(&data) {
         image::decode_svg_alpha(&data, size)?
     } else if l.ends_with(".bmp") {
@@ -278,6 +279,30 @@ struct Group {
     uv: Vec<[f32; 2]>,
     nrm: Vec<V3>,
     idx: Vec<[u32; 3]>,
+    /// A ball round the group's vertices (centre, radius) in mesh space: `tm_draw` skips a group
+    /// whose ball cannot reach the screen before transforming a single triangle.
+    ball: (V3, f32),
+}
+
+/// The box-centred ball round `pts`: (centre, radius).
+fn ball_of(pts: &[V3]) -> (V3, f32) {
+    if pts.is_empty() {
+        return ([0.0; 3], 0.0);
+    }
+    let (mut lo, mut hi) = (pts[0], pts[0]);
+    for p in pts {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    let c = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
+    let mut r2 = 0.0f32;
+    for p in pts {
+        let (dx, dy, dz) = (p[0] - c[0], p[1] - c[1], p[2] - c[2]);
+        r2 = r2.max(dx * dx + dy * dy + dz * dz);
+    }
+    (c, sqrt(r2))
 }
 
 struct Mesh {
@@ -314,7 +339,7 @@ fn load_ltm(path: &str) -> Option<Mesh> {
         if o + nv * 32 + nt * 12 > b.len() {
             return None;
         }
-        let mut g = Group { name, pos: Vec::with_capacity(nv), uv: Vec::with_capacity(nv), nrm: Vec::with_capacity(nv), idx: Vec::with_capacity(nt) };
+        let mut g = Group { name, pos: Vec::with_capacity(nv), uv: Vec::with_capacity(nv), nrm: Vec::with_capacity(nv), idx: Vec::with_capacity(nt), ball: ([0.0; 3], 0.0) };
         for _ in 0..nv {
             let x = f32_at(&mut o)?;
             let y = f32_at(&mut o)?;
@@ -336,6 +361,7 @@ fn load_ltm(path: &str) -> Option<Mesh> {
                 g.idx.push([a, c, d]);
             }
         }
+        g.ball = ball_of(&g.pos);
         groups.push(g);
     }
     Some(Mesh { groups })
@@ -1294,6 +1320,8 @@ struct State {
     batch_target: (usize, usize, usize),
     /// Their summed bounding-box area in pixels (decides whether splitting is worth it).
     batch_area: f32,
+    /// Which app made each texture / LTM mesh / .lmesh / collider / glTF model (appres.rs).
+    own: [crate::appres::Owners; 5],
 }
 
 /// Triangles are waiting in the batch. `lingrt::ling_builtin` reads this before every builtin and
@@ -1378,6 +1406,12 @@ pub fn batch_ok(name: &[u8]) -> bool {
 }
 
 /// Rasterize whatever waits in the batch (see [`PENDING`]).
+/// The hook for a GPU rasterizer (not built yet): it would take a whole batch -- the target (pixels, width, height), its
+/// z-buffer and the queued triangles -- and run on the NVIDIA compute runtime's device (drivers/nvcu.rs `nvcu::device()`, the
+/// same calls ling-sd's offload uses, with its own cubin). It answers whether it drew the batch; false = the CPU bands draw it.
+type GpuRaster = fn(target: *mut u32, w: usize, h: usize, zbuf: *mut f32, batch: &[([A; 3], Params)]) -> bool;
+static mut GPU_RASTER: Option<GpuRaster> = None;
+
 pub fn sync_pending() {
     if unsafe { PENDING } {
         st().sync();
@@ -1469,6 +1503,7 @@ fn st() -> &'static mut State {
             batch: Vec::new(),
             batch_target: (0, 0, 0),
             batch_area: 0.0,
+            own: [const { crate::appres::Owners::new() }; 5],
         });
     }
     g.as_mut().unwrap()
@@ -1480,6 +1515,51 @@ pub fn take_stats() -> usize {
     let n = s.tris;
     s.tris = 0;
     n
+}
+
+/// What the 3-D renderer holds right now, for the performance panel.
+pub struct Counts {
+    pub meshes: usize,
+    /// triangles across every loaded mesh (what could be drawn, not what was)
+    pub mesh_tris: usize,
+    pub mesh_bytes: usize,
+    pub textures: usize,
+    pub tex_bytes: usize,
+    pub particles: usize,
+    pub max_particles: usize,
+    pub lights: usize,
+    pub colliders: usize,
+    pub scale: f32,
+    /// the 3-D render target, its layer copies and the depth buffer
+    pub buf_bytes: usize,
+}
+
+pub fn counts() -> Counts {
+    let s = st();
+    let (mut mesh_tris, mut mesh_bytes) = (0usize, 0usize);
+    for m in &s.meshes {
+        for g in &m.groups {
+            mesh_tris += g.idx.len();
+            mesh_bytes += g.pos.len() * 12 + g.uv.len() * 8 + g.nrm.len() * 12 + g.idx.len() * 12;
+        }
+    }
+    for c in &s.cmeshes {
+        mesh_tris += c.col.len();
+        mesh_bytes += c.pos.len() * 12 + c.col.len() * 3;
+    }
+    Counts {
+        meshes: s.meshes.len() + s.cmeshes.len(),
+        mesh_tris,
+        mesh_bytes,
+        textures: s.texs.len(),
+        tex_bytes: s.texs.iter().map(|t| t.px.len() * 4).sum(),
+        particles: s.parts.len(),
+        max_particles: s.max_parts,
+        lights: s.lights.len(),
+        colliders: s.colls.len(),
+        scale: s.scale,
+        buf_bytes: (s.zbuf.len() + s.rbuf.len() + s.rback.len() + s.scratch.len()) * 4,
+    }
 }
 
 /// " 3d x0.5" while rendering below the window's resolution, "" otherwise.
@@ -1569,6 +1649,129 @@ fn apply_ramp(buf: &mut [u32], lut: &[u16; 256]) {
         let b2 = ((b * s) >> 8).min(255);
         *p = (r2 << 16) | (g2 << 8) | b2;
     }
+}
+
+/// `apply_ramp` over the worker cores (a full 1080p frame is ~5 ms on one core):
+/// each job tones its own slice of pixels, so the picture is identical.
+fn apply_ramp_par(buf: &mut [u32], lut: &[u16; 256]) {
+    let n = buf.len();
+    let (chunks, per) = crate::par::row_chunks(n, 32 * 1024);
+    if chunks <= 1 {
+        apply_ramp(buf, lut);
+        return;
+    }
+    let bp = crate::par::Shared(buf.as_mut_ptr());
+    crate::par::for_each(chunks, &|c: usize| {
+        let (a, b) = (c * per, ((c + 1) * per).min(n));
+        if a < b {
+            let part = unsafe { core::slice::from_raw_parts_mut(bp.get().add(a), b - a) };
+            apply_ramp(part, lut);
+        }
+    });
+}
+
+/// `draw_outlines` over the worker cores, with the same picture as the one-core
+/// pass: first every pixel's edge test (depth only) into a mask, in row bands;
+/// then each band inks its OWN output rows, visiting the stamping pixels in the
+/// one-core order (source row, then column, ascending), so every pixel is
+/// blended by the same stamps in the same order.
+#[allow(clippy::too_many_arguments)]
+fn draw_outlines_par(buf: &mut [u32], zb: &[f32], w: usize, h: usize, thick: f32, color: u32, thresh: f32) {
+    if w < 3 || h < 3 || zb.len() < w * h || buf.len() < w * h {
+        return;
+    }
+    let (chunks, per) = crate::par::row_chunks(h, 16);
+    if chunks <= 1 {
+        draw_outlines(buf, zb, w, h, thick, color, thresh);
+        return;
+    }
+    let t = thick.clamp(0.5, 6.0);
+    let ti = ceil(t) as i32;
+    let t2 = t * t;
+    let kw = (2 * ti + 1) as usize;
+    let mut cov = [0u8; 13 * 13];
+    for dy in -ti..=ti {
+        for dx in -ti..=ti {
+            let d2 = (dx * dx + dy * dy) as f32;
+            if d2 <= t2 {
+                let c = (sqrt(t2 - d2) / if t > 1.0 { t } else { 1.0 }).clamp(0.0, 1.0);
+                cov[((dy + ti) as usize) * kw + (dx + ti) as usize] = (c * 255.0) as u8;
+            }
+        }
+    }
+    // the edge mask, kept between frames (allocated here, never in a job)
+    static mut EDGE: Vec<u8> = Vec::new();
+    let edge = unsafe { &mut *(&raw mut EDGE) };
+    if edge.len() < w * h {
+        edge.resize(w * h, 0);
+    }
+    let ep = crate::par::Shared(edge.as_mut_ptr());
+    let zp = crate::par::Shared(zb.as_ptr() as *mut f32);
+    crate::par::for_each(chunks, &|c: usize| {
+        let zb = unsafe { core::slice::from_raw_parts(zp.get() as *const f32, w * h) };
+        for y in c * per..((c + 1) * per).min(h) {
+            let row = unsafe { core::slice::from_raw_parts_mut(ep.get().add(y * w), w) };
+            row.fill(0);
+            if y == 0 || y == h - 1 {
+                continue;
+            }
+            for x in 1..w - 1 {
+                let idx = y * w + x;
+                let iw = zb[idx];
+                if iw <= 0.0 {
+                    continue;
+                }
+                let inv = 1.0 / iw;
+                let k = inv * inv;
+                let d = |j: usize| (zb[j] - iw).abs() * k;
+                let dmax = d(idx - w).max(d(idx + w)).max(d(idx - 1)).max(d(idx + 1));
+                if !(dmax < thresh) {
+                    row[x] = 1;
+                }
+            }
+        }
+    });
+    let (ir, ig, ib) = ((color >> 16) & 255, (color >> 8) & 255, color & 255);
+    let bp = crate::par::Shared(buf.as_mut_ptr());
+    let cov = &cov;
+    crate::par::for_each(chunks, &|c: usize| {
+        let edge = unsafe { core::slice::from_raw_parts(ep.get() as *const u8, w * h) };
+        for oy in c * per..((c + 1) * per).min(h) {
+            let out = unsafe { core::slice::from_raw_parts_mut(bp.get().add(oy * w), w) };
+            // source rows oy - ti ..= oy + ti, ascending (dy = oy - sy)
+            for sy in (oy as i32 - ti).max(1)..=(oy as i32 + ti).min(h as i32 - 2) {
+                let dy = oy as i32 - sy;
+                let krow = &cov[((dy + ti) as usize) * kw..((dy + ti) as usize) * kw + kw];
+                let srow = &edge[sy as usize * w..sy as usize * w + w];
+                for sx in 1..w - 1 {
+                    if srow[sx] == 0 {
+                        continue;
+                    }
+                    for dx in -ti..=ti {
+                        let cv = krow[(dx + ti) as usize] as u32;
+                        if cv == 0 {
+                            continue;
+                        }
+                        let nx = sx as i32 + dx;
+                        if nx < 0 || nx >= w as i32 {
+                            continue;
+                        }
+                        let px = &mut out[nx as usize];
+                        if cv >= 255 {
+                            *px = color;
+                        } else {
+                            let dst = *px;
+                            let (dr, dg, db) = ((dst >> 16) & 255, (dst >> 8) & 255, dst & 255);
+                            let r = (ir * cv + dr * (255 - cv)) / 255;
+                            let g = (ig * cv + dg * (255 - cv)) / 255;
+                            let b = (ib * cv + db * (255 - cv)) / 255;
+                            *px = (r << 16) | (g << 8) | b;
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// Ink where the depth buffer (1/w) jumps: silhouettes and creases. `thresh` is in
@@ -1791,6 +1994,50 @@ impl State {
     }
 
     /// The view's centre and focal length in render-target pixels.
+    /// Can a ball (world centre `c`, radius `r`) reach the screen? True only when it surely cannot:
+    /// wholly behind the near plane, or wholly outside the screen's view cone AND outside the cone
+    /// the hyper lens bends (`Cam::warp` leaves a point alone when q >= 1.8 or eye < 1), so no warp
+    /// can pull any of it into view. Lets a draw skip a whole model before skinning / transforming.
+    fn ball_offscreen(&self, c: V3, r: f32) -> bool {
+        let cam = &self.cam;
+        let (vx, vy, vz) = (c[0] - cam.t[0], c[1] - cam.t[1], c[2] - cam.t[2]);
+        let qx = vx * cam.cry - vz * cam.sry;
+        let qz1 = vx * cam.sry + vz * cam.cry;
+        let qy = vy * cam.crx - qz1 * cam.srx;
+        let qz = vy * cam.srx + qz1 * cam.crx;
+        let eye = qz + cam.zdist;
+        if !(eye.is_finite() && r.is_finite() && qx.is_finite() && qy.is_finite()) {
+            return false;
+        }
+        let r = r.max(0.0);
+        // all of it nearer than the near plane (eye 0.05; the warp leaves eye < 1 alone)
+        if eye + r < 0.05 {
+            return true;
+        }
+        let lat = sqrt(qx * qx + qy * qy) - r;
+        if lat <= 0.0 {
+            return false;
+        }
+        // the largest depth any of its points has gives the smallest lateral / depth ratio
+        let far = (eye + r).max(0.1);
+        // (&self: no window = no answer; the cached size tdims reads is refreshed by every draw)
+        if crate::lingapp::surface().is_none() || self.win_w == 0 {
+            return false;
+        }
+        let (tw, th) = self.tdims();
+        let (cx, cy, focal) = self.view();
+        let hx = cx.max(tw as f32 - cx).max(1.0);
+        let hy = cy.max(th as f32 - cy).max(1.0);
+        let tan_screen = sqrt(hx * hx + hy * hy) / focal.max(1.0);
+        if lat <= far * tan_screen * 1.05 {
+            return false;
+        }
+        if cam.hyp[0] > 0.0 && lat <= far * 1.8 * cam.tan_h.max(0.05) {
+            return false;
+        }
+        true
+    }
+
     fn view(&self) -> (f32, f32, f32) {
         let (tw, th) = self.tdims();
         let sc = if self.scale < 0.999 { self.scale } else { 1.0 };
@@ -1871,27 +2118,42 @@ impl State {
             return;
         }
         let step = ((ww << 16) / rw) as u32;
-        for b in y0 / 8..=(y1 - 1) / 8 {
-            if self.band_ok[b] {
-                continue;
-            }
+        let todo: Vec<usize> = (y0 / 8..=(y1 - 1) / 8).filter(|&b| !self.band_ok[b]).collect();
+        if todo.is_empty() {
+            return;
+        }
+        for &b in &todo {
             self.band_ok[b] = true;
+        }
+        // each band fills only its own 8 rows of both buffers: a whole-screen scene (every band at
+        // once) is shared over the cores instead of decimating the full window on one
+        let (rp, bp) = (crate::par::Shared(self.rbuf.as_mut_ptr()), crate::par::Shared(self.rback.as_mut_ptr()));
+        let len = rw * rh;
+        let todo = &todo[..];
+        let band = |i: usize| {
+            let b = todo[i];
+            let (rbuf, rback) = unsafe { (core::slice::from_raw_parts_mut(rp.get(), len), core::slice::from_raw_parts_mut(bp.get(), len)) };
             for y in b * 8..((b + 1) * 8).min(rh) {
                 let sy = (y * wh / rh).min(wh - 1);
                 let src = &win[sy * ww..sy * ww + ww];
-                {
-                    let row = &mut self.rbuf[y * rw..y * rw + rw];
-                    if rw == ww {
-                        row.copy_from_slice(src);
-                    } else {
-                        let mut fx = 0u32;
-                        for px in row.iter_mut() {
-                            *px = src[((fx >> 16) as usize).min(ww - 1)];
-                            fx += step;
-                        }
+                let row = &mut rbuf[y * rw..y * rw + rw];
+                if rw == ww {
+                    row.copy_from_slice(src);
+                } else {
+                    let mut fx = 0u32;
+                    for px in row.iter_mut() {
+                        *px = src[((fx >> 16) as usize).min(ww - 1)];
+                        fx += step;
                     }
                 }
-                self.rback[y * rw..y * rw + rw].copy_from_slice(&self.rbuf[y * rw..y * rw + rw]);
+                rback[y * rw..y * rw + rw].copy_from_slice(row);
+            }
+        };
+        if todo.len() >= 8 {
+            crate::par::for_each(todo.len(), &band);
+        } else {
+            for i in 0..todo.len() {
+                band(i);
             }
         }
         crate::prof::add(crate::prof::LAYER, crate::arch::timer::now_us().saturating_sub(t0));
@@ -1907,16 +2169,35 @@ impl State {
             return;
         }
         let rw = self.rw;
-        for y in y0..y1.min(self.rh) {
-            if !self.band_ok.get(y / 8).copied().unwrap_or(false) {
-                continue;
+        // rows over the cores: each job compares and marks only its own rows
+        let (ys, ye) = (y0, y1.min(self.rh));
+        let rows = ye.saturating_sub(ys);
+        let (chunks, per) = crate::par::row_chunks(rows, 16);
+        let mp = crate::par::Shared(self.rmask.as_mut_ptr());
+        let ap = crate::par::Shared(self.rbuf.as_ptr() as *mut u32);
+        let bp = crate::par::Shared(self.rback.as_ptr() as *mut u32);
+        let ok = &self.band_ok;
+        let xe = x1.min(rw);
+        crate::par::for_each(chunks, &|c: usize| {
+            for y in ys + c * per..(ys + (c + 1) * per).min(ye) {
+                if !ok.get(y / 8).copied().unwrap_or(false) {
+                    continue;
+                }
+                let o = y * rw + x0;
+                let n = xe.saturating_sub(x0);
+                let (m, a, b) = unsafe {
+                    (
+                        core::slice::from_raw_parts_mut(mp.get().add(o), n),
+                        core::slice::from_raw_parts(ap.get().add(o) as *const u32, n),
+                        core::slice::from_raw_parts(bp.get().add(o) as *const u32, n),
+                    )
+                };
+                for ((m, a), b) in m.iter_mut().zip(a).zip(b) {
+                    let d = (a != b) as u8;
+                    *m = if keep { *m | d } else { d };
+                }
             }
-            let r = y * rw + x0..y * rw + x1.min(rw);
-            for ((m, a), b) in self.rmask[r.clone()].iter_mut().zip(&self.rbuf[r.clone()]).zip(&self.rback[r]) {
-                let d = (a != b) as u8;
-                *m = if keep { *m | d } else { d };
-            }
-        }
+        });
     }
 
     /// End a layered frame: the pixels 3-D drew (inside `clip`, window pixels [x, y, w, h], when given) go
@@ -1953,7 +2234,15 @@ impl State {
                     win[y * ww + x] = v;
                 }
             };
-            for sy in (cy0 / 2).max(dy0)..((cy1 + 1) / 2).min(rh).min(dy1) {
+            // source rows over the cores: row sy writes window rows 2sy and 2sy+1 only
+            let (sy0, sy1) = ((cy0 / 2).max(dy0), ((cy1 + 1) / 2).min(rh).min(dy1));
+            let rows = sy1.saturating_sub(sy0);
+            let (chunks, per) = crate::par::row_chunks(rows, 8);
+            let wp = crate::par::Shared(win.as_mut_ptr());
+            let wlen = win.len();
+            crate::par::for_each(chunks, &|c: usize| {
+            let win = unsafe { core::slice::from_raw_parts_mut(wp.get(), wlen) };
+            for sy in sy0 + c * per..(sy0 + (c + 1) * per).min(sy1) {
                 let s = &src[sy * rw..sy * rw + rw];
                 // never blend with a row this frame did not prepare (it holds stale pixels)
                 let ny = if sy + 1 < rh && ok.get((sy + 1) / 8).copied().unwrap_or(false) { sy + 1 } else { sy };
@@ -1977,6 +2266,7 @@ impl State {
                     put(win, x1, y1, avg2(ab, avg2(c, d)));
                 }
             }
+            });
         } else {
             let step = ((rw << 16) / ww) as u32;
             for y in cy0..cy1 {
@@ -2029,23 +2319,32 @@ impl State {
                 // layered: tone only what 3-D drew, never the backdrop (the HUD / text under it)
                 let [x0, y0, x1, y1] = self.dirty;
                 if x0 < x1 && y0 < y1 {
-                    for y in y0..y1.min(h) {
-                        for x in x0..x1.min(w) {
-                            let i = y * w + x;
-                            if self.rmask[i] != 0 {
-                                apply_ramp(core::slice::from_mut(&mut buf[i]), &self.ramp_lut);
+                    // rows over the cores (each job tones its own rows)
+                    let (y1, x1) = (y1.min(h), x1.min(w));
+                    let rows = y1.saturating_sub(y0);
+                    let (chunks, per) = crate::par::row_chunks(rows, 16);
+                    let bp = crate::par::Shared(buf.as_mut_ptr());
+                    let mp = crate::par::Shared(self.rmask.as_ptr() as *mut u8);
+                    let lut = &self.ramp_lut;
+                    crate::par::for_each(chunks, &|c: usize| {
+                        for y in y0 + c * per..(y0 + (c + 1) * per).min(y1) {
+                            for x in x0..x1 {
+                                let i = y * w + x;
+                                if unsafe { *mp.get().add(i) } != 0 {
+                                    apply_ramp(unsafe { core::slice::from_raw_parts_mut(bp.get().add(i), 1) }, lut);
+                                }
                             }
                         }
-                    }
+                    });
                 }
             } else {
-                apply_ramp(buf, &self.ramp_lut);
+                apply_ramp_par(buf, &self.ramp_lut);
             }
         }
         if self.toon_px > 0.0 && self.zw == w && self.zh == h {
             // the ink is specified in window pixels: thinner on a scaled target
             let px = if self.scale < 0.999 { self.toon_px * self.scale } else { self.toon_px };
-            draw_outlines(buf, &self.zbuf, w, h, px, self.toon_color, self.toon_thresh);
+            draw_outlines_par(buf, &self.zbuf, w, h, px, self.toon_color, self.toon_thresh);
             if self.frame_open {
                 // the ink reaches a little past the shapes
                 let m = libm::ceilf(px) as usize + 2;
@@ -2175,7 +2474,9 @@ impl State {
         let area = core::mem::replace(&mut self.batch_area, 0.0);
         let (zp, zlen) = (self.zbuf.as_mut_ptr(), self.zbuf.len());
         let zok = zlen >= bw * bh;
-        {
+        // a GPU rasterizer, once there is one (GPU_RASTER), gets the batch first
+        let gpu_done = zok && unsafe { GPU_RASTER }.map(|f| f(ptr as *mut u32, bw, bh, zp, &list)).unwrap_or(false);
+        if !gpu_done {
             let State { texs, glow, soft, solid, lights, fog_color, fog_start, fog_end, cam, .. } = &*self;
             let buf = crate::par::Shared(ptr as *mut u32);
             let zb = crate::par::Shared(zp);
@@ -2228,6 +2529,11 @@ impl State {
         let dt = crate::arch::timer::now_us().saturating_sub(t0);
         self.raster_us += dt;
         crate::prof::add(crate::prof::RASTER, dt);
+        // a heavy scene flushes several big batches inside one call: keep the speaker fed between them
+        #[cfg(target_arch = "x86_64")]
+        if !crate::coro::in_coro() {
+            crate::drivers::mixer::pump_from_gc();
+        }
     }
 
     /// The pen's cull for a draw that does not choose its own: modes 1 / 2 apply, 0 and 3 (auto) do not.
@@ -2339,13 +2645,22 @@ impl State {
             self.make_mask(false);
         }
         crate::prof::add(crate::prof::LAYER, crate::arch::timer::now_us().saturating_sub(tm));
+        let had_post = self.post_done;
         self.post();
+        let ran_post = !had_post && self.post_done;
         let t0 = crate::arch::timer::now_us();
         if self.frame_open {
             // the ink outline also lands on pixels just outside the shapes: take them in
             self.make_mask(true);
         }
         self.close_frame(clip);
+        // `flush_post`: the frame's world is on the window now -- FXAA and the colour grade
+        // (g3d_post.rs) run here, before the HUD; otherwise they run when the frame is presented
+        let _ = ran_post;
+        if unsafe { POST_FLUSH_CALL && !POST_RAN_FRAME } {
+            window_post(clip);
+            unsafe { POST_RAN_FRAME = true };
+        }
         let dt = crate::arch::timer::now_us().saturating_sub(t0);
         self.raster_us += dt;
         crate::prof::add(crate::prof::LAYER, dt);
@@ -2614,8 +2929,15 @@ impl State {
         let tint3 = col3(tint);
         let mesh = core::mem::replace(&mut self.meshes[mi as usize], Mesh { groups: Vec::new() });
         let mut count = 0;
+        // the rotation may carry a scale: the ball grows by its longest column
+        let mcol = |k: usize| sqrt(m[k] * m[k] + m[k + 3] * m[k + 3] + m[k + 6] * m[k + 6]);
+        let mscale = mcol(0).max(mcol(1)).max(mcol(2)) * sc.abs();
         for (gidx, g) in mesh.groups.iter().enumerate() {
             if gi >= 0.0 && gidx != gi as usize {
+                continue;
+            }
+            // a group that cannot reach the screen costs one test, not a transform per triangle
+            if hole[2] <= 0.0 && self.ball_offscreen(xf(&m, g.ball.0, sc, o), g.ball.1 * mscale * 1.01 + 0.01) {
                 continue;
             }
             for t in &g.idx {
@@ -3099,6 +3421,11 @@ pub fn end_frame() {
             s.slow_frames = 0;
             s.fast_frames = 0;
         }
+        // no flush_post this frame: FXAA + grade over the whole presented frame, as the host's present
+        if s.drew_3d && unsafe { !POST_RAN_FRAME } {
+            window_post(None);
+        }
+        unsafe { POST_RAN_FRAME = false };
         s.post_done = false;
         // the host clears depth at every present: a model that holds still
         // must not fail the strict test against its own last frame
@@ -3128,9 +3455,100 @@ fn tex_arg(s: &State, id: f64, soft: bool) -> Option<TexId> {
 }
 
 include!("g3d_host.rs");
+// FXAA, the colour-grading LUT (+ hue cycle) and depth of field, as the PC engine's post chain
+include!("g3d_post.rs");
 
 /// The 3-D builtins; `None` when `name` is not one of them.
 pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
+    let r = dispatch_g3d(name, args);
+    if r.is_some() {
+        // whatever that call loaded belongs to the app that called it
+        let s = st();
+        let who = crate::appres::owner();
+        let lens = [s.texs.len(), s.meshes.len(), s.cmeshes.len(), s.colls.len(), gltf::models().len()];
+        for (o, n) in s.own.iter_mut().zip(lens) {
+            if o.len() != n {
+                o.sync(n, who);
+            }
+        }
+    }
+    r
+}
+
+/// App `uid` ended (appres.rs): its textures, meshes, colliders and glTF
+/// models are emptied in place (their ids stay valid and draw nothing), the
+/// particles and the frame's leftovers go, and the render buffers are let go
+/// (the next 3-D frame allocates them again at its size).
+pub fn app_ended(uid: u32, f: &mut crate::appres::Freed) {
+    let g = unsafe { &mut *(&raw mut G) };
+    let Some(s) = g.as_mut() else { return };
+    unsafe { PENDING = false };
+    s.batch = Vec::new();
+    s.batch_area = 0.0;
+    s.deferred = Vec::new();
+    f.particles += s.parts.len() as u32;
+    s.parts = Vec::new();
+    s.tgrids = Vec::new();
+    let mut bytes = 0u64;
+    let tex_gone = s.own[0].take(uid);
+    for &i in &tex_gone {
+        if let Some(t) = s.texs.get_mut(i) {
+            bytes += (t.px.capacity() * 4) as u64;
+            *t = Tex::new(1, vec![0]);
+            f.g3d += 1;
+        }
+    }
+    for i in s.own[1].take(uid) {
+        if let Some(m) = s.meshes.get_mut(i) {
+            *m = Mesh { groups: Vec::new() };
+            f.g3d += 1;
+        }
+    }
+    for i in s.own[2].take(uid) {
+        if let Some(m) = s.cmeshes.get_mut(i) {
+            bytes += (m.pos.capacity() * 12 + m.col.capacity() * 3) as u64;
+            *m = CMesh { pos: Vec::new(), col: Vec::new() };
+            f.g3d += 1;
+        }
+    }
+    for i in s.own[3].take(uid) {
+        if let Some(c) = s.colls.get_mut(i) {
+            *c = Coll::build(Vec::new(), Vec::new(), 1.0);
+            f.g3d += 1;
+        }
+    }
+    let model_gone = s.own[4].take(uid);
+    for &i in &model_gone {
+        if let Some(m) = gltf::models().get_mut(i) {
+            *m = gltf::Model::empty();
+            f.g3d += 1;
+        }
+    }
+    // glTF textures built on first draw: the model's or the texture's owner went
+    s.gltex.retain(|&(mi, _), ti| model_gone.binary_search(&mi).is_err() && tex_gone.binary_search(&(*ti as usize)).is_err());
+    // the frame buffers: tens of MiB at 1080p, rebuilt on the next 3-D frame
+    for v in [&mut s.rbuf, &mut s.rback] {
+        bytes += (v.capacity() * 4) as u64;
+        *v = Vec::new();
+    }
+    bytes += (s.zbuf.capacity() * 4 + s.rmask.capacity()) as u64;
+    s.zbuf = Vec::new();
+    s.rmask = Vec::new();
+    s.band_ok = Vec::new();
+    s.scratch = Vec::new();
+    s.zw = 0;
+    s.zh = 0;
+    s.rw = 0;
+    s.rh = 0;
+    s.frame_open = false;
+    s.drew_3d = false;
+    f.bytes += bytes;
+}
+
+fn dispatch_g3d(name: &[u8], args: &[u64]) -> Option<u64> {
+    if let Some(v) = post_dispatch(st(), name, args) {
+        return Some(v);
+    }
     if let Some(v) = dispatch_host(st(), name, args) {
         return Some(v);
     }
@@ -3296,7 +3714,7 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
             UNIT
         },
         // post-processing the kernel does not do (yet): accepted, no effect
-        b"set_bloom" | b"set_fxaa" | b"set_ssao" | b"set_frame_blur" | b"screen_distort" | b"set_depth_blur" | b"set_antialias" | b"tm_ripple" | b"tm_ripple_use" | b"tm_ripple_clear" | b"tm_voice" | b"font_text_3d" | b"set_normal_override" | b"set_flat_shade" => UNIT,
+        b"set_bloom" | b"set_fxaa" | b"set_ssao" | b"set_frame_blur" | b"set_depth_blur" | b"set_antialias" | b"tm_ripple" | b"tm_ripple_use" | b"tm_ripple_clear" | b"tm_voice" | b"font_text_3d" | b"set_normal_override" | b"set_flat_shade" => UNIT,
 
         // ── textures and meshes ──
         b"tm_tex_load" => {
@@ -3485,7 +3903,11 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
                 let bias = f(args, 13, 0.0);
                 let at = |a: f32, b: f32| [c[0] + u[0] * a + v[0] * b, c[1] + u[1] * a + v[1] * b, c[2] + u[2] * a + v[2] * b];
                 let q = [at(-1.0, -1.0), at(1.0, -1.0), at(1.0, 1.0), at(-1.0, 1.0)];
-                let t = [[0.0, 0.0], [0.999, 0.0], [0.999, 0.999], [0.0, 0.999]];
+                // optional uv rect (u0, v0, repeat u, repeat v), as on the host (runtime/game3d.rs):
+                // LingRPG's field sprites pick one frame of a sprite sheet this way
+                let (u0, v0) = (f(args, 14, 0.0), f(args, 15, 0.0));
+                let (us, vs) = (f(args, 16, 0.999), f(args, 17, 0.999));
+                let t = [[u0, v0], [u0 + us, v0], [u0 + us, v0 + vs], [u0, v0 + vs]];
                 let p = Params { tex, alpha, blend, zwrite: false, ztest: s.depth_test, lit: false, amb: 0.0, fog: s.fog_end > 0.0, hole: [0.0; 4], sprite: false };
                 s.push_tri([q[0], q[1], q[2]], [t[0], t[1], t[2]], [tint; 3], p, 0, bias);
                 s.push_tri([q[0], q[2], q[3]], [t[0], t[2], t[3]], [tint; 3], p, 0, bias);

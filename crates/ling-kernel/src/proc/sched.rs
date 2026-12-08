@@ -14,7 +14,7 @@
 //! spawned task.
 use core::arch::global_asm;
 
-pub const MAX_TASKS: usize = 4;
+pub const MAX_TASKS: usize = 6;
 /// 2MiB per spawned task. Post-quantum crypto on RustCrypto's `ml-dsa` is a
 /// heavy stack user: Messenger's `messenger_task` (via `ling-messenger`) runs
 /// ML-DSA-87 keygen at first beacon and then, on a real chat handshake, an
@@ -68,6 +68,15 @@ static mut TASK_ENTRY: [u64; MAX_TASKS] = [0; MAX_TASKS];
 /// running on the bootloader's stack — see `init_main_task`).
 static mut STACK_GUARD: [u64; MAX_TASKS] = [0; MAX_TASKS];
 static mut CURRENT: usize = 0;
+/// What each spawned task is, for the stall recorder ("" = unnamed).
+static mut TASK_NAME: [&str; MAX_TASKS] = [""; MAX_TASKS];
+
+/// Name the task in `slot` (what `spawn` returned) for `hitches`.
+pub fn set_name(slot: u64, name: &'static str) {
+    if (slot as usize) < MAX_TASKS {
+        unsafe { TASK_NAME[slot as usize] = name };
+    }
+}
 static mut STARTED: bool = false;
 
 extern "C" {
@@ -273,6 +282,17 @@ pub fn yield_now() {
         TASKS[next].state = TaskState::Running;
         CURRENT = next;
         crate::kstats::switched();
+        // the stall recorder: how long the task handing over had the CPU
+        {
+            static mut TURN_US: u64 = 0;
+            let now = crate::arch::timer::now_us();
+            if prev != 0 {
+                let label = [b'0' + prev as u8];
+                let name = TASK_NAME[prev];
+                crate::hitch::span_parts(&[b"background task #", &label, b" ", name.as_bytes()], now.saturating_sub(TURN_US));
+            }
+            TURN_US = now;
+        }
 
         let save_ptr = &raw mut TASKS[prev].sp;
         let new_sp = TASKS[next].sp;

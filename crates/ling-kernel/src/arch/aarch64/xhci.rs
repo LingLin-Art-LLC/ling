@@ -451,6 +451,8 @@ struct Hid {
     prev: [u8; 8],
     /// Where a gamepad's sticks and buttons sit in its report.
     pad: crate::drivers::hidpad::Layout,
+    /// The gamepad's handle in drivers::gamepad (u32::MAX: not a pad).
+    pad_h: u32,
     /// Set by a transfer error: the controller halted the endpoint and it
     /// must be reset (done by [`poll`], outside the event loop).
     halted: bool,
@@ -500,6 +502,27 @@ struct Msd {
     data: u64,
 }
 
+/// A FIDO security key (YubiKey, SoloKey, Titan...): a HID interface whose
+/// report descriptor uses usage page 0xF1D0, with an interrupt IN and an
+/// interrupt OUT endpoint carrying 64-byte CTAPHID reports (fs/seckey.rs).
+#[derive(Clone, Copy)]
+struct Fido {
+    slot: u8,
+    di: usize,
+    ep_in: BulkEp,
+    ep_out: BulkEp,
+    /// DMA page: bytes 0..64 the report going out, 2048..2112 the one coming in.
+    data: u64,
+    /// An IN request is queued and has not completed yet.
+    in_pending: bool,
+    /// Its completion status, when it arrived while nobody was waiting.
+    in_done: Option<u32>,
+}
+
+/// Bumped whenever a security key arrives or leaves (fs/seckey.rs reopens
+/// its CTAPHID channel when this changes).
+static mut FIDO_GEN: u32 = 0;
+
 struct Ctl {
     x: Xhci,
     name: &'static [u8],
@@ -512,6 +535,8 @@ struct Ctl {
     /// time (back-off after a failure or a watchdog re-enumeration).
     port_retry: [u64; 32],
     msd: Option<Msd>,
+    /// A FIDO security key (one per controller), see fs/seckey.rs.
+    fido: Option<Fido>,
 }
 
 static mut CTLS: [Option<Ctl>; 2] = [None, None];
@@ -595,6 +620,16 @@ impl Ctl {
     /// A transfer completed on one of our polled endpoints: decode the report
     /// and re-arm, or note that the controller halted the endpoint.
     fn on_transfer(&mut self, slot: u8, dci: u32, status: u32) {
+        if let Some(f) = self.fido.as_mut() {
+            if f.slot == slot && dci == f.ep_in.dci {
+                f.in_done = Some(status);
+                f.in_pending = false;
+                return;
+            }
+            if f.slot == slot && dci == f.ep_out.dci {
+                return;
+            }
+        }
         let Some(i) = self.hids.iter().position(|h| h.is_some_and(|h| h.slot == slot && h.dci == dci)) else {
             return;
         };
@@ -623,8 +658,7 @@ impl Ctl {
                     for (k, b) in rep.iter_mut().enumerate().take(got) {
                         *b = unsafe { core::ptr::read_volatile((buf + k as u64) as *const u8) };
                     }
-                    let st = unsafe { &mut *(&raw mut PAD) };
-                    crate::drivers::hidpad::decode(&h.pad, &rep[..got], st);
+                    crate::drivers::gamepad::report(h.pad_h, &rep[..got]);
                 },
             }
             h.prev = cur;
@@ -757,6 +791,16 @@ impl Ctl {
     /// Forget device `di`: drop its endpoints, disable its slot, free its pages.
     fn remove_dev(&mut self, di: usize) {
         let Some(d) = self.devs[di] else { return };
+        if let Some(f) = self.fido {
+            if f.slot == d.slot {
+                free_page(f.ep_in.ring);
+                free_page(f.ep_out.ring);
+                free_page(f.data);
+                self.fido = None;
+                unsafe { FIDO_GEN = FIDO_GEN.wrapping_add(1) };
+                out(b"  security key removed\n");
+            }
+        }
         if let Some(m) = self.msd {
             if m.slot == d.slot {
                 free_page(m.ep_in.ring);
@@ -773,7 +817,7 @@ impl Ctl {
                         unsafe { HELD = [0; 8] };
                     }
                     if hh.kind == HidKind::Pad {
-                        unsafe { PAD = crate::drivers::hidpad::PadState::default() };
+                        crate::drivers::gamepad::detach(hh.pad_h);
                     }
                     free_page(hh.ring);
                     free_page(hh.rbuf);
@@ -974,6 +1018,9 @@ fn reinit_controller(idx: usize) {
         }
     }
     for h in ctl.hids.iter().flatten() {
+        if h.kind == HidKind::Pad {
+            crate::drivers::gamepad::detach(h.pad_h);
+        }
         free_page(h.ring);
         free_page(h.rbuf);
     }
@@ -1024,7 +1071,7 @@ pub fn enumerate(cap_base: usize, name: &'static [u8]) {
         out(b"  no controller slot free\n");
         return;
     };
-    *slot = Some(Ctl { x, name, devs: [None; MAX_DEVS], hids: [None; MAX_HID], port_pending: 0, last_scan_ms: now_ms(), port_retry: [0; 32], msd: None });
+    *slot = Some(Ctl { x, name, devs: [None; MAX_DEVS], hids: [None; MAX_HID], port_pending: 0, last_scan_ms: now_ms(), port_retry: [0; 32], msd: None, fido: None });
     let ctl = slot.as_mut().unwrap();
     // Power every port so later connects raise events even on empty ports.
     for p in 1..=ctl.x.max_ports {
@@ -1135,6 +1182,8 @@ fn enumerate_device(ctl: &mut Ctl, port: u32, psc: u32) {
     }
     hex(b"    idVendor=", (rd(8) | (rd(9) << 8)) as u64, 4);
     hex(b"    idProduct=", (rd(10) | (rd(11) << 8)) as u64, 4);
+    // gamepads are told apart by them (drivers::hidpad::identify: Sony / Nintendo layouts)
+    let pad_ids = ((rd(8) | (rd(9) << 8)) as u16, (rd(10) | (rd(11) << 8)) as u16);
 
     // --- GET_DESCRIPTOR(config): 9-byte header, then the full thing ---------
     if ctl.control(di, 0x80, 6, 0x0200, 0, dma(buf), 9).is_none() {
@@ -1155,6 +1204,10 @@ fn enumerate_device(ctl: &mut Ctl, port: u32, psc: u32) {
     let mut cur_report_len = 0u32;
     // Bulk-only mass storage (class 8, SCSI transparent, protocol 0x50).
     let (mut msd_iface, mut in_msd) = (0u32, false);
+    let (mut c_hid0, mut c_iface, mut c_rlen) = (false, 0u32, 0u32);
+    let (mut c_in, mut c_out): (Option<(u32, u32, u32)>, Option<(u32, u32)>) = (None, None);
+    let (mut fido_in, mut fido_out): (Option<(u32, u32, u32)>, Option<(u32, u32)>) = (None, None);
+    let (mut fido_iface, mut fido_rlen) = (0u32, 0u32);
     let (mut msd_in, mut msd_out): (Option<(u32, u32)>, Option<(u32, u32)>) = (None, None);
     let mut off = 0usize;
     while off + 2 <= total {
@@ -1163,15 +1216,36 @@ fn enumerate_device(ctl: &mut Ctl, port: u32, psc: u32) {
         if blen == 0 {
             break;
         }
+        // FIDO candidates: a HID interface (protocol 0) with both an
+        // interrupt IN and an interrupt OUT endpoint.
+        if btype == 4 {
+            c_hid0 = rd(off + 5) == 3 && rd(off + 7) == 0;
+            c_iface = rd(off + 2);
+            (c_in, c_out, c_rlen) = (None, None, 0);
+        } else if btype == 0x21 && c_hid0 && blen >= 9 && rd(off + 6) == 0x22 {
+            c_rlen = rd(off + 7) | (rd(off + 8) << 8);
+        } else if btype == 5 && c_hid0 && fido_in.is_none() && rd(off + 3) & 0x3 == 3 {
+            let addr = rd(off + 2);
+            let mps = rd(off + 4) | (rd(off + 5) << 8);
+            if addr & 0x80 != 0 {
+                c_in = Some((addr, mps, rd(off + 6)));
+            } else {
+                c_out = Some((addr, mps));
+            }
+            if let (Some(i), Some(o)) = (c_in, c_out) {
+                (fido_in, fido_out, fido_iface, fido_rlen) = (Some(i), Some(o), c_iface, c_rlen);
+            }
+        }
         if btype == 4 {
             // HID interfaces: boot keyboard / mouse (protocol 1 / 2), or any
             // other HID device (a gamepad, decided by its report descriptor
             // later); a wired Xbox 360 controller is vendor class FF/5D/01.
             let class = rd(off + 5);
             let is_hid = class == 3 && matches!(rd(off + 7), 0 | 1 | 2);
-            let is_xbox = class == 0xFF && rd(off + 6) == 0x5D && rd(off + 7) == 0x01;
+            let is_x360w = class == 0xFF && rd(off + 6) == 0x5D && rd(off + 7) == 0x81;
+            let is_xbox = (class == 0xFF && rd(off + 6) == 0x5D && rd(off + 7) == 0x01) || is_x360w;
             cur_iface = rd(off + 2);
-            cur_proto = if is_xbox { 0xFF } else { rd(off + 7) };
+            cur_proto = if is_x360w { 0xFD } else if is_xbox { 0xFF } else { rd(off + 7) };
             cur_taken = !(is_hid || is_xbox);
             cur_report_len = 0;
             in_msd = rd(off + 5) == 8 && rd(off + 6) == 6 && rd(off + 7) == 0x50;
@@ -1204,6 +1278,34 @@ fn enumerate_device(ctl: &mut Ctl, port: u32, psc: u32) {
         }
         off += blen;
     }
+    // A FIDO security key? Its report descriptor uses usage page 0xF1D0
+    // (short item 06 D0 F1). Read into a page of its own: `buf` still holds
+    // the configuration descriptor.
+    if let (Some(fi), Some(fo)) = (fido_in, fido_out) {
+        let mut is_fido = false;
+        if ctl.fido.is_none() && ctl.control(di, 0x00, 9, cfg_val as u16, 0, 0, 0).is_some() {
+            if let Some(tmp) = alloc_page() {
+                let rl = fido_rlen.clamp(3, 1024) as u16;
+                if ctl.control(di, 0x81, 6, 0x2200, fido_iface as u16, dma(tmp), rl).is_some() {
+                    let b = |k: usize| unsafe { core::ptr::read_volatile((tmp + k as u64) as *const u8) };
+                    is_fido = (0..rl as usize - 2).any(|k| b(k) == 0x06 && b(k + 1) == 0xD0 && b(k + 2) == 0xF1);
+                }
+                free_page(tmp);
+            }
+        }
+        if is_fido {
+            for e in eps.iter_mut() {
+                if e.is_some_and(|e| e.addr == fi.0) {
+                    *e = None;
+                }
+            }
+            n = eps.iter().flatten().count();
+            configure_fido(ctl, di, (fi.0, fi.1, fi.2), fo);
+            if n == 0 {
+                return;
+            }
+        }
+    }
     if n == 0 {
         if let (Some(i), Some(o)) = (msd_in, msd_out) {
             if ctl.msd.is_some() {
@@ -1225,7 +1327,8 @@ fn enumerate_device(ctl: &mut Ctl, port: u32, psc: u32) {
 
     // --- Configure all the interrupt-IN endpoints in one command -----------
     let mut add_flags = 1u32;
-    let mut max_dci = 1u32;
+    // a security key configured on this slot keeps its context entries
+    let mut max_dci = ctl.fido.filter(|f| f.slot == slot).map(|f| f.ep_in.dci.max(f.ep_out.dci)).unwrap_or(1);
     let mut rings = [0u64; MAX_HID];
     for (i, e) in eps.iter().flatten().enumerate() {
         let dci = (e.addr & 0x0F) * 2 + 1;
@@ -1290,8 +1393,8 @@ fn enumerate_device(ctl: &mut Ctl, port: u32, psc: u32) {
         let kind = match e.proto {
             1 => HidKind::Kbd,
             2 => HidKind::Mouse,
-            0xFF => {
-                pad = crate::drivers::hidpad::Layout::XBOX360;
+            0xFF | 0xFD => {
+                pad = if e.proto == 0xFD { crate::drivers::hidpad::Layout::XBOX360_WIRELESS } else { crate::drivers::hidpad::Layout::XBOX360 };
                 HidKind::Pad
             },
             _ => {
@@ -1304,7 +1407,7 @@ fn enumerate_device(ctl: &mut Ctl, port: u32, psc: u32) {
                     for (k, b) in desc.iter_mut().enumerate() {
                         *b = unsafe { core::ptr::read_volatile((buf + k as u64) as *const u8) };
                     }
-                    lay = crate::drivers::hidpad::parse_descriptor(&desc);
+                    lay = crate::drivers::hidpad::identify(pad_ids.0, pad_ids.1, 3, 0, 0, &desc);
                 }
                 match lay {
                     Some(l) => {
@@ -1320,7 +1423,7 @@ fn enumerate_device(ctl: &mut Ctl, port: u32, psc: u32) {
         };
         let boot = if kind == HidKind::Pad {
             // Gamepads speak the report protocol; an Xbox 360 pad is not HID at all.
-            if e.proto != 0xFF {
+            if !matches!(e.proto, 0xFF | 0xFD) {
                 let _ = ctl.control(di, 0x21, 0x0A, 0, e.iface as u16, 0, 0); // SET_IDLE(0)
             }
             false
@@ -1336,11 +1439,9 @@ fn enumerate_device(ctl: &mut Ctl, port: u32, psc: u32) {
             HidKind::Kbd => b"  keyboard interface",
             HidKind::Mouse => b"  mouse interface",
             HidKind::Pad => {
-                if pad.xbox360 {
-                    b"  Xbox 360 controller"
-                } else {
-                    b"  gamepad interface"
-                }
+                out(b"  ");
+                out(pad.name().as_bytes());
+                b" interface"
             },
         });
         if kind == HidKind::Pad {
@@ -1370,21 +1471,21 @@ fn enumerate_device(ctl: &mut Ctl, port: u32, psc: u32) {
             mps,
             prev: [0; 8],
             pad,
+            pad_h: u32::MAX,
             halted: false,
             last_cc: 0,
             fails: 0,
             fill: 0,
             done: 0,
         };
-        hid_arm_all(&ctl.x, &mut h); // queue the interrupt transfers
-        ctl.hids[hi] = Some(h);
         if kind == HidKind::Pad {
-            unsafe {
-                PAD = crate::drivers::hidpad::PadState::default();
-                PAD.connected = true;
-                PAD.xbox = pad.xbox360;
+            match crate::drivers::gamepad::attach(pad, pad_ids.0, pad_ids.1) {
+                Some(ph) => h.pad_h = ph,
+                None => out(b"  (every gamepad slot is taken: this pad is ignored)\n"),
             }
         }
+        hid_arm_all(&ctl.x, &mut h); // queue the interrupt transfers
+        ctl.hids[hi] = Some(h);
         out(match kind {
             HidKind::Kbd => b"  -> USB KEYBOARD READY\n",
             HidKind::Mouse => b"  -> USB MOUSE READY\n",
@@ -1403,13 +1504,16 @@ static mut KQ_TAIL: usize = 0;
 
 /// Keys currently held (the last keyboard report): modifiers + 6 usages.
 static mut HELD: [u8; 8] = [0; 8];
-/// The gamepad (one at a time), as its last report left it.
-static mut PAD: crate::drivers::hidpad::PadState = crate::drivers::hidpad::PadState { connected: false, axes: [0.0; 8], buttons: 0, hat: -1, xbox: false };
-
-/// The gamepad's state after draining pending reports.
+/// Player 1's gamepad after draining pending reports (every pad: drivers::gamepad).
 pub fn pad_state() -> crate::drivers::hidpad::PadState {
     poll();
-    unsafe { *(&raw const PAD) }
+    crate::drivers::gamepad::state(0)
+}
+
+/// Deliver pending pad reports (the `pad_*` builtins call it once a frame). This driver sends the
+/// pads nothing (no interrupt OUT): no LEDs / rumble, and no Xbox One (GIP) pads on the Pi yet.
+pub fn pad_poll() {
+    poll();
 }
 /// Absolute pointer (in the framebuffer's safe-area coordinates), buttons,
 /// accumulated wheel clicks; `MOUSE_INIT` centres it on first use.
@@ -1658,6 +1762,10 @@ pub fn service() {
     poll();
 }
 
+/// x86 delivers USB input from inside long operations (see its `pump_input`);
+/// the Pi's frames stay on `service`.
+pub fn pump_input() {}
+
 /// Service every controller: deliver pending reports, recover halted
 /// endpoints, and handle port changes (plus a 1 s scan as a safety net for a
 /// missed event). Cheap when nothing happened.
@@ -1880,4 +1988,160 @@ pub fn reset_key_state() {
             }
         }
     }
+}
+
+/// A security key's two interrupt endpoints in one Configure Endpoint command
+/// (SET_CONFIGURATION already done); then fs/seckey.rs can talk CTAPHID.
+fn configure_fido(ctl: &mut Ctl, di: usize, ep_in: (u32, u32, u32), ep_out: (u32, u32)) {
+    let Some(d) = ctl.devs[di] else { return };
+    let (slot, port, speed, input_ctx) = (d.slot, d.port, d.speed, d.input_ctx);
+    let cs = ctl.x.ctx_size as u64;
+    let (Some(ring_in), Some(ring_out), Some(data)) = (alloc_page(), alloc_page(), alloc_page()) else {
+        out(b"  security key: out of DMA pages\n");
+        return;
+    };
+    let interval = ep_in.2;
+    let interval_field = if speed >= 3 {
+        interval.max(1).saturating_sub(1).min(15)
+    } else {
+        let (mut iv, mut bi) = (0u32, interval.max(1));
+        while bi > 1 {
+            bi >>= 1;
+            iv += 1;
+        }
+        (iv + 3).clamp(3, 15)
+    };
+    // keep every endpoint already configured on this slot in the context
+    let existing = unsafe { core::ptr::read_volatile(d.dev_ctx as *const u32) } >> 27;
+    let mut add_flags = 1u32;
+    let mut max_dci = existing.max(1);
+    for (addr, mps, ring, is_in) in [(ep_in.0, ep_in.1, ring_in, true), (ep_out.0, ep_out.1, ring_out, false)] {
+        let dci = (addr & 0x0F) * 2 + if is_in { 1 } else { 0 };
+        add_flags |= 1 << dci;
+        max_dci = max_dci.max(dci);
+        let mps = if mps == 0 { 64 } else { mps & 0x7FF };
+        let ep_type = if is_in { 7u32 } else { 3 }; // interrupt IN / interrupt OUT
+        let epc = input_ctx + (dci as u64 + 1) * cs;
+        unsafe {
+            core::ptr::write_volatile(epc as *mut u32, interval_field << 16);
+            core::ptr::write_volatile((epc + 4) as *mut u32, (mps << 16) | (ep_type << 3) | (3 << 1));
+            core::ptr::write_volatile((epc + 8) as *mut u64, dma(ring) | 1);
+            core::ptr::write_volatile((epc + 16) as *mut u32, (mps << 16) | mps);
+        }
+    }
+    unsafe {
+        core::ptr::write_volatile(input_ctx as *mut u32, 0);
+        core::ptr::write_volatile((input_ctx + 0x04) as *mut u32, add_flags);
+        let sctx = input_ctx + cs;
+        core::ptr::write_volatile(sctx as *mut u32, (max_dci << 27) | (speed << 20));
+        core::ptr::write_volatile((sctx + 4) as *mut u32, port << 16);
+    }
+    dsb();
+    let a = ctl.x.ring_command(dma(input_ctx), (TRB_CONFIGURE_ENDPOINT << 10) | ((slot as u32) << 24));
+    match ctl.wait(Want::Cmd(a), 40_000) {
+        Some((_, s, _)) if (s >> 24) & 0xFF == 1 => {},
+        other => {
+            out(b"  configure security key endpoints: ");
+            match other {
+                Some((_, s, _)) => report_cc((s >> 24) & 0xFF),
+                None => out(b"no event\n"),
+            }
+            free_page(ring_in);
+            free_page(ring_out);
+            free_page(data);
+            return;
+        },
+    }
+    let mk = |addr: u32, ring: u64, is_in: bool| BulkEp { dci: (addr & 0x0F) * 2 + if is_in { 1 } else { 0 }, ep_addr: addr, ring, enq: 0, cycle: 1 };
+    ctl.fido = Some(Fido { slot, di, ep_in: mk(ep_in.0, ring_in, true), ep_out: mk(ep_out.0, ring_out, false), data, in_pending: false, in_done: None });
+    unsafe { FIDO_GEN = FIDO_GEN.wrapping_add(1) };
+    out(b"  -> SECURITY KEY (FIDO / CTAPHID ready)\n");
+}
+
+fn with_fido<R>(f: impl FnOnce(&mut Ctl, &mut Fido) -> R) -> Option<R> {
+    let ctls = unsafe { &mut *(&raw mut CTLS) };
+    for ctl in ctls.iter_mut().flatten() {
+        if let Some(mut k) = ctl.fido.take() {
+            let r = f(ctl, &mut k);
+            ctl.fido = Some(k);
+            return Some(r);
+        }
+    }
+    None
+}
+
+/// Is a FIDO security key plugged in?
+pub fn fido_present() -> bool {
+    poll();
+    let ctls = unsafe { &*(&raw const CTLS) };
+    ctls.iter().flatten().any(|c| c.fido.is_some())
+}
+
+/// Changes whenever a security key is plugged in or pulled out.
+pub fn fido_generation() -> u32 {
+    unsafe { FIDO_GEN }
+}
+
+/// One 64-byte CTAPHID report to the key.
+pub fn fido_send(pkt: &[u8; 64]) -> bool {
+    with_fido(|ctl, f| {
+        unsafe { core::ptr::copy_nonoverlapping(pkt.as_ptr(), f.data as *mut u8, 64) };
+        dsb();
+        let mut ep = f.ep_out;
+        let r = ctl.bulk(f.slot, &mut ep, dma(f.data), 64);
+        f.ep_out = ep;
+        match r {
+            Some((1 | 13, _)) => true,
+            Some(_) => {
+                let mut ep = f.ep_out;
+                ctl.bulk_clear(f.slot, f.di, &mut ep);
+                f.ep_out = ep;
+                false
+            },
+            None => false,
+        }
+    })
+    .unwrap_or(false)
+}
+
+/// The key's next 64-byte report, waiting up to `timeout_ms`. A request left
+/// queued by a timeout stays queued: its answer is the next one read.
+pub fn fido_recv(pkt: &mut [u8; 64], timeout_ms: u32) -> bool {
+    with_fido(|ctl, f| {
+        let buf = f.data + 2048;
+        if f.in_done.is_none() && !f.in_pending {
+            let ep = &mut f.ep_in;
+            trb_write(ep.ring, ep.enq, dma(buf), 64, (TRB_NORMAL << 10) | (1 << 5) | (1 << 2) | ep.cycle);
+            ep.enq += 1;
+            if ep.enq == RING_TRBS - 1 {
+                trb_write(ep.ring, ep.enq, dma(ep.ring), 0, (TRB_LINK << 10) | (1 << 1) | ep.cycle);
+                ep.enq = 0;
+                ep.cycle ^= 1;
+            }
+            dsb();
+            unsafe { write32(ctl.x.db + f.slot as usize * 4, f.ep_in.dci) };
+            f.in_pending = true;
+        }
+        if f.in_done.is_none() {
+            match ctl.wait(Want::Xfer(f.slot, f.ep_in.dci), timeout_ms.max(1) * 20) {
+                Some((_, st, _)) => {
+                    f.in_done = Some(st);
+                    f.in_pending = false;
+                },
+                None => return false,
+            }
+        }
+        let st = f.in_done.take().unwrap_or(0);
+        if matches!((st >> 24) & 0xFF, 1 | 13) {
+            dsb();
+            unsafe { core::ptr::copy_nonoverlapping(buf as *const u8, pkt.as_mut_ptr(), 64) };
+            true
+        } else {
+            let mut ep = f.ep_in;
+            ctl.bulk_clear(f.slot, f.di, &mut ep);
+            f.ep_in = ep;
+            false
+        }
+    })
+    .unwrap_or(false)
 }

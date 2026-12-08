@@ -10,6 +10,7 @@ repository = "https://github.com/taellinglin/ling"
 
 [dependencies]
 cpal = "0.15"
+chd = "0.4"   # compressed Dreamcast disc images; pure Rust
 
 [lib]
 name = "ling_emu"

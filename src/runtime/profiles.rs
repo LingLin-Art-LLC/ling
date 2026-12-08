@@ -12,6 +12,8 @@ const FAMILIES: &[(&str, &str)] = &[
     // web
     ("http_", "web"),
     ("ws_", "web"),
+    ("cookie_jar_", "web"),
+    ("lingjs_", "web"),
     ("json_open", "web"),
     ("json_get", "web"),
     ("rsa_oaep", "web"),
@@ -95,6 +97,8 @@ const FAMILIES: &[(&str, &str)] = &[
     ("cam_lift", "game"),
     ("piston", "game"),
     ("rack", "game"),
+    // LingDesk
+    ("desk_", "desk"),
     // LingAnime
     ("art_", "art"),
     // emulation (opt-in, never in `full`)
@@ -118,6 +122,7 @@ fn status(key: &str) -> (bool, &'static str) {
         "vision" => (cfg!(feature = "vision"), "vision"),
         "audio" => (cfg!(feature = "audio"), "audio"),
         "emu" => (cfg!(feature = "emu"), "emu"),
+        "desk" => (cfg!(feature = "desk"), "desk"),
         "art" => (cfg!(feature = "art"), "art"),
         _ => (true, ""),
     }

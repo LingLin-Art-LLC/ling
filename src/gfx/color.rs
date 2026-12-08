@@ -102,6 +102,13 @@ pub fn composite(dst: u32, src: u32, a: f32, mode: BlendMode, linear: bool) -> u
     }
     let (sr, sg, sb) = unpack(src);
     let (dr, dg, db) = unpack(dst);
+    let light = (sr as f32 + sg as f32 + sb as f32) / 765.0;
+    let thru = crate::gfx::thru(dst, match mode {
+        BlendMode::Add => 1.0,
+        BlendMode::Normal => 1.0 - a,
+        BlendMode::Multiply | BlendMode::Overlay => 1.0 - a * (1.0 - light),
+        BlendMode::Screen | BlendMode::Subtract => 1.0 - a * light,
+    });
 
     if linear {
         let s = [srgb_to_lin(sr), srgb_to_lin(sg), srgb_to_lin(sb)];
@@ -120,7 +127,7 @@ pub fn composite(dst: u32, src: u32, a: f32, mode: BlendMode, linear: bool) -> u
             lin_to_srgb(out(0)) as u32,
             lin_to_srgb(out(1)) as u32,
             lin_to_srgb(out(2)) as u32,
-        );
+        ) | thru;
     }
 
     // Legacy sRGB-space compositing (matches the original blend_pixel maths).
@@ -138,7 +145,7 @@ pub fn composite(dst: u32, src: u32, a: f32, mode: BlendMode, linear: bool) -> u
             },
         }
     };
-    pack(out(0) as u32, out(1) as u32, out(2) as u32)
+    pack(out(0) as u32, out(1) as u32, out(2) as u32) | thru
 }
 
 // ── OkLab perceptual colour (Ottosson 2020) ──────────────────────────────────

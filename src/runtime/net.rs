@@ -235,13 +235,10 @@ pub fn join(ip: &str, port: u16) {
             *g = stream.try_clone().ok();
         }
         status.store(2, Ordering::SeqCst);
-        run_peer(stream, 0, inbound, rx, move || {
-            if let Ok(g) = NET.lock() {
-                if let Some(hub) = g.as_ref() {
-                    hub.status.store(0, Ordering::SeqCst);
-                }
-            }
-        });
+        // Mark THIS connection closed, not whatever NET holds now: after
+        // net_close() + net_join() that is already the next connection.
+        let closed = status.clone();
+        run_peer(stream, 0, inbound, rx, move || closed.store(0, Ordering::SeqCst));
     });
 }
 // Up to 64 concurrent connections, each with its own id (assigned on accept)
@@ -673,6 +670,29 @@ mod tests {
         let rejected = peers.last_mut().unwrap();
         let mut buf = [0u8; 8];
         assert!(deadline_poll(|| matches!(rejected.read(&mut buf), Ok(0))));
+    }
+
+    #[test]
+    fn rejoining_right_after_close_is_not_marked_closed_by_the_old_connection() {
+        let _g = TEST_LOCK.lock().unwrap();
+        let port = 18908;
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = listener.accept() {
+                held.push(s);
+            }
+        });
+        for i in 0..30 {
+            join("127.0.0.1", port);
+            assert!(deadline_poll(|| status() == 2));
+            close();
+            join("127.0.0.1", port);
+            assert!(deadline_poll(|| status() == 2));
+            std::thread::sleep(Duration::from_millis(30));
+            assert_eq!(status(), 2, "round {i}: new connection lost its status");
+            close();
+        }
     }
 
     #[test]

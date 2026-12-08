@@ -248,16 +248,29 @@ impl Volume {
         None
     }
 
+    /// Free a cluster chain. Batched: the chain is walked first, then each touched FAT sector is
+    /// written once per FAT -- one write pair per entry made deleting (or replacing) a 200 MB file
+    /// 100 000 sector writes, a desktop freeze of its own after a Files move.
     fn free_chain(&mut self, d: &mut dyn Disk, mut c: u32) {
         let mut guard = 0;
+        let mut sets: Vec<(u32, u32)> = Vec::new();
         while self.valid_cluster(c) && !self.eoc(c) && guard < 4_000_000 {
-            let Ok(next) = self.fat_get(d, c) else { return };
-            let _ = self.fat_set(d, c, 0);
+            let Ok(next) = self.fat_get(d, c) else { break };
+            sets.push((c, 0));
             if c < self.hint {
                 self.hint = c;
             }
             c = next;
             guard += 1;
+            if sets.len() >= 65_536 {
+                if self.fat_set_many(d, &mut sets).is_err() {
+                    return;
+                }
+                sets.clear();
+            }
+        }
+        if !sets.is_empty() {
+            let _ = self.fat_set_many(d, &mut sets);
         }
     }
 
@@ -776,6 +789,9 @@ impl Volume {
 /// larger than one cluster is buffered, so a file of any size up to FAT's
 /// 4 GiB limit streams to disk. The directory entry appears only at
 /// `stream_finish`; `stream_abort` gives the clusters back.
+/// Which step of the last `stream_finish` failed (for the caller's message / log).
+pub static mut STREAM_ERR: &str = "";
+
 pub struct StreamFile {
     first: u32,
     last: u32,
@@ -788,23 +804,95 @@ pub const MAX_FILE: u64 = u32::MAX as u64;
 
 impl Volume {
     pub fn stream_begin(&self) -> StreamFile {
-        StreamFile { first: 0, last: 0, size: 0, buf: Vec::with_capacity(self.cluster_bytes()) }
+        StreamFile { first: 0, last: 0, size: 0, buf: Vec::with_capacity(self.stream_batch()) }
     }
 
+    /// Bytes buffered before a flush: 256 KiB of whole clusters (60x fewer
+    /// disk commands than cluster by cluster, and short enough per flush that
+    /// a slow stick doesn't hold a frame).
+    fn stream_batch(&self) -> usize {
+        let cb = self.cluster_bytes();
+        ((256 << 10) / cb).max(1) * cb
+    }
+
+    /// Write out everything buffered (whole clusters; the last one padded).
+    /// Batched: the clusters are found first, each touched FAT sector is then
+    /// written once per FAT (not twice per cluster), and runs of consecutive
+    /// clusters go to the disk as one write. One cluster at a time was five
+    /// disk commands per 4 KiB -- a 140 MB kernel or a song took many minutes.
     fn stream_flush(&mut self, d: &mut dyn Disk, f: &mut StreamFile) -> Result<(), ()> {
         if f.buf.is_empty() {
             return Ok(());
         }
-        let c = self.alloc(d).ok_or(())?; // disk full
-        if f.last != 0 {
-            self.fat_set(d, f.last, c)?;
-        } else {
-            f.first = c;
+        let cb = self.cluster_bytes();
+        let n = f.buf.len().div_ceil(cb);
+        f.buf.resize(n * cb, 0);
+        // free clusters, scanning on from the hint (read-only: nothing marked yet)
+        let mut cs: Vec<u32> = Vec::with_capacity(n);
+        let total = self.clusters;
+        let mut i = 0u32;
+        while cs.len() < n && i < total {
+            let c = 2 + (self.hint.saturating_sub(2) + i) % total;
+            if self.fat_get(d, c)? == 0 {
+                cs.push(c);
+            }
+            i += 1;
         }
-        f.last = c;
-        f.buf.resize(self.cluster_bytes(), 0);
-        d.write(self.cluster_lba(c), &f.buf)?;
+        if cs.len() < n {
+            return Err(()); // disk full
+        }
+        // the chain: previous last -> cs[0] -> ... -> EOC
+        let mut sets: Vec<(u32, u32)> = Vec::with_capacity(n + 1);
+        if f.last != 0 {
+            sets.push((f.last, cs[0]));
+        }
+        for k in 0..n {
+            sets.push((cs[k], if k + 1 < n { cs[k + 1] } else { self.eoc_value() }));
+        }
+        self.fat_set_many(d, &mut sets)?;
+        if f.first == 0 {
+            f.first = cs[0];
+        }
+        f.last = cs[n - 1];
+        self.hint = cs[n - 1] + 1;
+        // the data, one write per run of consecutive clusters
+        let mut k = 0;
+        while k < n {
+            let mut e = k + 1;
+            while e < n && cs[e] == cs[e - 1] + 1 {
+                e += 1;
+            }
+            d.write(self.cluster_lba(cs[k]), &f.buf[k * cb..e * cb])?;
+            k = e;
+        }
         f.buf.clear();
+        Ok(())
+    }
+
+    /// Set many FAT entries, writing each touched FAT sector once per FAT.
+    fn fat_set_many(&mut self, d: &mut dyn Disk, sets: &mut Vec<(u32, u32)>) -> Result<(), ()> {
+        sets.sort_unstable_by_key(|s| s.0);
+        let per = if self.fat32 { 128 } else { 256 };
+        let mut i = 0;
+        while i < sets.len() {
+            let sector = sets[i].0 / per;
+            while i < sets.len() && sets[i].0 / per == sector {
+                let (c, v) = sets[i];
+                let off = self.fat_load(d, c)?;
+                if self.fat32 {
+                    let keep = le32(&self.cache, off) & 0xF000_0000;
+                    put32(&mut self.cache, off, keep | (v & 0x0FFF_FFFF));
+                } else {
+                    put16(&mut self.cache, off, v & 0xFFFF);
+                }
+                i += 1;
+            }
+            let rel = self.cache_lba - self.part_lba - self.reserved;
+            for k in 0..self.nfats {
+                let cache = self.cache;
+                d.write(self.part_lba + self.reserved + k * self.fat_size + rel, &cache)?;
+            }
+        }
         Ok(())
     }
 
@@ -814,29 +902,42 @@ impl Volume {
             return Err(());
         }
         f.size += data.len() as u64;
-        let cb = self.cluster_bytes();
+        let batch = self.stream_batch();
         while !data.is_empty() {
-            let take = (cb - f.buf.len()).min(data.len());
+            let take = (batch - f.buf.len()).min(data.len());
             f.buf.extend_from_slice(&data[..take]);
             data = &data[take..];
-            if f.buf.len() == cb {
+            if f.buf.len() == batch {
                 self.stream_flush(d, f)?;
             }
+        }
+        // What this call brought goes out now (whole clusters; the tail waits): the cost of a call
+        // follows its size, so a caller pacing itself by time (the Files copy job, a slice a frame)
+        // is not hit by a 256 KiB flush every so many calls.
+        let cb = self.cluster_bytes();
+        let whole = f.buf.len() / cb * cb;
+        if whole >= cb {
+            let tail = f.buf.split_off(whole);
+            self.stream_flush(d, f)?;
+            f.buf.extend_from_slice(&tail);
         }
         Ok(())
     }
 
     /// Write the last partial cluster and create (or replace) `path`'s entry.
     pub fn stream_finish(&mut self, d: &mut dyn Disk, mut f: StreamFile, path: &str) -> Result<(), ()> {
-        self.stream_flush(d, &mut f)?;
+        let err = |e: &'static str| unsafe { STREAM_ERR = e };
+        err("");
+        self.stream_flush(d, &mut f).inspect_err(|_| err("writing the last data (disk full or a write error)"))?;
         let (parent, name) = split_path(path);
-        let pe = self.lookup(d, parent)?.ok_or(())?;
+        let pe = self.lookup(d, parent).inspect_err(|_| err("reading the folder"))?.ok_or(()).inspect_err(|_| err("the folder is missing"))?;
         if !pe.is_dir {
+            err("the parent is not a folder");
             self.free_chain(d, f.first);
             return Err(());
         }
         let dir = self.dir_of(&pe);
-        let r = match self.find_in(d, dir, name)? {
+        let r = match self.find_in(d, dir, name).inspect_err(|_| err("searching the folder"))? {
             Some(e) if e.is_dir => Err(()),
             Some(e) => {
                 if e.cluster != 0 {
@@ -846,6 +947,9 @@ impl Volume {
             },
             None => self.create(d, dir, name, 0, f.first, f.size as u32).map(|_| ()),
         };
+        if r.is_err() {
+            err("writing the directory entry");
+        }
         if r.is_err() && f.first != 0 {
             self.free_chain(d, f.first);
         }
@@ -973,5 +1077,66 @@ impl RangeFile {
             i += 1;
         }
         Ok(())
+    }
+}
+
+// ── Properties + fragmentation (fsx.rs): what a directory entry records ─────
+
+/// A file's directory-entry facts: attribute bits (read-only 0x01, hidden 0x02, system 0x04,
+/// archive 0x20) and its times as seconds since 1970, read as stored (FAT keeps local time;
+/// 0 = not recorded -- FAT has no access time of day, only the date).
+#[derive(Clone, Copy, Default)]
+pub struct EntryMeta {
+    pub attr: u8,
+    pub created: u64,
+    pub modified: u64,
+    pub accessed: u64,
+}
+
+/// Days since 1970-01-01 of a civil date (Howard Hinnant's days_from_civil).
+pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// A DOS date + time pair as seconds since 1970 (0 when the date is unset).
+pub fn dos_time(date: u16, time: u16) -> u64 {
+    let (y, m, d) = (1980 + (date >> 9) as i64, ((date >> 5) & 15) as u32, (date & 31) as u32);
+    if date == 0 || !(1..=12).contains(&m) || d == 0 {
+        return 0;
+    }
+    let secs = ((time >> 11) as u64) * 3600 + (((time >> 5) & 63) as u64) * 60 + ((time & 31) as u64) * 2;
+    (days_from_civil(y, m, d).max(0) as u64) * 86400 + secs
+}
+
+impl Volume {
+    /// The facts in `path`'s directory entry (None for the root folder or a missing path).
+    pub fn entry_meta(&mut self, d: &mut dyn Disk, path: &str) -> Result<Option<EntryMeta>, ()> {
+        let Some(e) = self.lookup(d, path)? else { return Ok(None) };
+        if e.loc == (0, 0) {
+            return Ok(None);
+        }
+        let mut buf = [0u8; SECTOR];
+        d.read(e.loc.0, &mut buf)?;
+        let b = &buf[e.loc.1..e.loc.1 + 32];
+        let w = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+        Ok(Some(EntryMeta { attr: b[11], created: dos_time(w(16), w(14)), modified: dos_time(w(24), w(22)), accessed: dos_time(w(18), 0) }))
+    }
+
+    /// Bytes per allocation unit (cluster).
+    pub fn unit_bytes(&self) -> u64 {
+        self.cluster_bytes() as u64
+    }
+}
+
+impl RangeFile {
+    /// How many separate pieces the file's data is in on the disk (1 = contiguous; 0 = empty).
+    pub fn pieces(&self) -> usize {
+        self.runs.len()
     }
 }

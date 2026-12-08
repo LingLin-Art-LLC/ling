@@ -8,12 +8,15 @@ mod game3d;
 #[cfg(not(target_arch = "wasm32"))]
 mod daw;
 #[cfg(not(target_arch = "wasm32"))]
+mod cssmatch;
+#[cfg(all(feature = "desk", not(target_arch = "wasm32")))]
+mod desk;
+#[cfg(not(target_arch = "wasm32"))]
 mod paint;
 #[cfg(all(not(target_arch = "wasm32"), feature = "game"))]
 mod gamepad;
 #[cfg(target_arch = "wasm32")]
 mod input_web;
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod jit_abi;
 #[cfg(all(not(target_arch = "wasm32"), feature = "llm"))]
 mod llm;
@@ -25,12 +28,17 @@ mod gpuview;
 mod stt;
 mod terrain_bg;
 mod texmesh;
+mod bgload;
 #[cfg(all(not(target_arch = "wasm32"), feature = "vision"))]
 mod vision;
 #[cfg(not(target_arch = "wasm32"))]
 mod video;
 #[cfg(all(not(target_arch = "wasm32"), feature = "web"))]
 mod netx;
+#[cfg(all(not(target_arch = "wasm32"), feature = "web"))]
+mod lingjs;
+#[cfg(all(not(target_arch = "wasm32"), feature = "web"))]
+pub(crate) mod cookiejar;
 #[cfg(all(not(target_arch = "wasm32"), feature = "svg"))]
 mod webimg;
 #[cfg(not(target_arch = "wasm32"))]
@@ -43,6 +51,12 @@ mod profiles;
 pub fn init_aot_runtime() {
     let interp = Interpreter::new();
     jit_abi::init(interp);
+}
+
+/// The page forwards gamepad `i` (the worker has no Gamepad API): see input_web::set_pad.
+#[cfg(target_arch = "wasm32")]
+pub fn input_web_set_pad(i: usize, connected: bool, values: &[f32], axes: &[f32]) {
+    input_web::set_pad(i, connected, values, axes);
 }
 
 /// Returns seconds since Unix epoch. On wasm32 uses `js_sys::Date::now()`
@@ -87,6 +101,32 @@ pub fn line_hue_phase() -> Option<f64> {
 
 // Wasm-only module registry: seeded by JS before `run_program` is called so
 // that `use "path"` statements resolve without a real filesystem.
+/// `builtin_route` value for a name answered by chunk `c` of `call_named_inner`'s main table: `MAIN_CHUNK_BASE + c`
+/// (the families use 0..FAMILIES.len() and `ROUTE_MAIN` = "main table, chunk not learned yet").
+const MAIN_CHUNK_BASE: u8 = 64;
+
+thread_local! {
+    /// (name, chunk) pairs learned by `ChunkLearn`, moved into `builtin_route` by the next call that is still learning
+    static MAIN_CHUNK_LEARNED: std::cell::RefCell<Vec<(String, u8)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Records which main-table chunk a name's call ended in. A local, not interpreter state, so a builtin that re-enters
+/// the interpreter (callbacks) can't mix up its caller's chunk; the record is made on drop, i.e. on every return path.
+struct ChunkLearn<'a> {
+    name: &'a str,
+    at: u8,
+    on: bool,
+}
+
+impl Drop for ChunkLearn<'_> {
+    fn drop(&mut self) {
+        if self.on {
+            let (n, c) = (self.name.to_string(), self.at);
+            MAIN_CHUNK_LEARNED.with(|q| q.borrow_mut().push((n, c)));
+        }
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 thread_local! {
     static WASM_MODULES: std::cell::RefCell<std::collections::HashMap<String, String>> =
@@ -122,6 +162,15 @@ fn js_global_call(name: &str, args: &[wasm_bindgen::JsValue]) -> wasm_bindgen::J
         }
     }
     wasm_bindgen::JsValue::UNDEFINED
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+    /// Once a frame: the host may let its event loop run (`WebAssembly.Suspending`).
+    /// Optional; a page that doesn't define it changes nothing.
+    #[wasm_bindgen(catch)]
+    fn __ling_idle() -> Result<(), wasm_bindgen::JsValue>;
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1307,6 +1356,85 @@ fn window_is_foreground(hwnd: isize) -> bool {
     }
 }
 
+/// True when `hwnd` holds this thread's keyboard focus — then WM_CHAR arrives and
+/// `text_poll` takes typed characters from it (keyboard layouts, AltGr, dead keys, IME).
+#[cfg(all(not(target_arch = "wasm32"), windows))]
+fn window_has_key_focus(hwnd: isize) -> bool {
+    unsafe {
+        extern "system" {
+            fn GetFocus() -> isize;
+        }
+        hwnd != 0 && GetFocus() == hwnd
+    }
+}
+
+/// True while an IME is composing in `hwnd` (Hangul / kana / pinyin not yet committed):
+/// keys like Backspace then edit the composition, not the text field.
+#[cfg(all(not(target_arch = "wasm32"), windows))]
+fn ime_composing(hwnd: isize) -> bool {
+    #[link(name = "imm32")]
+    extern "system" {
+        fn ImmGetContext(hwnd: isize) -> isize;
+        fn ImmReleaseContext(hwnd: isize, himc: isize) -> i32;
+        fn ImmGetCompositionStringW(himc: isize, index: u32, buf: *mut u16, len: u32) -> i32;
+    }
+    const GCS_COMPSTR: u32 = 0x0008;
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc == 0 {
+            return false;
+        }
+        let n = ImmGetCompositionStringW(himc, GCS_COMPSTR, std::ptr::null_mut(), 0);
+        ImmReleaseContext(hwnd, himc);
+        n > 0
+    }
+}
+
+/// The character the ACTIVE keyboard layout gives virtual key `vk` (with the current
+/// Shift / Caps Lock / AltGr state) — `ToUnicodeEx` without touching dead-key state.
+/// Falls back to the US mapping (`vk_char`) when the layout gives nothing printable.
+#[cfg(all(not(target_arch = "wasm32"), windows))]
+fn vk_char_layout(vk: i32, shift: bool) -> Option<char> {
+    extern "system" {
+        fn ToUnicodeEx(vk: u32, scan: u32, state: *const u8, buf: *mut u16, len: i32, flags: u32, hkl: isize) -> i32;
+        fn GetKeyboardLayout(thread: u32) -> isize;
+        fn MapVirtualKeyExW(code: u32, map: u32, hkl: isize) -> u32;
+        fn GetKeyState(vk: i32) -> i16;
+    }
+    unsafe {
+        let hkl = GetKeyboardLayout(0);
+        let mut state = [0u8; 256];
+        if shift {
+            state[0x10] = 0x80;
+        }
+        if GetKeyState(0x14) & 1 != 0 {
+            state[0x14] = 0x01; // Caps Lock toggled
+        }
+        // AltGr = right Alt, reported by Windows as Ctrl + Alt
+        if os_key_down(0xA5) {
+            state[0x11] = 0x80;
+            state[0x12] = 0x80;
+            state[0xA2] = 0x80;
+            state[0xA5] = 0x80;
+        }
+        let scan = MapVirtualKeyExW(vk as u32, 0, hkl);
+        let mut buf = [0u16; 8];
+        // flags 0x4: leave the keyboard's dead-key state alone (Windows 10 1607+)
+        let n = ToUnicodeEx(vk as u32, scan, state.as_ptr(), buf.as_mut_ptr(), buf.len() as i32, 0x4, hkl);
+        if n == 1 {
+            if let Some(c) = char::from_u32(buf[0] as u32) {
+                if !c.is_control() {
+                    return Some(c);
+                }
+            }
+        }
+        if n < 0 || n > 1 {
+            return None; // a dead key or a multi-char sequence: nothing typed from this key alone
+        }
+    }
+    vk_char(vk, shift)
+}
+
 /// Delay (seconds) a key must stay held before it starts auto-repeating —
 /// matches the initial "hesitation" of a normal OS text field.
 #[cfg(all(not(target_arch = "wasm32"), windows))]
@@ -2170,6 +2298,18 @@ fn gltf_img_to_tex(img: &ling_physics::gltf::GltfImage) -> crate::gfx::depth::Te
     crate::gfx::depth::TexData::new(sw, sh, px)
 }
 
+thread_local! {
+    /// What lies under the window `ui_window_fade` is fading: x, y, width, the layer's size, pixels.
+    static UNDER_WINDOW: std::cell::RefCell<Option<(usize, usize, usize, usize, usize, Vec<u32>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `over` at opacity `a` (of 256) on `under`. The top seven bits are how see-through a pixel of
+/// the browser's UI layer is (`gfx::thru`, 0 natively) and mix like a colour; bit 24 is the UNLIT tag.
+fn fade_pixel(over: u32, under: u32, a: u32) -> u32 {
+    let mix = |shift: u32, mask: u32| ((((over >> shift) & mask) * a + ((under >> shift) & mask) * (256 - a)) >> 8) << shift;
+    mix(25, 0x7F) | mix(16, 0xFF) | mix(8, 0xFF) | mix(0, 0xFF) | crate::gfx::UNLIT
+}
+
 impl Interpreter {
     pub fn new() -> Self {
         #[cfg(all(not(target_arch = "wasm32"), feature = "audio"))]
@@ -2361,6 +2501,9 @@ impl Interpreter {
 
     #[cfg(target_arch = "wasm32")]
     fn wasm_pace_frame(&mut self) {
+        if !crate::gfx::webgl::pixel_frames() {
+            let _ = __ling_idle();
+        }
         // Host hook: the page's worker defines `__ling_frame()` to pump input and
         // streamed assets into the runtime while the (blocking) program is running.
         {
@@ -2378,7 +2521,7 @@ impl Interpreter {
             if gfx.width != w || gfx.height != h {
                 gfx.width = w;
                 gfx.height = h;
-                gfx.buffer = vec![0u32; w * h];
+                gfx.buffer = vec![if crate::gfx::wasm_gpu_frame(&gfx) { crate::gfx::THRU_CLEAR } else { 0 }; w * h].into();
                 gfx.depth_buf = Vec::new();
                 gfx.zbuf_needs_clear = true;
                 crate::gfx::webgl::resize_canvas(w, h);
@@ -3778,6 +3921,8 @@ impl Interpreter {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
+        let mut main_chunk: Option<u8> = None;
+        #[cfg(not(target_arch = "wasm32"))]
         {
             type Family = fn(&mut Interpreter, &str, &[Value]) -> Option<EvalResult>;
             const FAMILIES: &[Family] = &[
@@ -3790,12 +3935,16 @@ impl Interpreter {
                 Interpreter::lwcrypto_builtin,
                 #[cfg(feature = "privacy")]
                 Interpreter::p2p_builtin,
+                #[cfg(feature = "desk")]
+                Interpreter::desk_builtin,
                 #[cfg(feature = "game")]
                 Interpreter::body_builtin,
                 Interpreter::game3d_builtin,
             ];
             const ROUTE_MAIN: u8 = FAMILIES.len() as u8;
+            const _: () = assert!(ROUTE_MAIN < MAIN_CHUNK_BASE);
             match self.builtin_route.get(name).copied() {
+                Some(k) if k >= MAIN_CHUNK_BASE => main_chunk = Some(k - MAIN_CHUNK_BASE),
                 Some(ROUTE_MAIN) => {},
                 Some(k) => {
                     if let Some(r) = FAMILIES[k as usize](self, name, &args) {
@@ -4155,7 +4304,22 @@ impl Interpreter {
             _ => {},
         }
 
-        match name {
+        // The main table, in chunks: rustc compiles a string `match` to compare after compare, so an arm deep in it cost
+        // ~100 ns more a call than one near the top. A name's chunk is learned on its first call (`ChunkLearn`) and later
+        // calls skip every chunk before it (one integer compare each).
+        #[cfg(target_arch = "wasm32")]
+        let main_chunk: Option<u8> =
+            self.builtin_route.get(name).copied().filter(|k| *k >= MAIN_CHUNK_BASE).map(|k| k - MAIN_CHUNK_BASE);
+        if main_chunk.is_none() {
+            MAIN_CHUNK_LEARNED.with(|q| {
+                for (n, c) in q.borrow_mut().drain(..) {
+                    self.builtin_route.insert(n, MAIN_CHUNK_BASE + c);
+                }
+            });
+        }
+        let __ck = main_chunk.unwrap_or(0);
+        let mut __cl = ChunkLearn { name, at: 0, on: main_chunk.is_none() };
+        if __ck == 0 { match name {
             // Module global read emitted by the MIR backend: resolve against the
             // evaluated global snapshot (functions see globals read-only).
             "__ling_global" => {
@@ -4848,6 +5012,9 @@ impl Interpreter {
                 #[cfg(target_arch = "wasm32")]
                 return Ok(Value::Unit);
             },
+            _ => {},
+        } }
+        if __ck <= 1 { __cl.at = 1; match name {
 
             #[cfg(feature = "audio")]
             "mic_rms"
@@ -5341,6 +5508,14 @@ impl Interpreter {
                 // iridescent chroma fringe + hue swirl (water / heat haze).
                 let oil = self.arg_num(&args, 3, 0.0)? as f32;
                 let mut gfx = self.gfx.borrow_mut();
+                // GPU frame: done at `present`, so only once `flush_post` has split the world from the HUD
+                #[cfg(all(target_arch = "wasm32", feature = "gl-web"))]
+                if crate::gfx::wasm_gpu_frame(&gfx) {
+                    if gfx.post_done {
+                        crate::gfx::webgl_scene::depth_blur(focus, range, radius, oil);
+                    }
+                    return Ok(Value::Unit);
+                }
                 let w = gfx.width;
                 let h = gfx.height;
                 if gfx.depth_buf.len() == w * h {
@@ -5543,6 +5718,9 @@ impl Interpreter {
                 );
                 return Ok(Value::Unit);
             },
+            _ => {},
+        } }
+        if __ck <= 2 { __cl.at = 2; match name {
 
             // shadow_blob(cx,cy, rx,ry, alpha) — soft colored shadow ellipse in
             // the current pen colour. Dark colour = normal shadow; any hue = a
@@ -5769,7 +5947,7 @@ impl Interpreter {
                     apply_frame_pacing(&mut win, gfx.vsync);
                     gfx.resizable = resizable;
                     set_scaled_buffer(scaled, w, h);
-                    gfx.buffer = vec![0u32; w * h];
+                    gfx.buffer = vec![0u32; w * h].into();
                     gfx.width = w;
                     gfx.height = h;
                     win.set_input_callback(Box::new(crate::gfx::UnicodeInput));
@@ -5845,9 +6023,15 @@ impl Interpreter {
                     gfx.fill_r = r as f32 / 255.0;
                     gfx.fill_g = g as f32 / 255.0;
                     gfx.fill_b = b as f32 / 255.0;
-                    let c = (r << 16) | (g << 8) | b;
-                    gfx.buffer.fill(c);
+                    let c = (r.min(255) << 16) | (g.min(255) << 8) | b.min(255);
                     gfx.zbuf_needs_clear = true;
+                    #[cfg(feature = "gl-web")]
+                    if crate::gfx::wasm_gpu_frame(&gfx) {
+                        crate::gfx::webgl_scene::clear(c, &mut gfx.buffer);
+                        gfx.edge_set.clear();
+                        return Ok(Value::Unit);
+                    }
+                    gfx.buffer.fill(c);
                     gfx.edge_set.clear();
                 }
                 return Ok(Value::Unit);
@@ -6374,6 +6558,10 @@ impl Interpreter {
                         if gfx.buffer.len() != w * h {
                             gfx.buffer.resize(w * h, 0);
                         }
+                        let gpu = crate::gfx::wasm_gpu_frame(&gfx);
+                        if gpu && !gfx.post_done {
+                            gfx.flush_gpu();
+                        }
                         if !gfx.depth_queue.is_empty() {
                             let dt = gfx.depth_test;
                             let reset_z = gfx.zbuf_needs_clear;
@@ -6387,12 +6575,19 @@ impl Interpreter {
                             }
                             gfx.zbuf_needs_clear = false;
                         }
-                        if !gfx.post_done {
-                            gfx.toon_post_process();
+                        let post_done = std::mem::take(&mut gfx.post_done);
+                        if gpu {
+                            let g = &mut *gfx;
+                            #[cfg(feature = "gl-web")]
+                            crate::gfx::webgl_scene::present(&mut g.buffer, w, h, post_done, &g.toon, crate::gfx::webgl::ship_frame);
+                            let _ = g;
+                        } else {
+                            if !post_done {
+                                gfx.toon_post_process();
+                            }
+                            crate::gfx::webgl::blit_rgb(&gfx.buffer, w, h);
+                            crate::gfx::webgl::post_ui(crate::gfx::wasm_ui_overlay_take());
                         }
-                        gfx.post_done = false;
-                        crate::gfx::webgl::blit_rgb(&gfx.buffer, w, h);
-                        crate::gfx::webgl::post_ui(crate::gfx::wasm_ui_overlay_take());
                     }
                     // click-edge latch for ui_button & co: remember whether the button was down at the END of
                     // this frame (before the host hook below applies new input), so next frame
@@ -6411,6 +6606,9 @@ impl Interpreter {
                 self.frame_num += 1;
                 return Ok(Value::Unit);
             },
+            _ => {},
+        } }
+        if __ck <= 3 { __cl.at = 3; match name {
 
             // ── เปิดหน้าต่างเต็มจอ(title) — true native-res fullscreen window ──
             "เปิดหน้าต่างเต็มจอ"
@@ -6507,7 +6705,7 @@ impl Interpreter {
                     // Grab the native handle *before* moving the window into gfx.
                     #[cfg(windows)]
                     let hwnd = win.get_window_handle() as isize;
-                    gfx.buffer = vec![0u32; bw * bh];
+                    gfx.buffer = vec![0u32; bw * bh].into();
                     gfx.width = bw;
                     gfx.height = bh;
                     win.set_input_callback(Box::new(crate::gfx::UnicodeInput));
@@ -6600,6 +6798,23 @@ impl Interpreter {
                 let detached_now = crate::gfx::wasm_ui_detached();
                 #[cfg(not(target_arch = "wasm32"))]
                 let detached_now = false;
+                #[cfg(all(target_arch = "wasm32", feature = "gl-web"))]
+                if crate::gfx::wasm_gpu_frame(&g) {
+                    // the UI is its own see-through layer, shared by every ui_begin of the frame;
+                    // 3-D queued before it belongs to the scene
+                    if !g.depth_queue.is_empty() {
+                        g.flush_gpu();
+                    }
+                    let (mx, my) = crate::gfx::wasm_mouse_pos();
+                    let off = crate::gfx::webgl_scene::ui_open(vw, vh, (mx / sc, my / sc));
+                    let real = std::mem::replace(&mut g.buffer.px, off);
+                    g.frame_touched = g.buffer.touched;
+                    g.width = vw;
+                    g.height = vh;
+                    g.ui_layer = Some((real, rw, rh, Vec::new()));
+                    UI_SCALE.with(|c| c.set(sc));
+                    return Ok(Value::Unit);
+                }
                 if vw == rw && vh == rh && !detached_now {
                     // same size as the frame (native 1080p, scale 1): draw straight into
                     // the frame; only a snapshot is kept for ui_pixel_drawn. ui_end sees
@@ -6610,7 +6825,7 @@ impl Interpreter {
                     UI_SCALE.with(|c| c.set(sc));
                     return Ok(Value::Unit);
                 }
-                let real = std::mem::take(&mut g.buffer);
+                let real = std::mem::take::<Vec<u32>>(&mut g.buffer);
                 // pooled layer buffers (fresh multi-MB allocations page-fault on
                 // first touch — this ran ~3 ms per ui_begin) + row-parallel copy
                 let mut off = crate::gfx::scratch::take_u32(vw * vh);
@@ -6624,7 +6839,7 @@ impl Interpreter {
                 });
                 let mut base = crate::gfx::scratch::take_u32(vw * vh);
                 ui_par_copy(&mut base, &off);
-                g.buffer = off;
+                g.buffer = off.into();
                 g.width = vw;
                 g.height = vh;
                 g.ui_layer = Some((real, rw, rh, base));
@@ -6650,6 +6865,33 @@ impl Interpreter {
             //   the pixel at virtual (x, y), else 0. The game asks it for the cursor
             //   so ANY drawn UI (windows, frames, buttons, text) blocks world clicks
             //   while the transparent parts of the screen still click through.
+            // a see-through window: ui_window_fade(0, x, y, w, h) before it is drawn keeps what lies
+            // under it, ui_window_fade(1, a) after it lays that back over it, leaving the window at opacity a
+            "ui_window_fade" => {
+                let g = &mut *self.gfx.borrow_mut();
+                let (w, h) = (g.width, g.height);
+                if self.arg_num(&args, 0, 0.0)? < 0.5 {
+                    let at = |v: f64, hi: usize| v.clamp(0.0, hi as f64) as usize;
+                    let (x, y) = (self.arg_num(&args, 1, 0.0)?, self.arg_num(&args, 2, 0.0)?);
+                    let (x1, y1) = (at(x + self.arg_num(&args, 3, 0.0)?, w), at(y + self.arg_num(&args, 4, 0.0)?, h));
+                    let (x0, y0) = (at(x, x1), at(y, y1));
+                    let px = (y0..y1).flat_map(|r| g.buffer[r * w + x0..r * w + x1].iter().copied()).collect();
+                    UNDER_WINDOW.with(|u| *u.borrow_mut() = Some((x0, y0, x1 - x0, w, h, px)));
+                } else if let Some((x0, y0, rw, sw, sh, px)) = UNDER_WINDOW.with(|u| u.borrow_mut().take()) {
+                    let a = (self.arg_num(&args, 1, 0.5)?.clamp(0.0, 1.0) * 256.0) as u32;
+                    if (sw, sh) == (w, h) && rw > 0 {
+                        for (k, under) in px.chunks_exact(rw).enumerate() {
+                            let row = (y0 + k) * w + x0;
+                            for (d, &u) in g.buffer[row..row + rw].iter_mut().zip(under) {
+                                if *d != u {
+                                    *d = fade_pixel(*d, u, a);
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok(Value::Unit);
+            },
             "ui_pixel_drawn" => {
                 let x = self.arg_num(&args, 0, -1.0)?;
                 let y = self.arg_num(&args, 1, -1.0)?;
@@ -6660,6 +6902,10 @@ impl Interpreter {
                         let (xi, yi) = (x as usize, y as usize);
                         if xi < g.width && yi < g.height {
                             let i = yi * g.width + xi;
+                            #[cfg(all(target_arch = "wasm32", feature = "gl-web"))]
+                            if base.is_empty() && crate::gfx::webgl_scene::ui_drew(&g.buffer, i) {
+                                hit = 1.0;
+                            }
                             if i < base.len() && i < g.buffer.len() && g.buffer[i] != base[i] {
                                 hit = 1.0;
                             }
@@ -6677,6 +6923,24 @@ impl Interpreter {
             "ui_end" => {
                 let mut g = self.gfx.borrow_mut();
                 if let Some((mut real, rw, rh, base)) = g.ui_layer.take() {
+                    #[cfg(all(target_arch = "wasm32", feature = "gl-web"))]
+                    if base.is_empty() && !real.is_empty() {
+                        let (vw, vh) = (g.width, g.height);
+                        if !g.depth_queue.is_empty() {
+                            // lines and discs go through the depth queue: draw them into this layer
+                            let queue = std::mem::take(&mut g.depth_queue);
+                            let (bm, ba, aa) = (g.blend, g.alpha, g.antialias);
+                            queue.flush(&mut g.buffer.px, None, false, vw, vh, aa);
+                            g.depth_queue.set_state(bm, ba);
+                        }
+                        let off = std::mem::replace(&mut g.buffer.px, real);
+                        g.buffer.touched = g.frame_touched;
+                        crate::gfx::webgl_scene::ui_close(off, vw, vh);
+                        g.width = rw;
+                        g.height = rh;
+                        UI_SCALE.with(|c| c.set(1.0));
+                        return Ok(Value::Unit);
+                    }
                     if real.is_empty() {
                         // direct mode (see ui_begin): the UI is already in the frame
                         crate::gfx::scratch::put_u32(base);
@@ -6684,7 +6948,7 @@ impl Interpreter {
                         return Ok(Value::Unit);
                     }
                     let (vw, vh) = (g.width, g.height);
-                    let off = std::mem::take(&mut g.buffer);
+                    let off = std::mem::take::<Vec<u32>>(&mut g.buffer);
                     #[cfg(target_arch = "wasm32")]
                     let detached = crate::gfx::wasm_ui_detached();
                     #[cfg(not(target_arch = "wasm32"))]
@@ -6701,7 +6965,7 @@ impl Interpreter {
                         // native, scaled render (3-D below display res): keep the UI at its
                         // own resolution; present() upscales the frame, then lays this on top
                         g.ui_overlays.push((off, base, vw, vh));
-                        g.buffer = real;
+                        g.buffer = real.into();
                         g.width = rw;
                         g.height = rh;
                         UI_SCALE.with(|c| c.set(1.0));
@@ -6758,7 +7022,7 @@ impl Interpreter {
                     // the layer's buffers go back to the pool for the next ui_begin
                     crate::gfx::scratch::put_u32(off);
                     crate::gfx::scratch::put_u32(base);
-                    g.buffer = real;
+                    g.buffer = real.into();
                     g.width = rw;
                     g.height = rh;
                 }
@@ -6787,7 +7051,7 @@ impl Interpreter {
                         if bw != g.width || bh != g.height {
                             g.width = bw;
                             g.height = bh;
-                            g.buffer = vec![0u32; bw * bh];
+                            g.buffer = vec![0u32; bw * bh].into();
                             g.prev_frame.clear();
                             g.sync_projection();
                             set_scaled_buffer(scaled, bw, bh);
@@ -6822,7 +7086,7 @@ impl Interpreter {
                 apply_frame_pacing(&mut win, gfx.vsync);
                 #[cfg(windows)]
                 let hwnd = win.get_window_handle() as isize;
-                gfx.buffer = vec![0u32; w * h];
+                gfx.buffer = vec![0u32; w * h].into();
                 gfx.width = w;
                 gfx.height = h;
                 win.set_input_callback(Box::new(crate::gfx::UnicodeInput));
@@ -6941,6 +7205,9 @@ impl Interpreter {
                 }
                 return Ok(Value::Unit);
             },
+            _ => {},
+        } }
+        if __ck <= 4 { __cl.at = 4; match name {
 
             // set_vsync(on) → pace the window to the monitor's refresh rate.
             // Frame-rate pacing (minifb has no swap-interval), not tear-free
@@ -7358,7 +7625,7 @@ impl Interpreter {
                 {
                     let i = self.arg_num(&args, 0, 0.0)? as usize;
                     let name = self.arg_str(&args, 1, "");
-                    return Ok(Value::Bool(input_web::button_down(i, &name)));
+                    return Ok(Value::Bool(input_web::pressed(i, &name)));
                 }
             },
             // pad_lx(i)/pad_ly(i)/pad_rx(i)/pad_ry(i) → number — stick axes (−1..=1).
@@ -7659,6 +7926,9 @@ impl Interpreter {
                 }
                 return Ok(Value::Unit);
             },
+            _ => {},
+        } }
+        if __ck <= 5 { __cl.at = 5; match name {
 
             // ── cursor_hide() / cursor_show() — just the OS cursor's visibility,
             // no warp-to-centre or clip region (unlike capture_mouse/release_mouse,
@@ -7764,6 +8034,25 @@ impl Interpreter {
             #[cfg(feature = "game")]
             "gltf_load" => {
                 let path = self.arg_str(&args, 0, "");
+                if self.arg_num(&args, 1, 0.0)? > 0.5 {
+                    // in the background (bgload.rs): -2 until it is ready, textures included
+                    let Some(src) = bgload::Source::new(self, &path) else { return Ok(Value::Number(-1.0)) };
+                    let job = move || {
+                        let Some(m) = src.read().and_then(|b| ling_physics::gltf::GltfModel::load_from_bytes(&b).ok()) else { return bgload::Done::Failed };
+                        let tex = m.meshes.iter().enumerate().filter_map(|(mi, mesh)| Some((mi, std::sync::Arc::new(gltf_img_to_tex(m.textures.get(mesh.base_tex?)?))))).collect();
+                        bgload::Done::Gltf(Box::new(m), tex)
+                    };
+                    return Ok(Value::Number(match bgload::poll(format!("gltf {path}"), job) {
+                        None => -2.0,
+                        Some(bgload::Done::Gltf(m, tex)) => {
+                            let h = self.gltf_models.borrow().len();
+                            self.gltf_models.borrow_mut().push(*m);
+                            self.gltf_tex_cache.borrow_mut().extend(tex.into_iter().map(|(mi, t)| ((h, mi), t)));
+                            h as f64
+                        },
+                        _ => -1.0,
+                    }));
+                }
                 #[cfg(target_arch = "wasm32")]
                 let loaded = match crate::assets::get(&path) {
                     Some(b) => ling_physics::gltf::GltfModel::load_from_bytes(&b),
@@ -8234,6 +8523,9 @@ impl Interpreter {
                 }
                 return Ok(Value::Unit);
             },
+            _ => {},
+        } }
+        if __ck <= 6 { __cl.at = 6; match name {
 
             // gltf_pose_draw_tex(handle, ox,oy,oz, scale, yaw, poseList [, litAmb]) —
             // like gltf_pose_draw but textured: skins the mesh (autorig), then
@@ -8544,6 +8836,25 @@ impl Interpreter {
                     let sk = match skinned.get(mi) { Some(s) => s, None => continue };
                     let nv = sk.len();
                     if nv == 0 { continue; }
+                    #[cfg(all(target_arch = "wasm32", feature = "gl-web"))]
+                    if crate::gfx::webgl_scene::takes_meshes(&gfx) {
+                        let tex = cache.get(&(hh as usize, mi));
+                        let mt = model.mesh_tint.get(mi).copied().unwrap_or(0xFFFFFF);
+                        let ch = |s: u32| (((tint >> s) & 0xFF) * ((mt >> s) & 0xFF) / 255) << s;
+                        let tint = if tex.is_some() { ch(16) | ch(8) | ch(0) } else { 0xC8B49B };
+                        crate::gfx::webgl_scene::push_posed(
+                            &gfx.camera,
+                            mesh as *const _ as usize,
+                            || mesh.verts.iter().map(|v| [v.uv.x, v.uv.y]).collect(),
+                            &mesh.indices,
+                            sk.iter().map(|p| [p[0], -p[1], -p[2]]),
+                            cull_back as u8,
+                            tex,
+                            tex.and(shade.as_ref()),
+                            crate::gfx::webgl_scene::Place::new([ox, oy, oz], scale, yaw, 0.0, tint, 1.0),
+                        );
+                        continue;
+                    }
                     let mut world = vec![0.0f32; nv * 3];
                     for i in 0..nv {
                         let gx = sk[i][0] * scale;
@@ -9009,9 +9320,11 @@ impl Interpreter {
             | "мягкий_тон" => {
                 let s = self.arg_num(&args, 0, 0.32)? as f32;
                 let sh = self.arg_num(&args, 1, 0.65)? as f32;
+                let mix = self.arg_num(&args, 2, 1.0)? as f32;
                 let mut gfx = self.gfx.borrow_mut();
                 gfx.toon.ramp.soft = s.clamp(0.0, 1.0);
                 gfx.toon.ramp.sheen = sh.clamp(0.0, 1.0);
+                gfx.toon.ramp.mix = mix.clamp(0.0, 1.0);
                 return Ok(Value::Unit);
             },
 
@@ -9055,6 +9368,9 @@ impl Interpreter {
                 GLTF_LOD.with(|c| c.set((a, b)));
                 return Ok(Value::Unit);
             },
+            _ => {},
+        } }
+        if __ck <= 7 { __cl.at = 7; match name {
 
             "set_fxaa"
             | "ลบรอยหยัก"
@@ -9758,6 +10074,9 @@ impl Interpreter {
                 let (wx, wy, wz) = if gfx.camera.hyp_r > 0.0 { gfx.camera.hyper(x, y, z) } else { (x, y, z) };
                 return Ok(Value::List(Rc::new(vec![Value::Number(wx as f64), Value::Number(wy as f64), Value::Number(wz as f64)])));
             },
+            _ => {},
+        } }
+        if __ck <= 8 { __cl.at = 8; match name {
 
             // project_3d(x,y,z) -> [screen_x, screen_y, depth]; behind the camera
             // returns a sentinel ([-99999,-99999, depth]) so scripts can skip it.
@@ -10472,6 +10791,9 @@ impl Interpreter {
                 );
                 return Ok(Value::Unit);
             },
+            _ => {},
+        } }
+        if __ck <= 9 { __cl.at = 9; match name {
 
             // vtex_letter_rain(cx,cy,cz, ux,uy,uz, vx,vy,vz, n_cols,n_vis, col_w,row_h, speed, fr,hue)
             "vtex_letter_rain"
@@ -11042,6 +11364,58 @@ impl Interpreter {
                 }
                 return Ok(Value::Unit);
             },
+            // audio_hrtf(on) — binaural HRTF spatialization (ITD, head shadow,
+            // pinna/elevation, rear and air cues) for every positional voice.
+            // 0 = classic equal-power pan. Best on headphones.
+            #[cfg(all(not(target_arch = "wasm32"), feature = "audio"))]
+            "audio_hrtf" | "双耳音频" | "バイノーラル" | "바이노럴" => {
+                let on = match args.first() {
+                    Some(Value::Bool(b)) => *b,
+                    _ => self.arg_num(&args, 0, 1.0)? > 0.5,
+                };
+                if let Some(audio) = &self.audio {
+                    audio.set_hrtf(on);
+                }
+                return Ok(Value::Unit);
+            },
+            // audio_chime(x, y, z, freq, amp, dur [, kind]) — struck chime at a
+            // world point (listener-relative like audio_sfx).
+            //   kind: 0 wind chime · 1 bell · 2 singing bowl · 3 glockenspiel
+            #[cfg(all(not(target_arch = "wasm32"), feature = "audio"))]
+            "audio_chime" | "风铃" | "風鈴" | "풍경" => {
+                let x = self.arg_num(&args, 0, 0.0)? as f32;
+                let y = self.arg_num(&args, 1, 0.0)? as f32;
+                let z = self.arg_num(&args, 2, 0.0)? as f32;
+                let freq = self.arg_num(&args, 3, 880.0)? as f32;
+                let amp = self.arg_num(&args, 4, 0.3)? as f32;
+                let dur = self.arg_num(&args, 5, 2.0)? as f32;
+                let kind = self.arg_num(&args, 6, 0.0)?.max(0.0) as usize;
+                if let Some(audio) = &self.audio {
+                    audio.chime(x, y, z, freq, amp, dur, kind);
+                }
+                return Ok(Value::Unit);
+            },
+            // audio_drone(slot, x, y, z, freq, amp [, detune_cents, bright, motion_hz])
+            // — held pad in slot 0..31 (listener-relative position). Call every
+            // frame to move/retune it; amp 0 fades it out.
+            #[cfg(all(not(target_arch = "wasm32"), feature = "audio"))]
+            "audio_drone" | "持续音" | "ドローン音" | "드론음" => {
+                let idx = self.arg_num(&args, 0, 0.0)?.max(0.0) as usize;
+                let p = ling_audio::DroneParams {
+                    x: self.arg_num(&args, 1, 0.0)? as f32,
+                    y: self.arg_num(&args, 2, 0.0)? as f32,
+                    z: self.arg_num(&args, 3, 0.0)? as f32,
+                    freq: self.arg_num(&args, 4, 55.0)? as f32,
+                    amp: self.arg_num(&args, 5, 0.1)? as f32,
+                    detune: self.arg_num(&args, 6, 7.0)? as f32,
+                    bright: self.arg_num(&args, 7, 0.3)? as f32,
+                    motion: self.arg_num(&args, 8, 0.08)? as f32,
+                };
+                if let Some(audio) = &self.audio {
+                    audio.set_drone(idx, p);
+                }
+                return Ok(Value::Unit);
+            },
             #[cfg(all(not(target_arch = "wasm32"), feature = "audio"))]
             "audio_listener"
             | "ผู้ฟัง"
@@ -11159,6 +11533,9 @@ impl Interpreter {
                 crate::gfx::audio_web::set_tone(idx, x, y, z, w, freq, amp, lfo_rate, lfo_depth);
                 return Ok(Value::Unit);
             },
+            _ => {},
+        } }
+        if __ck <= 10 { __cl.at = 10; match name {
 
             #[cfg(target_arch = "wasm32")]
             "audio_listener"
@@ -11361,8 +11738,13 @@ impl Interpreter {
             // ── File I/O ──────────────────────────────────────────────────────
             "read_file" | "อ่านไฟล์" | "خواندن_فایل" | "اقرأ_الملف" | "קרא_קובץ" | "فائل_پڑھو" =>
             {
+                // web: no disk — a file the page / worker registered as an asset
+                // (register_asset) reads back as text (e.g. yt_events.txt), else ""
                 #[cfg(target_arch = "wasm32")]
-                return Ok(Value::Str(String::new()));
+                {
+                    let path = self.arg_str(&args, 0, "");
+                    return Ok(Value::Str(crate::assets::get(&path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()));
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     let path = self.arg_str(&args, 0, "").replace('\\', "/");
@@ -11401,8 +11783,8 @@ impl Interpreter {
                 ling_emu::frame();
                 return Ok(Value::Unit);
             },
-            // emu_blit(x, y, w, h) — nearest-neighbour fit of the core's video
-            // into the window framebuffer.
+            // emu_blit(x, y, w, h) — fit the core's video into the window
+            // framebuffer: smooth for Dreamcast, crisp pixels for the rest.
             #[cfg(all(not(target_arch = "wasm32"), feature = "emu"))]
             "emu_blit" => {
                 let x0 = self.arg_num(&args, 0, 0.0)? as i64;
@@ -11425,6 +11807,16 @@ impl Interpreter {
                     let xmap: Vec<usize> =
                         (cx0..cx1).map(|tx| (((tx - x0) as usize) * fw) / dw as usize).collect();
                     let span = (cx1 - cx0) as usize;
+                    if c.system() == ling_emu::System::Dreamcast {
+                        let (cy0, cy1) = (y0.max(0), (y0 + dh).min(gh));
+                        if cy1 > cy0 {
+                            let gw = gw as usize;
+                            let dst = &mut gfx.buffer[cy0 as usize * gw..cy1 as usize * gw];
+                            let at = ((cx0 - x0) as usize, (cy0 - y0) as usize);
+                            ling_emu::scale::smooth((fb, fw, fh), dst, gw, (cx0 as usize, span), at, (dw as usize, dh as usize));
+                        }
+                        return;
+                    }
                     let mut prev: Option<(usize, usize)> = None; // (source row, dest offset)
                     for dy in 0..dh {
                         let ty = y0 + dy;
@@ -11853,6 +12245,9 @@ impl Interpreter {
                 let id = self.terrain_grid_jobs.start(bx, bz, cell, rad);
                 return Ok(Value::Str(id));
             },
+            _ => {},
+        } }
+        if __ck <= 11 { __cl.at = 11; match name {
             // terrain_grid_poll(jobId) — non-blocking. While the job named
             // by terrain_grid_start is still running (or the id is unknown/
             // already consumed), returns an empty list; a caller checks
@@ -12120,10 +12515,23 @@ impl Interpreter {
                 let bodies = web::get_all_blocking(&urls);
                 return Ok(Value::List(std::rc::Rc::new(bodies.into_iter().map(Value::Str).collect())));
             },
+            // cookie_jar_* / http_fetch / http_last_*: the browser cookie jar (runtime/cookiejar.rs)
+            #[cfg(all(not(target_arch = "wasm32"), feature = "web"))]
+            n if cookiejar::handles(n) => {
+                let mut st = self.last_http_status;
+                let v = cookiejar::call(n, &args, &mut st);
+                self.last_http_status = st;
+                return Ok(v);
+            },
             // http_request_async / ws_* / json_* / rsa_oaep_*: app clients (runtime/netx.rs)
             #[cfg(all(not(target_arch = "wasm32"), feature = "web"))]
             n if netx::handles(n) => {
                 return Ok(netx::call(n, &args));
+            },
+            // lingjs_*: LingJS, Ling's JavaScript engine (runtime/lingjs.rs)
+            #[cfg(all(not(target_arch = "wasm32"), feature = "web"))]
+            n if lingjs::handles(n) => {
+                return Ok(lingjs::call(n, &args));
             },
             #[cfg(all(not(target_arch = "wasm32"), feature = "web"))]
             "http_get_status" => {
@@ -12538,6 +12946,9 @@ impl Interpreter {
                     out.into_iter().map(|v| Value::Number(v as f64)).collect(),
                 )));
             },
+            _ => {},
+        } }
+        if __ck <= 12 { __cl.at = 12; match name {
             // nn_train(handle, [inputs], [targets][, lr]) → loss
             #[cfg(all(not(target_arch = "wasm32"), feature = "ai"))]
             "nn_train"
@@ -13233,6 +13644,9 @@ impl Interpreter {
                     .unwrap_or_default();
                 return Ok(Value::Str(ext));
             },
+            _ => {},
+        } }
+        if __ck <= 13 { __cl.at = 13; match name {
             // ── user scripts: plain Ling files loaded and run while the program runs ──
             // script_load(path) -> [ok, message, stem]: parses the file and registers its functions. A script named `arp.ling` may only define
             // functions that start with `arp_` (so scripts cannot replace the program's own functions); loading it again replaces them.
@@ -13965,6 +14379,9 @@ impl Interpreter {
                 .is_ok();
                 return Ok(Value::Bool(ok));
             },
+            _ => {},
+        } }
+        if __ck <= 14 { __cl.at = 14; match name {
             // icon_convert_to_png(src_path, out_path, size) -> bool. Rasterizes any
             // ling-icon-supported source (.svg/.png/.jpg/.bmp/.ico) to a single
             // size×size PNG — used to turn a package manifest's icon into a web avatar.
@@ -14647,6 +15064,9 @@ impl Interpreter {
                 }
                 return Ok(Value::Unit);
             },
+            _ => {},
+        } }
+        if __ck <= 15 { __cl.at = 15; match name {
 
             // tex_gradient(x, y, w, h, angle_deg, r1,g1,b1, r2,g2,b2)
             "tex_gradient"
@@ -15348,6 +15768,9 @@ impl Interpreter {
                     len,
                 ))));
             },
+            _ => {},
+        } }
+        if __ck <= 16 { __cl.at = 16; match name {
             // Ed25519 signing keypair (issuer identity) → integer handle.
             #[cfg(all(not(target_arch = "wasm32"), feature = "crypto"))]
             "ed25519_keygen"
@@ -15681,7 +16104,13 @@ impl Interpreter {
                 let ok = base64::engine::general_purpose::STANDARD
                     .decode(b64)
                     .ok()
-                    .and_then(|bytes| std::fs::write(&path, bytes).ok())
+                    .and_then(|bytes| {
+                        // web: no disk, so it becomes an asset (image_load finds it by this path)
+                        #[cfg(target_arch = "wasm32")]
+                        return Some(crate::assets::put(&path, bytes));
+                        #[cfg(not(target_arch = "wasm32"))]
+                        std::fs::write(&path, bytes).ok()
+                    })
                     .is_some();
                 return Ok(Value::Bool(ok));
             },
@@ -16048,6 +16477,9 @@ impl Interpreter {
                     ling_animation::scalar::piston(angle, crank, rod) as f64,
                 ));
             },
+            _ => {},
+        } }
+        if __ck <= 17 { __cl.at = 17; match name {
             #[cfg(feature = "game")]
             "rack"
             | "齿条"
@@ -16750,7 +17182,7 @@ impl Interpreter {
                                     let r = (p[0] as u32 * a + br * (255 - a)) / 255;
                                     let g = (p[1] as u32 * a + bg_g * (255 - a)) / 255;
                                     let b = (p[2] as u32 * a + bb * (255 - a)) / 255;
-                                    gfx.buffer[idx] = (r << 16) | (g << 8) | b | crate::gfx::UNLIT;
+                                    gfx.buffer[idx] = (r << 16) | (g << 8) | b | crate::gfx::UNLIT | crate::gfx::thru(bg, 1.0 - a as f32 / 255.0);
                                 }
                             }
                         }
@@ -16758,6 +17190,9 @@ impl Interpreter {
                 }
                 return Ok(Value::Unit);
             },
+            _ => {},
+        } }
+        if __ck <= 18 { __cl.at = 18; match name {
             
             // font_text(handle, x, y, px, "string") — anti-aliased *stroked* vector outline
             // in the current set_color / set_blend. (x,y) is the text box top-left.
@@ -17356,6 +17791,9 @@ impl Interpreter {
                 self.draw_ui(&ling_ui::widgets::scanlines(x, y, w0, h0, dens, line));
                 return Ok(Value::Unit);
             },
+            _ => {},
+        } }
+        if __ck <= 19 { __cl.at = 19; match name {
 
             // ── Meters ───────────────────────────────────────────────────────
                         #[cfg(feature = "ui")]
@@ -18164,6 +18602,9 @@ impl Interpreter {
                 }
                 return Ok(Value::Unit);
             },
+            _ => {},
+        } }
+        if __ck <= 20 { __cl.at = 20; match name {
 
             // ══════════════════════════════════════════════════════════════════
             // MUSIC TOOLKIT  (crates/ling-music) — decode · analysis · GM synth ·
@@ -18848,6 +19289,9 @@ impl Interpreter {
                     bands.into_iter().map(|x| Value::Number(x as f64)).collect(),
                 )));
             },
+            _ => {},
+        } }
+        if __ck <= 21 { __cl.at = 21; match name {
 
             // music_fft_groups(track_id, size=8192, groups=7) -> `groups` log-spaced loudness values
             // from a `size`-point FFT (size/2 frequency bands, 4096 for 8192) at the current playback
@@ -19547,6 +19991,9 @@ impl Interpreter {
                     Value::Number(p.z as f64),
                 ])));
             },
+            _ => {},
+        } }
+        if __ck <= 22 { __cl.at = 22; match name {
             #[cfg(all(not(target_arch = "wasm32"), feature = "game"))]
             "rb_rot"
             | "刚体旋转"
@@ -20245,6 +20692,9 @@ impl Interpreter {
                     .unwrap_or(false);
                 return Ok(Value::Bool(a));
             },
+            _ => {},
+        } }
+        if __ck <= 23 { __cl.at = 23; match name {
             #[cfg(all(not(target_arch = "wasm32"), feature = "game"))]
             "dialog_close"
             | "对话关闭"
@@ -20340,13 +20790,18 @@ impl Interpreter {
                             gfx.raw_keys_down_since[back_idx],
                             gfx.raw_keys_last_fire[back_idx],
                         );
+                        let hwnd = gfx.hwnd;
+                        // with keyboard focus, typed characters come from WM_CHAR (the OS
+                        // layout and IME); key polling only feeds Backspace then
+                        let focused = window_has_key_focus(hwnd);
+                        let composing = focused && ime_composing(hwnd);
                         if key_repeat_fire(
                             now,
                             back_down,
                             back_was,
                             &mut back_since,
                             &mut back_fire,
-                        ) {
+                        ) && !composing {
                             self.text_buffer.pop();
                         }
                         gfx.raw_keys_down_since[back_idx] = back_since;
@@ -20360,8 +20815,9 @@ impl Interpreter {
                                 (gfx.raw_keys_down_since[idx], gfx.raw_keys_last_fire[idx]);
                             // a tap that came and went between two polls counts once
                             let quick = tapped && !down && !was;
-                            if (quick || key_repeat_fire(now, down, was, &mut since, &mut fire)) && !chord {
-                                if let Some(c) = vk_char(vk, shift) {
+                            let altgr = os_key_down(0xA5);
+                            if (quick || key_repeat_fire(now, down, was, &mut since, &mut fire)) && !focused && (!chord || altgr) {
+                                if let Some(c) = vk_char_layout(vk, shift) {
                                     if self.text_buffer.chars().count() < TEXT_BUFFER_MAX {
                                         self.text_buffer.push(c);
                                     }
@@ -20371,8 +20827,10 @@ impl Interpreter {
                             gfx.raw_keys_last_fire[idx] = fire;
                             gfx.raw_keys_prev[idx] = down;
                         }
-                        if !chord {
-                            for c in crate::gfx::native_text_drain() {
+                        // without focus nothing reaches WM_CHAR; with it, every character does
+                        let typed = crate::gfx::native_text_take(now);
+                        if focused {
+                            for c in typed {
                                 if self.text_buffer.chars().count() < TEXT_BUFFER_MAX {
                                     self.text_buffer.push(c);
                                 }
@@ -20396,18 +20854,16 @@ impl Interpreter {
                     let gfx = self.gfx.borrow();
                     gfx.window.as_ref().map(|w| w.is_key_down(minifb::Key::LeftCtrl) || w.is_key_down(minifb::Key::RightCtrl) || w.is_key_down(minifb::Key::LeftAlt)).unwrap_or(false)
                 };
+                // characters come from WM_CHAR (keyboard layout, AltGr, dead keys, IME
+                // commits); the key list only supplies Backspace — mapping keys to
+                // characters here as well typed every letter twice on non-US layouts
+                let _ = (shift, chord);
                 for k in keys {
                     if k == minifb::Key::Backspace {
                         self.text_buffer.pop();
-                    } else if chord {
-                        continue;
-                    } else if let Some(c) = key_char(k, shift) {
-                        if self.text_buffer.chars().count() < TEXT_BUFFER_MAX {
-                            self.text_buffer.push(c);
-                        }
                     }
                 }
-                for c in crate::gfx::native_text_drain() {
+                for c in crate::gfx::native_text_take(crate::runtime::now_secs()) {
                     if self.text_buffer.chars().count() < TEXT_BUFFER_MAX {
                         self.text_buffer.push(c);
                     }
@@ -20486,9 +20942,18 @@ impl Interpreter {
                     }
                 }
                 drop(gfx);
+                // arg 4: shrink to this width and store a JPEG instead (a photograph to send)
+                let width = self.arg_num(&args, 4, 0.0)? as u32;
                 let mut png: Vec<u8> = Vec::new();
                 if let Some(img) = image::RgbImage::from_raw((x1 - x0) as u32, (y1 - y0) as u32, rgb) {
-                    let _ = img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png);
+                    let out = &mut std::io::Cursor::new(&mut png);
+                    if width > 0 {
+                        let (iw, ih) = img.dimensions();
+                        let small = image::imageops::resize(&img, width.min(iw), (ih * width.min(iw) / iw).max(1), image::imageops::FilterType::Triangle);
+                        let _ = small.write_to(out, image::ImageFormat::Jpeg);
+                    } else {
+                        let _ = img.write_to(out, image::ImageFormat::Png);
+                    }
                 }
                 use base64::Engine as _;
                 return Ok(Value::Str(base64::engine::general_purpose::STANDARD.encode(&png)));
@@ -20623,6 +21088,26 @@ impl Interpreter {
                     let y0 = cy.clamp(0, h as i64) as usize;
                     let x1 = (cx + cw).clamp(0, w as i64) as usize;
                     let y1 = (cy + ch).clamp(0, h as i64) as usize;
+                    if (gfx.zbuf_needs_clear || !gfx.depth_test) && x1 > x0 && y1 > y0 {
+                        // a fresh depth buffer: draw just the rectangle, in a buffer of its own
+                        let (rw, rh) = (x1 - x0, y1 - y0);
+                        let mut part: Vec<u32> = Vec::with_capacity(rw * rh);
+                        for y in y0..y1 {
+                            part.extend_from_slice(&gfx.buffer[y * w + x0..y * w + x1]);
+                        }
+                        let (bm, ba, aa) = (gfx.blend, gfx.alpha, gfx.antialias);
+                        let mut z = if gfx.depth_test { Some(vec![f32::INFINITY; rw * rh]) } else { None };
+                        let mut queue = std::mem::take(&mut gfx.depth_queue);
+                        queue.shift(-(x0 as f32), -(y0 as f32));
+                        crate::gfx::raster::set_persp_zd(gfx.camera.zdist);
+                        queue.flush(&mut part, z.as_mut(), false, rw, rh, aa);
+                        for (k, row) in part.chunks(rw).enumerate() {
+                            let at = (y0 + k) * w + x0;
+                            gfx.buffer[at..at + rw].copy_from_slice(row);
+                        }
+                        gfx.depth_queue.set_state(bm, ba);
+                        return Ok(Value::Unit);
+                    }
                     // save the rect's surroundings by saving the whole frame (simple, one copy)
                     let before = gfx.buffer.clone();
                     let dt = gfx.depth_test;
@@ -20677,6 +21162,11 @@ impl Interpreter {
             #[cfg(target_arch = "wasm32")]
             "flush_3d" | "render_3d" => {
                 let mut gfx = self.gfx.borrow_mut();
+                #[cfg(target_arch = "wasm32")]
+                if crate::gfx::wasm_gpu_frame(&gfx) {
+                    gfx.flush_gpu();
+                    return Ok(Value::Unit);
+                }
                 if !gfx.depth_queue.is_empty() {
                     let w = gfx.width;
                     let h = gfx.height;
@@ -20833,6 +21323,12 @@ impl Interpreter {
             },
             "flush_post" | "post_now" | "포스트플러시" | "后期冲刷" => {
                 let mut gfx = self.gfx.borrow_mut();
+                #[cfg(target_arch = "wasm32")]
+                if crate::gfx::wasm_gpu_frame(&gfx) {
+                    gfx.flush_gpu();
+                    gfx.post_done = true;
+                    return Ok(Value::Unit);
+                }
                 if !gfx.depth_queue.is_empty() {
                     let w = gfx.width;
                     let h = gfx.height;
@@ -20953,7 +21449,7 @@ impl Interpreter {
             },
 
             _ => {},
-        }
+        } }
 
         // `form` struct constructor: positional `Name(v0, v1, ...)`.
         if let Some(field_names) = self.structs.get(name).cloned() {

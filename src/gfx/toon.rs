@@ -56,6 +56,8 @@ pub struct ToneRamp {
     pub bezier: Option<[f32; 2]>,
     pub soft: f32,
     pub sheen: f32,
+    /// 1 = full cel bands, 0 = none: in between, textures keep some of their own tones
+    pub mix: f32,
 }
 
 impl Default for ToneRamp {
@@ -76,6 +78,7 @@ impl Default for ToneRamp {
             bezier: None,
             soft: 0.32,
             sheen: 0.65,
+            mix: 1.0,
         }
     }
 }
@@ -163,26 +166,12 @@ pub fn sample_ramp(ramp: &ToneRamp, t_in: f32) -> f32 {
     stops[last].value
 }
 
-/// Apply the tone ramp to the entire framebuffer in-place.
-///
-/// Each pixel's luminance is computed, normalised, passed through the ramp,
-/// and the RGB channels are scaled to achieve the new luminance (hue is
-/// preserved).  Black pixels (lum ≈ 0) are left untouched.
-///
-/// Pixels tagged [`crate::gfx::UNLIT`] (line/text ink, see `raster.rs`) are
-/// left exact — the tag is stripped instead of shaded, so vector lines and
-/// vector text render as flat, un-quantised colour and never cel-band-snap
-/// or flicker against the lit triangles around them.
-pub fn apply_ramp(buf: &mut [u32], width: usize, height: usize, ramp: &ToneRamp) {
-    let n = width * height;
-    if width == 0 || height == 0 || buf.len() < n {
-        return;
-    }
+const LUT_RES: f32 = 8.0;
 
-    // The brightness scale depends only on luma, so tabulate it once (1/8-luma
-    // steps) instead of walking the ramp stops for every pixel.
-    const LUT_RES: f32 = 8.0;
-    let lut: Vec<f32> = (0..=(255 * 8 + 8))
+/// The ramp as a brightness scale per luma, in 1/8-luma steps: the scale depends only on
+/// luma, so it is tabulated once instead of walking the stops for every pixel.
+pub fn ramp_lut(ramp: &ToneRamp) -> Vec<f32> {
+    (0..=(255 * 8 + 8))
         .map(|i| {
             let lum = i as f32 / LUT_RES;
             if lum < 1.5 {
@@ -199,13 +188,44 @@ pub fn apply_ramp(buf: &mut [u32], width: usize, height: usize, ramp: &ToneRamp)
             // Cap the brightening: dark pixels get a tight cap so shadow noise
             // can't blow out into scratches; everything else a moderate one.
             let maxs = if lum < 14.0 { 2.2 } else { 4.0 };
-            (new_val * 255.0 / lum).clamp(0.0, maxs)
+            1.0 + ((new_val * 255.0 / lum).clamp(0.0, maxs) - 1.0) * ramp.mix
         })
-        .collect();
+        .collect()
+}
+
+/// Apply the tone ramp to the entire framebuffer in-place.
+///
+/// Each pixel's luminance is computed, normalised, passed through the ramp,
+/// and the RGB channels are scaled to achieve the new luminance (hue is
+/// preserved).  Black pixels (lum ≈ 0) are left untouched.
+///
+/// Pixels tagged [`crate::gfx::UNLIT`] (line/text ink, see `raster.rs`) are
+/// left exact — the tag is stripped instead of shaded, so vector lines and
+/// vector text render as flat, un-quantised colour and never cel-band-snap
+/// or flicker against the lit triangles around them.
+pub fn apply_ramp(buf: &mut [u32], width: usize, height: usize, ramp: &ToneRamp) {
+    let n = width * height;
+    if width == 0 || height == 0 || buf.len() < n {
+        return;
+    }
+
+    let lut = ramp_lut(ramp);
     let empty = ramp.stops.is_empty();
+    // which brightnesses lie within reach of a band edge (the rest need no averaging)
+    let tone: Vec<f32> = (0..256).map(|l| lut[l * 8] * l as f32).collect();
+    let edges: Vec<bool> = (0..256usize)
+        .map(|l| (l.saturating_sub(24)..(l + 24).min(255)).any(|k| (tone[k + 1] - tone[k]).abs() > 4.0))
+        .collect();
+    let edges = &edges[..];
 
     #[inline]
-    fn shade(p: u32, lut: &[f32], empty: bool) -> u32 {
+    fn luma(p: u32) -> f32 {
+        0.299 * ((p >> 16) & 0xFF) as f32 + 0.587 * ((p >> 8) & 0xFF) as f32 + 0.114 * (p & 0xFF) as f32
+    }
+
+    // `near`: the pixel's left, right, upper and lower neighbours, unshaded
+    #[inline]
+    fn shade(p: u32, near: [u32; 4], lut: &[f32], edges: &[bool], empty: bool) -> u32 {
         if p & crate::gfx::UNLIT != 0 {
             return p & crate::gfx::RGB_MASK;
         }
@@ -221,28 +241,51 @@ pub fn apply_ramp(buf: &mut [u32], width: usize, height: usize, ramp: &ToneRamp)
         if lum < 1.5 {
             return p;
         }
-        let scale = lut[(lum * LUT_RES + 0.5) as usize];
+        let at = |l: f32| lut[((l * LUT_RES + 0.5) as usize).clamp(12, lut.len() - 1)];
+        let mut scale = at(lum);
+        if edges[lum as usize] {
+            // the band edges, anti-aliased: average the ramp over the brightness this pixel covers.
+            // The gentler side on each axis, so an object's outline does not count as a slope.
+            let d = near.map(|n| (luma(n) - lum).abs());
+            let w = (d[0].min(d[1]) + d[2].min(d[3])).min(40.0);
+            if w > 0.5 {
+                scale = (-2..=2).map(|i| at((lum + w * 0.3 * i as f32).max(0.0))).sum::<f32>() * 0.2;
+            }
+        }
         (((r * scale).min(255.0) as u32) << 16)
             | (((g * scale).min(255.0) as u32) << 8)
             | ((b * scale).min(255.0) as u32)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     {
         use rayon::prelude::*;
         const ROWS: usize = 32;
         let band = ROWS * width;
         let lut = &lut;
-        buf[..n].par_chunks_mut(band).for_each(|bb| {
-            for px in bb.iter_mut() {
-                *px = shade(*px, lut, empty);
-            }
-        });
+        buf[..n].par_chunks_mut(band).for_each(|bb| shade_rows(bb, width, |p, near| shade(p, near, lut, edges, empty)));
     }
 
-    #[cfg(target_arch = "wasm32")]
-    for px in buf[..n].iter_mut() {
-        *px = shade(*px, &lut, empty);
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    shade_rows(&mut buf[..n], width, |p, near| shade(p, near, &lut, edges, empty));
+}
+
+/// Shade rows in place, giving each pixel its neighbours as they were. The row above the first
+/// and below the last belong to another thread: the pixel itself stands in for them.
+fn shade_rows(rows: &mut [u32], width: usize, f: impl Fn(u32, [u32; 4]) -> u32) {
+    let mut above = rows[..width].to_vec();
+    let h = rows.len() / width;
+    for y in 0..h {
+        let (cur, below) = rows[y * width..].split_at_mut(width);
+        let mut left = cur[0];
+        for x in 0..width {
+            let p = cur[x];
+            let right = if x + 1 < width { cur[x + 1] } else { p };
+            let down = if y + 1 < h { below[x] } else { p };
+            cur[x] = f(p, [left, right, above[x], down]);
+            above[x] = p;
+            left = p;
+        }
     }
 }
 
@@ -367,7 +410,7 @@ pub fn draw_outlines(
             }
         }
     };
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     {
         use rayon::prelude::*;
         mask[..n].par_chunks_mut(width).enumerate().for_each(|(y, r)| mask_row(y, r));
@@ -376,7 +419,7 @@ pub fn draw_outlines(
         let hd = &hdist;
         buf[..n].par_chunks_mut(width).enumerate().for_each(|(y, r)| ink(hd, y, r));
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     {
         mask[..n].chunks_mut(width).enumerate().for_each(|(y, r)| mask_row(y, r));
         hdist[..n].chunks_mut(width).enumerate().for_each(|(y, r)| hdist_row(&mask, y, r));
@@ -457,14 +500,14 @@ pub fn apply_ssao(
             *cell = (1.0 - strength * (occ / TAPS.len() as f32) * 1.6).clamp(0.0, 1.0);
         }
     };
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     {
         use rayon::prelude::*;
         ao.par_chunks_mut(hw2)
             .enumerate()
             .for_each(|(hy, row)| occ_row(hy, row));
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     for (hy, row) in ao.chunks_mut(hw2).enumerate() {
         occ_row(hy, row);
     }
@@ -492,14 +535,14 @@ pub fn apply_ssao(
             *out = acc / cnt.max(1.0);
         }
     };
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     {
         use rayon::prelude::*;
         sm.par_chunks_mut(hw2)
             .enumerate()
             .for_each(|(hy, row)| smooth_row(hy, row));
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     for (hy, row) in sm.chunks_mut(hw2).enumerate() {
         smooth_row(hy, row);
     }
@@ -531,7 +574,7 @@ pub fn apply_ssao(
             *px = (r << 16) | (g << 8) | bl;
         }
     };
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     {
         use rayon::prelude::*;
         buf[..n]
@@ -539,7 +582,7 @@ pub fn apply_ssao(
             .enumerate()
             .for_each(|(y, row)| mul_row(y, row));
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     for (y, row) in buf[..n].chunks_mut(width).enumerate() {
         mul_row(y, row);
     }
@@ -672,7 +715,7 @@ pub fn apply_bloom(buf: &mut [u32], width: usize, height: usize, strength: f32, 
         }
     };
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     {
         use rayon::prelude::*;
         s.par_chunks_mut(3 * bw).enumerate().for_each(|(y, r)| down_row(y, r));
@@ -686,7 +729,7 @@ pub fn apply_bloom(buf: &mut [u32], width: usize, height: usize, strength: f32, 
             .enumerate()
             .for_each_init(|| Vec::with_capacity(3 * bw), |rowv, (y, row)| add_row(s, y, row, rowv));
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     {
         s.chunks_mut(3 * bw).enumerate().for_each(|(y, r)| down_row(y, r));
         for _ in 0..2 {
@@ -763,7 +806,7 @@ pub fn apply_fxaa(buf: &mut [u32], width: usize, height: usize) {
             *cell = (r << 16) | (g << 8) | b;
         }
     };
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     {
         use rayon::prelude::*;
         const CH: usize = 16 * 1024;
@@ -771,7 +814,7 @@ pub fn apply_fxaa(buf: &mut [u32], width: usize, height: usize) {
         let (s, l) = (&snap, &lum);
         buf[..n].par_chunks_mut(width).enumerate().for_each(|(y, row)| aa_row(s, l, y, row));
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     {
         prep((&buf[..n], (&mut snap[..], &mut lum[..])));
         for (y, row) in buf[..n].chunks_mut(width).enumerate() {

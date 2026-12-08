@@ -1,0 +1,15 @@
+[package]
+name = "ling-httpcache"
+version = "2030.0.1"
+edition = "2021"
+authors = ["Ling Lin <taellinglin@gmail.com>", "Sanny Lin <SannyLing53@gmail.com>"]
+description = "Horizon's in-memory HTTP cache: separate for each site, Cache-Control max-age only, nothing on disk (no_std + alloc, shared by the host runtime and the LingOS kernel)"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/taellinglin/ling"
+homepage = "https://ling-lang.org"
+
+[dependencies]
+
+[lib]
+name = "ling_httpcache"
+path = "src/lib.rs"

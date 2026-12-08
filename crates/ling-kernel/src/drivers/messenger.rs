@@ -168,9 +168,43 @@ fn store_path(name: &str, legacy: &str) -> String {
     }
 }
 
+/// Store files read recently: (path, contents or None = absent, when read in ms). The chat listener asks
+/// `identity_ready` on every turn while nobody is signed in, and `my_ling_id` / `local_handle` for every
+/// beacon: each was a lingfs read on the boot core -- about 26 ms on the Z590's SATA disk, several times a
+/// frame, so the sign-in screen ran at 5 fps. Writes here update the cache; entries also age out, in case
+/// something else changed the file.
+static mut STORE_CACHE: Vec<(String, Option<Vec<u8>>, u64)> = Vec::new();
+const STORE_CACHE_MS: u64 = 10_000;
+
+fn store_cache_get(path: &str) -> Option<Option<Vec<u8>>> {
+    let now = timer::now_ms();
+    let c = unsafe { &mut *(&raw mut STORE_CACHE) };
+    c.retain(|(_, _, t)| now.saturating_sub(*t) < STORE_CACHE_MS);
+    c.iter().find(|(p, _, _)| p == path).map(|(_, v, _)| v.clone())
+}
+
+fn store_cache_put(path: &str, v: Option<Vec<u8>>) {
+    let c = unsafe { &mut *(&raw mut STORE_CACHE) };
+    c.retain(|(p, _, _)| p != path);
+    if c.len() >= 16 {
+        c.remove(0);
+    }
+    c.push((String::from(path), v, timer::now_ms()));
+}
+
 /// Read a store file of any size; the first owner inherits the old root file.
 fn store_read(name: &str, legacy: &str) -> Option<Vec<u8>> {
     let path = store_path(name, legacy);
+    if let Some(v) = store_cache_get(&path) {
+        return v;
+    }
+    let v = store_read_disk(&path, legacy);
+    store_cache_put(&path, v.clone());
+    v
+}
+
+fn store_read_disk(path: &str, legacy: &str) -> Option<Vec<u8>> {
+    let path = String::from(path);
     let read = |p: &str| -> Option<Vec<u8>> {
         let size = lingfs::file_size(p)?;
         let mut buf = alloc::vec![0u8; size.max(1) + 16];
@@ -195,7 +229,14 @@ fn store_read(name: &str, legacy: &str) -> Option<Vec<u8>> {
 }
 
 fn store_write(name: &str, legacy: &str, data: &[u8]) {
-    let _ = lingfs::write_path_any(&store_path(name, legacy), data);
+    let path = store_path(name, legacy);
+    let ok = lingfs::write_path_any(&path, data).is_ok();
+    // what is on disk now (a failed write: read it again next time)
+    if ok {
+        store_cache_put(&path, Some(data.to_vec()));
+    } else {
+        unsafe { (*(&raw mut STORE_CACHE)).retain(|(p, _, _)| p != &path) };
+    }
 }
 
 /// Another account signed in: serve its identity, friends and history.
@@ -868,6 +909,11 @@ fn redial(lid: &LingId) {
 /// (so LingOS is reachable for chat without opening the window) and from the
 /// first Messenger draw (belt and suspenders).
 pub fn start() {
+    // its identity and roster are on the system drive: wait for it to unlock
+    #[cfg(target_arch = "x86_64")]
+    if !crate::diskcrypt::messenger_may_start() {
+        return;
+    }
     unsafe {
         if MSG_TASK_SPAWNED {
             return;
@@ -878,7 +924,8 @@ pub fn start() {
     // pump), so the desktop's draw never has to poll the NIC itself.
     netstack::udp_listen(MSG_PORT);
     crate::console_write(b"messenger: background listener online (chat port 41338)\n");
-    crate::proc::sched::spawn(messenger_task as *const () as usize as u64);
+    let slot = crate::proc::sched::spawn(messenger_task as *const () as usize as u64);
+    crate::proc::sched::set_name(slot, "(chat listener)");
     // The history stays sealed until someone signs in (the keyring opens it);
     // lines that arrive before that wait in memory.
 }

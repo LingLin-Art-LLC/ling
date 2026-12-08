@@ -7,7 +7,7 @@ use cranelift::codegen::ir::{FuncRef, GlobalValue, Signature};
 use cranelift::prelude::*;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{DataDescription, FuncId, Linkage, Module};
+use cranelift_module::{DataDescription, FuncId, Linkage, Module, ModuleReloc};
 use ling_mir::ir::*;
 use std::collections::HashMap;
 
@@ -18,9 +18,16 @@ pub struct JitBackend {
     builder_ctx: FunctionBuilderContext,
     func_ids: HashMap<String, FuncId>,
     func_arities: HashMap<String, usize>,
+    /// Functions whose parameters and return are all NaN-boxed, so host code
+    /// can call them through `run_function`.
+    boxed_abi: HashMap<String, bool>,
     runtime_sigs: HashMap<String, (FuncId, Signature)>,
     string_data_ids: HashMap<String, cranelift_module::DataId>,
     builtin_data_ids: HashMap<String, cranelift_module::DataId>,
+    /// The host's "permanent handle for this text" (None: literals are made
+    /// anew at every use).
+    pub literal: Option<fn(&str) -> u64>,
+    literals: HashMap<String, u64>,
     functions: Vec<MirFunction>,
     compiled_names: Vec<String>,
 }
@@ -266,7 +273,10 @@ impl JitBackend {
             flag_builder.set("opt_level", "speed").unwrap();
             flag_builder.set("enable_alias_analysis", "true").unwrap();
         }
-        flag_builder.set("enable_verifier", "false").unwrap();
+        // LING_JIT_VERIFY=1: check the generated IR (slower compiles). Without it
+        // a type mix-up in the translator is silently miscompiled.
+        let verify = std::env::var("LING_JIT_VERIFY").map_or(false, |v| v != "0");
+        flag_builder.set("enable_verifier", if verify { "true" } else { "false" }).unwrap();
         // Stack probes: a function whose frame is larger than a page (a UI's frame function with hundreds of locals) must touch
         // its stack a page at a time, or it jumps past the guard page Windows grows the stack with and faults on memory that was
         // never committed (a release-build segfault on the first call into such a function).
@@ -296,9 +306,12 @@ impl JitBackend {
             builder_ctx: FunctionBuilderContext::new(),
             func_ids: HashMap::new(),
             func_arities: HashMap::new(),
+            boxed_abi: HashMap::new(),
             runtime_sigs: HashMap::new(),
             string_data_ids: HashMap::new(),
             builtin_data_ids: HashMap::new(),
+            literal: None,
+            literals: HashMap::new(),
             functions: Vec::new(),
             compiled_names: Vec::new(),
         }
@@ -306,10 +319,21 @@ impl JitBackend {
 
     /// Compile all functions in the MIR program into JIT memory.
     pub fn compile(&mut self, program: &MirProgram) -> Result<()> {
-        let num_types = numtype::analyze(&program.mir.functions);
+        // Rewritten in place by the analysis, which then refers to these
+        // functions by address: they must stay put until all are translated.
+        let trace = std::env::var("LING_JIT_TRACE").map_or(false, |v| v != "0");
+        let t = std::time::Instant::now();
+        let mut functions = program.mir.functions.clone();
+        let num_types = numtype::analyze_native(&mut functions);
+        if trace {
+            eprintln!("jit: {} functions, number types in {} ms", functions.len(), t.elapsed().as_millis());
+        }
         self.runtime_sigs = declare_runtime_functions(&mut self.module);
 
-        let (string_ids, builtin_ids) = collect_strings(&program.mir.functions, &mut self.module);
+        let (string_ids, builtin_ids) = collect_strings(&functions, &mut self.module);
+        if let Some(make) = self.literal {
+            self.literals = string_ids.keys().map(|s| (s.clone(), make(s))).collect();
+        }
         self.string_data_ids = string_ids;
         self.builtin_data_ids = builtin_ids;
 
@@ -339,15 +363,13 @@ impl JitBackend {
                     > max_stmts
         };
 
-        for func in &program.mir.functions {
+        for func in &functions {
             if oversized(func) {
                 continue;
             }
-            let mut sig = self.module.make_signature();
-            for _ in 0..func.arg_count {
-                sig.params.push(AbiParam::new(types::I64));
-            }
-            sig.returns.push(AbiParam::new(types::I64));
+            let sig = self.signature(func, &num_types);
+            self.boxed_abi.insert(func.name.clone(), sig.params.iter().chain(&sig.returns).all(|p| p.value_type == types::I64)
+                && (0..=func.arg_count).all(|l| !num_types.local_is_int(&func.name, l)));
             let id = self
                 .module
                 .declare_function(&func.name, Linkage::Export, &sig)
@@ -356,16 +378,26 @@ impl JitBackend {
             self.func_arities.insert(func.name.clone(), func.arg_count);
         }
 
-        for func in &program.mir.functions {
-            if oversized(func) {
-                continue;
+        // Lowering needs the module, so it runs here one function at a time;
+        // Cranelift's own work needs only the ISA and is spread over the cores,
+        // a batch at a time to bound memory. Definitions go in in order, so the
+        // layout is the same on every run.
+        let t = std::time::Instant::now();
+        let todo: Vec<&MirFunction> = functions.iter().filter(|f| !oversized(f)).collect();
+        for batch in todo.chunks(2048) {
+            let lowered = batch.iter().map(|f| self.translate_function(f, &num_types)).collect();
+            if trace {
+                eprintln!("jit: batch lowered at {} ms", t.elapsed().as_millis());
             }
-            self.translate_function(func, &num_types);
+            self.define_all(lowered, batch, trace);
+        }
+        if trace {
+            eprintln!("jit: code generated in {} ms", t.elapsed().as_millis());
         }
 
         self.module.finalize_definitions().unwrap();
 
-        self.functions = program.mir.functions.clone();
+        self.functions = functions;
         for func in &program.mir.functions {
             self.compiled_names.push(func.name.clone());
         }
@@ -373,7 +405,60 @@ impl JitBackend {
         Ok(())
     }
 
-    fn translate_function(&mut self, func: &MirFunction, nt: &NumberTypes) {
+    /// Proven floats travel in float registers; integers and boxed values are
+    /// both `i64`.
+    fn signature(&self, func: &MirFunction, nt: &NumberTypes) -> Signature {
+        let ty = |l| if nt.local_is_float(&func.name, l) { types::F64 } else { types::I64 };
+        let mut sig = self.module.make_signature();
+        sig.params.extend((1..=func.arg_count).map(|l| AbiParam::new(ty(l))));
+        sig.returns.push(AbiParam::new(ty(0)));
+        sig
+    }
+
+    /// Compile lowered functions on several threads and add them to the module.
+    fn define_all(&mut self, lowered: Vec<(FuncId, cranelift::codegen::Context)>, names: &[&MirFunction], trace: bool) {
+        use cranelift::codegen::control::ControlPlane;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        type Code = (u64, Vec<u8>, Vec<ModuleReloc>);
+
+        let isa = self.module.isa();
+        let jobs: Vec<Mutex<Option<(FuncId, cranelift::codegen::Context)>>> =
+            lowered.into_iter().map(|j| Mutex::new(Some(j))).collect();
+        let done: Vec<Mutex<Option<(FuncId, Code)>>> = jobs.iter().map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        let work = || loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(job) = jobs.get(i) else { break };
+            let (fid, mut ctx) = job.lock().unwrap().take().unwrap();
+            let t = std::time::Instant::now();
+            if let Err(e) = ctx.compile(isa, &mut ControlPlane::default()) {
+                panic!("JIT codegen failed in {}: {:?}", e.func.name, e.inner);
+            }
+            if trace && t.elapsed().as_millis() >= 50 {
+                eprintln!("jit:   {}: cranelift {} ms", names[i].name, t.elapsed().as_millis());
+            }
+            let code = ctx.compiled_code().unwrap();
+            let relocs =
+                code.buffer.relocs().iter().map(|r| ModuleReloc::from_mach_reloc(r, &ctx.func, fid)).collect();
+            let out = (code.buffer.alignment as u64, code.code_buffer().to_vec(), relocs);
+            *done[i].lock().unwrap() = Some((fid, out));
+        };
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16).min(jobs.len());
+        std::thread::scope(|s| {
+            for _ in 1..threads {
+                // a huge function recurses deeply; no thread is fine, this one works too
+                let _ = std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, &work);
+            }
+            work();
+        });
+        for d in done {
+            let (fid, (align, bytes, relocs)) = d.into_inner().unwrap().unwrap();
+            self.module.define_function_bytes(fid, align, &bytes, &relocs).unwrap();
+        }
+    }
+
+    fn translate_function(&mut self, func: &MirFunction, nt: &NumberTypes) -> (FuncId, cranelift::codegen::Context) {
         // LING_MIR_DUMP=<name|*>: print the optimized MIR the JIT receives for one
         // function (or all), for debugging mis-lowered shapes.
         if std::env::var("LING_MIR_DUMP").map_or(false, |v| v == func.name || v == "*") {
@@ -381,12 +466,7 @@ impl JitBackend {
         }
         let &fid = self.func_ids.get(&func.name).unwrap();
         let mut ctx = self.module.make_context();
-        let mut sig = self.module.make_signature();
-        for _ in 0..func.arg_count {
-            sig.params.push(AbiParam::new(types::I64));
-        }
-        sig.returns.push(AbiParam::new(types::I64));
-        ctx.func.signature = sig;
+        ctx.func.signature = self.signature(func, nt);
 
         let mut builder = FunctionBuilder::new(&mut ctx.func, &mut self.builder_ctx);
         let blocks: Vec<Block> = func
@@ -397,16 +477,22 @@ impl JitBackend {
         let max_local = max_local_index(func);
         let mut vars: HashMap<Local, Variable> = HashMap::new();
         for i in 0..=max_local {
-            vars.insert(Local(i), builder.declare_var(types::I64));
+            let ty = if nt.local_is_float(&func.name, i) { types::F64 } else { types::I64 };
+            vars.insert(Local(i), builder.declare_var(ty));
         }
 
+        // Only the symbols this function uses: all of the program's, in every
+        // function, made start-up quadratic (see aot.rs FuncRefs).
+        let refs = super::aot::collect_func_refs(func);
         let mut string_gvs: HashMap<String, GlobalValue> = HashMap::new();
-        for (s, &data_id) in &self.string_data_ids {
+        for s in &refs.strings {
+            let Some(&data_id) = self.string_data_ids.get(s) else { continue };
             let gv = self.module.declare_data_in_func(data_id, builder.func);
             string_gvs.insert(s.clone(), gv);
         }
         let mut builtin_gvs: HashMap<String, GlobalValue> = HashMap::new();
-        for (s, &data_id) in &self.builtin_data_ids {
+        for s in &refs.names {
+            let Some(&data_id) = self.builtin_data_ids.get(s) else { continue };
             let gv = self.module.declare_data_in_func(data_id, builder.func);
             builtin_gvs.insert(s.clone(), gv);
         }
@@ -417,36 +503,50 @@ impl JitBackend {
             runtime_refs.insert(name.clone(), fr);
         }
         let mut func_refs: HashMap<String, FuncRef> = HashMap::new();
-        for (name, &id) in &self.func_ids {
+        for name in &refs.names {
+            let Some(&id) = self.func_ids.get(name) else { continue };
             let fr = self.module.declare_func_in_func(id, builder.func);
             func_refs.insert(name.clone(), fr);
         }
 
-        let func_arities = self.func_arities.clone();
         // Ownership-based frees (see TransCtx::frees). LING_JIT_FREE=0 restores
         // the old leak-everything behaviour as a kill switch. The sweep is every
         // local that could hold a heap box: whatever numtype didn't prove to be
         // an integer or a strict bool (those are immediates, never boxed).
         let frees = std::env::var("LING_JIT_FREE").map_or(true, |v| v != "0");
+        let written: std::collections::HashSet<usize> = func
+            .basic_blocks
+            .iter()
+            .flat_map(|bb| &bb.statements)
+            .filter_map(|s| match &s.kind {
+                StatementKind::Assign(l, _) => Some(l.0),
+                _ => None,
+            })
+            .collect();
         let boxed_sweep: Vec<usize> = if frees {
             (1..=max_local)
-                .filter(|&i| !nt.local_is_int(&func.name, i))
+                // an unwritten slot (inlining leaves plenty) holds nothing to free
+                .filter(|i| *i <= func.arg_count || written.contains(i))
+                .filter(|&i| !nt.local_is_int(&func.name, i) && !nt.local_is_float(&func.name, i))
                 .filter(|&i| !nt.operand_is_bool(&func.name, &Operand::Copy(Local(i))))
                 .collect()
         } else {
             Vec::new()
         };
+        let consumable = super::translate::consume_sites(func);
         let tctx = TransCtx {
             vars: &vars,
             string_gvs: &string_gvs,
             builtin_gvs: &builtin_gvs,
             runtime_refs: &runtime_refs,
             func_refs: &func_refs,
-            func_arities: &func_arities,
+            func_arities: &self.func_arities,
+            literals: self.literal.is_some().then_some(&self.literals),
             nt,
             fname: &func.name,
             frees,
             boxed_sweep: &boxed_sweep,
+            consumable: &consumable,
         };
         let trace = std::env::var("LING_JIT_TRACE").map_or(false, |v| v != "0");
         let t0 = std::time::Instant::now();
@@ -460,16 +560,10 @@ impl JitBackend {
         if trace {
             eprintln!("jit: {} ({} blocks)", func.name, func.basic_blocks.len());
         }
-        let t1 = std::time::Instant::now();
-        self.module.define_function(fid, &mut ctx).unwrap();
-        if trace && (t_build + t1.elapsed()).as_millis() >= 50 {
-            eprintln!(
-                "jit:   {} lowered in {} ms, cranelift in {} ms",
-                func.name,
-                t_build.as_millis(),
-                t1.elapsed().as_millis()
-            );
+        if trace && t_build.as_millis() >= 50 {
+            eprintln!("jit:   {} lowered in {} ms", func.name, t_build.as_millis());
         }
+        (fid, ctx)
     }
 
     pub fn get_function(&mut self, name: &str) -> Option<*const u8> {
@@ -495,13 +589,18 @@ impl JitBackend {
         match self.get_function(&main_name) {
             Some(ptr) => {
                 let func: unsafe extern "C" fn() -> u64 = unsafe { std::mem::transmute(ptr) };
-                Ok(unsafe { func() })
+                let out = unsafe { func() };
+                super::fnprof::finish();
+                Ok(out)
             },
             None => Ok(runtime::TAG_UNIT),
         }
     }
 
     pub fn run_function(&mut self, name: &str, args: &[u64]) -> Result<u64> {
+        if self.boxed_abi.get(name) == Some(&false) {
+            anyhow::bail!("`{name}` was compiled with unboxed numbers and can't be called from the host");
+        }
         let fn_ptr = match self.get_function(name) {
             Some(p) => p,
             None => return Ok(runtime::TAG_UNIT),

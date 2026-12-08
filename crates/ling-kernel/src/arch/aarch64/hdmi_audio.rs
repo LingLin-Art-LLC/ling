@@ -200,7 +200,7 @@ static mut FX: [i16; BLOCK_FRAMES * 2] = [0; BLOCK_FRAMES * 2];
 fn fill_block(st: &mut State, idx: usize, with_daw: bool) {
     let base = st.ring + (idx * BLOCK_BYTES) as u64;
     let now = now_ms();
-    let src: Option<&[i16]> = if st.tone_until_ms > now || !with_daw { None } else { crate::lingdaw::block(BLOCK_FRAMES) };
+    let src: Option<&[i16]> = if st.tone_until_ms > now || !with_daw { None } else { crate::lingdaw::block_clocked(BLOCK_FRAMES, BLOCKS * BLOCK_FRAMES) };
     // Programs' sound effects and music (drivers::sfx), on top of the engine.
     let fx = unsafe { &mut *(&raw mut FX) };
     fx.fill(0);

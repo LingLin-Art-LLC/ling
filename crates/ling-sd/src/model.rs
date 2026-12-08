@@ -7,7 +7,7 @@ use crate::sample::{self, Host, Table};
 use crate::st::{SafeTensors, Source};
 use crate::tok::Tokenizer;
 use crate::unet::UNet;
-use crate::vae::Vae;
+use crate::vae::{Encoder, Vae};
 use crate::Error;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -21,6 +21,8 @@ pub struct Model {
     pub clip: Clip,
     pub unet: UNet,
     pub vae: Vae,
+    /// the VAE encoder (img2img); None when the checkpoint was pruned without it
+    pub encoder: Option<Encoder>,
     pub tok: Tokenizer,
     pub eng: Eng,
     /// bytes of weights held
@@ -43,6 +45,8 @@ pub struct Params {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Stage {
     Text,
+    /// img2img: the init picture through the VAE encoder
+    Encoding,
     Sampling,
     Decoding,
 }
@@ -63,6 +67,11 @@ pub struct Image {
     pub seed: u64,
     /// the WebUI's `parameters` text
     pub info: String,
+}
+
+/// The VAE tensors the engine loads: the decoder and, for img2img, the encoder.
+fn is_vae_weight(k: &str) -> bool {
+    ["first_stage_model.decoder.", "first_stage_model.post_quant_conv.", "first_stage_model.encoder.", "first_stage_model.quant_conv."].iter().any(|p| k.starts_with(p))
 }
 
 /// What a checkpoint holds, without loading it: Ok(bytes of weights to load) or why it cannot be used.
@@ -90,7 +99,7 @@ pub fn check(st: &SafeTensors) -> Result<u64, Error> {
     }
     let mut total = 0u64;
     for (k, v) in &st.tensors {
-        if k.starts_with(UNET) || k.starts_with(CLIP) || k.starts_with(CLIP_ALT) || k.starts_with("first_stage_model.decoder.") || k.starts_with("first_stage_model.post_quant_conv.") {
+        if k.starts_with(UNET) || k.starts_with(CLIP) || k.starts_with(CLIP_ALT) || is_vae_weight(k) {
             // stored as f16 whatever the file's type
             total += (v.bytes / v.dtype.size() as u64) * 2;
         }
@@ -106,7 +115,7 @@ impl Model {
         check(&st)?;
         let mut file_total = 0u64;
         for (k, v) in &st.tensors {
-            if k.starts_with(UNET) || k.starts_with(CLIP) || k.starts_with(CLIP_ALT) || k.starts_with("first_stage_model.decoder.") || k.starts_with("first_stage_model.post_quant_conv.") {
+            if k.starts_with(UNET) || k.starts_with(CLIP) || k.starts_with(CLIP_ALT) || is_vae_weight(k) {
                 file_total += v.bytes;
             }
         }
@@ -114,7 +123,7 @@ impl Model {
         let mut eng = Eng::new();
         let clip_prefix = if st.tensors.keys().any(|k| k.starts_with(CLIP)) { CLIP } else { CLIP_ALT };
         let mut done = 0u64;
-        let (clip, unet, vae);
+        let (clip, unet, vae, encoder);
         {
             let mut prog = |d: u64| progress(d, file_total);
             let mut l = Loader { st: &st, src, arena: &mut arena, prefix: clip_prefix.to_string(), done, progress: &mut prog };
@@ -123,12 +132,13 @@ impl Model {
             unet = UNet::load(&mut l)?;
             l.prefix = VAE.to_string();
             vae = Vae::load(&mut l)?;
+            encoder = if Encoder::present(&l) { Some(Encoder::load(&mut l)?) } else { None };
             done = l.done;
         }
         let _ = done;
         eng.trim();
         let weight_bytes = arena.bytes;
-        Ok(Model { clip, unet, vae, tok, eng, weight_bytes, _arena: arena })
+        Ok(Model { clip, unet, vae, encoder, tok, eng, weight_bytes, _arena: arena })
     }
 
     /// (cond, uncond) prompt contexts.
@@ -156,10 +166,28 @@ impl Model {
     }
 
     pub fn txt2img(&mut self, p: &Params, cb: &mut dyn FnMut(&Progress) -> bool) -> Result<Image, Error> {
+        self.generate(p, None, cb)
+    }
+
+    /// img2img: `init` is RGB bytes of exactly `p.width` x `p.height` (the caller resizes); `denoise` (0..1) is how much of it is
+    /// redrawn. Like the WebUI (and the host engine): a schedule of `p.steps`, of which the last `steps * denoise` run, from the
+    /// encoded picture plus noise at that point's sigma.
+    pub fn img2img(&mut self, p: &Params, init: &[u8], denoise: f32, cb: &mut dyn FnMut(&Progress) -> bool) -> Result<Image, Error> {
+        if init.len() != p.width * p.height * 3 {
+            return Err(alloc::format!("img2img: the init picture must be {}x{} RGB", p.width, p.height));
+        }
+        if self.encoder.is_none() {
+            return Err("this checkpoint has no VAE encoder (a pruned file), so it cannot do img2img; use another checkpoint".to_string());
+        }
+        self.generate(p, Some((init, denoise.clamp(0.0, 1.0))), cb)
+    }
+
+    fn generate(&mut self, p: &Params, init: Option<(&[u8], f32)>, cb: &mut dyn FnMut(&Progress) -> bool) -> Result<Image, Error> {
         if p.width % 64 != 0 || p.height % 64 != 0 || p.width < 64 || p.height < 64 {
             return Err("width and height must be multiples of 64".to_string());
         }
         crate::kern::set_cancel(false);
+        crate::kern::prof_reset();
         let (sampler, schedule, sname) = sample::parse(&p.sampler);
         let steps = p.steps.clamp(1, 150);
         cb(&Progress { stage: Stage::Text, step: 0, steps, preview: None });
@@ -169,8 +197,27 @@ impl Model {
         let mut rng = StdRng::seed_from_u64(p.seed);
         let mut noise = Vec::new();
         rng.randn(4 * lh * lw, &mut noise);
-        let sig = table.sigmas(steps, schedule);
-        let x: Vec<f32> = noise.iter().map(|v| (*v as f64 * sig[0]) as f32).collect();
+        let all = table.sigmas(steps, schedule);
+        let (sig, x): (Vec<f64>, Vec<f32>) = match init {
+            None => {
+                let x = noise.iter().map(|v| (*v as f64 * all[0]) as f32).collect();
+                (all, x)
+            },
+            Some((rgb, denoise)) => {
+                cb(&Progress { stage: Stage::Encoding, step: 0, steps, preview: None });
+                let enc = self.encoder.as_ref().ok_or("no VAE encoder")?;
+                let lat = enc.encode(&mut self.eng, rgb, p.width, p.height).to_chw();
+                if crate::kern::cancelled() {
+                    return Err("stopped".to_string());
+                }
+                let n = ((steps as f64 * denoise as f64) as usize).clamp(1, steps);
+                let s = all[steps - n..].to_vec();
+                let x = lat.iter().zip(noise.iter()).map(|(l, z)| (*l as f64 + *z as f64 * s[0]) as f32).collect();
+                (s, x)
+            },
+        };
+        // the steps that actually run (img2img: steps * denoise)
+        let steps = sig.len() - 1;
         struct D<'a> {
             m: &'a mut Model,
             cond: &'a Act,
@@ -212,9 +259,10 @@ impl Model {
         let z = Act::from_chw(4, lh, lw, &lat);
         let (rgb, w, h) = self.vae.decode(&mut self.eng, &z);
         self.eng.trim();
+        let denoise = init.map(|(_, d)| alloc::format!(", Denoising strength: {d}")).unwrap_or_default();
         let info = alloc::format!(
-            "{}\nNegative prompt: {}\nSteps: {}, Sampler: {}, CFG scale: {}, Seed: {}, Size: {}x{}, Clip skip: {}, Engine: LingOS CPU",
-            p.prompt, p.negative, steps, sname, p.cfg, p.seed, p.width, p.height, p.clip_skip.max(1)
+            "{}\nNegative prompt: {}\nSteps: {}, Sampler: {}, CFG scale: {}, Seed: {}, Size: {}x{}, Clip skip: {}{}, Engine: LingOS CPU",
+            p.prompt, p.negative, p.steps.clamp(1, 150), sname, p.cfg, p.seed, p.width, p.height, p.clip_skip.max(1), denoise
         );
         Ok(Image { rgb, w, h, seed: p.seed, info })
     }

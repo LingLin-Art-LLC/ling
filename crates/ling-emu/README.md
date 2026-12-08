@@ -37,6 +37,25 @@ A simulation test pushes a bursty producer 1 % off the device clock for 60 s
 and asserts no underruns, bounded latency and a smooth 440 Hz sine; with rate
 control disabled the same test fails (buffer grows to ~650 ms).
 
+## Dreamcast core — bring-up
+
+SH-4 interpreter (`tests/sh4_vectors.rs`: 113,430 of 113,450 SingleStepTests
+vectors; the rest are NaN/denormal cases), Holly interrupts/DMA, a threaded
+tile renderer for the PowerVR2 (per-pixel sorted translucency, VQ/paletted/
+twiddled/mipmapped textures, fog), AICA (ARM7 + 64 channels), controller and
+VMU. Loads `.elf`, `.gdi`, `.cue`, `.cdi` and `.chd`; BIOS calls are emulated, so no
+BIOS dump is needed. Probe: `examples/dc_probe.rs`.
+
+Tested with homebrew and one commercial game, Napple Tale (from `.gdi`, `.chd`
+and an unscrambled `.cdi` rip). Missing: modifier volumes, bump maps, AICA DSP /
+filters / LFO, CD audio, GD-ROM streaming reads and register-level GD-ROM
+access, MMU, and an SH-4 recompiler.
+
+## Saves
+
+`<rom>.sav` beside the game: SNES SRAM, N64 EEPROM/SRAM/FlashRAM (raw images),
+Dreamcast VMU (128 KB image).
+
 ## N64 core — current state (bring-up)
 
 Working today:

@@ -36,6 +36,7 @@ pub fn transmit(buf: &[u8]) -> bool {
     };
     if ok {
         crate::kstats::net_tx(buf.len());
+        crate::drivers::netmon::frame(buf, true);
     }
     ok
 }
@@ -48,6 +49,7 @@ pub fn receive(out: &mut [u8]) -> Option<usize> {
     };
     if let Some(n) = r {
         crate::kstats::net_rx(n);
+        crate::drivers::netmon::frame(&out[..n], false);
     }
     r
 }

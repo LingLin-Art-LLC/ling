@@ -18,3 +18,8 @@ pub mod packages;
 pub mod users;
 // Optional two-factor sign-in (TOTP + recovery codes) for accounts.
 pub mod twofa;
+pub mod seckey;
+// SSH keys approved (with a touch of the account's security key) for publickey logins.
+pub mod sshkeys;
+// Security keys for apps (Ling Wallet, Ling Messenger): keyslots for an app secret.
+pub mod appkeys;

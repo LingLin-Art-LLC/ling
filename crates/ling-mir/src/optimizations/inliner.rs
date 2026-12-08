@@ -3,6 +3,54 @@ use rustc_hash::FxHashMap as HashMap;
 
 pub struct Inliner;
 
+/// Expand a small self-recursive function into itself a few levels deep, so
+/// most of its calls become straight-line code (what GCC does to `fib`). The
+/// calls left at the bottom still recurse, so behaviour is unchanged.
+pub fn inline_self_recursion(func: &mut MirFunction) {
+    const LEVELS: usize = 2;
+    const MAX_STMTS: usize = 16;
+    const MAX_BLOCKS: usize = 8;
+    const MAX_CALLS: usize = 2;
+    let original = func.clone();
+    let self_call = |s: &Statement| match &s.kind {
+        StatementKind::Assign(
+            _,
+            Rvalue::Call { func: Operand::Constant(Constant::Function(n)), args },
+        ) if *n == original.name && args.len() == original.arg_count => Some(args.clone()),
+        _ => None,
+    };
+    let stmts = || original.basic_blocks.iter().flat_map(|b| &b.statements);
+    let calls = stmts().filter(|s| self_call(s).is_some()).count();
+    if calls == 0
+        || calls > MAX_CALLS
+        || stmts().count() > MAX_STMTS
+        || original.basic_blocks.len() > MAX_BLOCKS
+    {
+        return;
+    }
+    for _ in 0..LEVELS {
+        // Only the calls present now; the copies bring the next level's.
+        let here = func.basic_blocks.iter().flat_map(|b| &b.statements);
+        let mut left = here.filter(|s| self_call(s).is_some()).count();
+        // Last call first: inlining splits the block after the call, so
+        // everything before it keeps its place.
+        let mut b = func.basic_blocks.len();
+        while b > 0 && left > 0 {
+            b -= 1;
+            while let Some((i, args)) = func.basic_blocks[b]
+                .statements
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(i, s)| Some((i, self_call(s)?)))
+            {
+                Inliner.perform_inline(func, b, i, &original, &args);
+                left -= 1;
+            }
+        }
+    }
+}
+
 impl Default for Inliner {
     fn default() -> Self {
         Self::new()

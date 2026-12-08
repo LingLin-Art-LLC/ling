@@ -40,13 +40,72 @@ fn rows_per_chunk(rows: usize, row_bytes: usize) -> usize {
     best
 }
 
+/// Where weight chunks may live besides the heap: `(alloc, free)`. An embedder with memory the general allocator cannot reach
+/// (LingOS: the RAM above 4 GiB, which on a 64 GB PC is where an 8 GB model fits) hands it out here; `alloc` returning None (or no
+/// hook) falls back to the heap.
+static mut CHUNK_HOOK: Option<(fn(usize) -> Option<*mut u8>, fn(*mut u8, usize))> = None;
+
+pub fn set_chunk_alloc(alloc: fn(usize) -> Option<*mut u8>, free: fn(*mut u8, usize)) {
+    unsafe { CHUNK_HOOK = Some((alloc, free)) };
+}
+
+/// One piece of a weight tensor: a heap buffer, or `len` bytes from the embedder's [`set_chunk_alloc`] (given back on drop).
+pub struct Chunk {
+    ptr: *mut u8,
+    len: usize,
+    heap: Option<Vec<u8>>,
+}
+
+// the bytes are written once at load and only read after that
+unsafe impl Send for Chunk {}
+unsafe impl Sync for Chunk {}
+
+impl Chunk {
+    fn new(len: usize) -> Chunk {
+        if let Some((alloc, _)) = unsafe { CHUNK_HOOK } {
+            if let Some(ptr) = alloc(len) {
+                return Chunk { ptr, len, heap: None };
+            }
+        }
+        Chunk::from_vec(vec![0u8; len])
+    }
+
+    fn from_vec(mut v: Vec<u8>) -> Chunk {
+        // a Vec's buffer does not move when the Vec itself does
+        Chunk { ptr: v.as_mut_ptr(), len: v.len(), heap: Some(v) }
+    }
+}
+
+impl core::ops::Deref for Chunk {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl core::ops::DerefMut for Chunk {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        if self.heap.is_none() {
+            if let Some((_, free)) = unsafe { CHUNK_HOOK } {
+                free(self.ptr, self.len);
+            }
+        }
+    }
+}
+
 pub struct QTensor {
     pub dtype: DType,
     pub rows: usize,
     pub cols: usize,
     row_bytes: usize,
     rows_per_chunk: usize,
-    chunks: Vec<Vec<u8>>,
+    chunks: Vec<Chunk>,
 }
 
 impl QTensor {
@@ -64,7 +123,7 @@ impl QTensor {
         let mut start = 0;
         while start < rows {
             let n = rows_per_chunk.min(rows - start);
-            let mut v = vec![0u8; n * row_bytes];
+            let mut v = Chunk::new(n * row_bytes);
             src.read_at(abs + (start * row_bytes) as u64, &mut v)?;
             chunks.push(v);
             start += n;
@@ -76,7 +135,7 @@ impl QTensor {
     pub fn from_f32(rows: usize, cols: usize, data: &[f32]) -> QTensor {
         assert_eq!(data.len(), rows * cols);
         let bytes: Vec<u8> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
-        QTensor { dtype: DType::F32, rows, cols, row_bytes: cols * 4, rows_per_chunk: rows, chunks: vec![bytes] }
+        QTensor { dtype: DType::F32, rows, cols, row_bytes: cols * 4, rows_per_chunk: rows, chunks: vec![Chunk::from_vec(bytes)] }
     }
 
     #[inline]
@@ -232,8 +291,144 @@ impl XBatch {
     }
 }
 
+// ── SIMD dot products (x86-64, chosen at run time) ───────────────────────────────
+
+static SIMD: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// No SIMD beyond the build's baseline (portable code).
+pub const SIMD_NONE: u8 = 0;
+/// AVX2 + FMA + F16C: the Q8_0 dot product 32 bytes at a time (vpmaddubsw + vpmaddwd).
+pub const SIMD_AVX2: u8 = 1;
+/// AVX-512 VNNI (+ VL, BW) on top of AVX2: vpdpbusd does the byte products and their sums of four in one instruction.
+pub const SIMD_VNNI: u8 = 2;
+
+/// Which dot-product kernels to use. The embedder checks CPUID *and* that the OS enabled the state (XCR0: YMM for AVX2, opmask +
+/// ZMM for AVX-512); a level the CPU lacks is undefined behaviour (#UD).
+pub fn set_simd(level: u8) {
+    SIMD.store(level.min(SIMD_VNNI), core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn simd() -> u8 {
+    SIMD.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// "AVX-512 VNNI", "AVX2" or "portable", for status lines.
+pub fn simd_name() -> &'static str {
+    match simd() {
+        SIMD_VNNI => "AVX-512 VNNI",
+        SIMD_AVX2 => "AVX2",
+        _ => "portable",
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn f16_scale(blk: *const u8) -> f32 {
+    use core::arch::x86_64::*;
+    let bits = u16::from_le_bytes([*blk, *blk.add(1)]);
+    _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(bits as i32)))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn hsum256(v: core::arch::x86_64::__m256) -> f32 {
+    use core::arch::x86_64::*;
+    let s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+    let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    let s = _mm_add_ss(s, _mm_movehdup_ps(s));
+    _mm_cvtss_f32(s)
+}
+
+/// Q8_0 row . Q8_0 vector with AVX2. Signed x signed bytes: vpmaddubsw wants unsigned x signed, so it gets |x| and w with x's
+/// sign moved onto it (vpsignb) -- the products are the same. |x| <= 127 (the activations are quantized to +-127) and
+/// |w| <= 127, so a pair sum stays below i16's limit.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_q8_0_avx2(row: &[u8], qx: &[i8], dx: &[f32]) -> f32 {
+    use core::arch::x86_64::*;
+    let nb = (row.len() / 34).min(qx.len() / 32).min(dx.len());
+    let (rp, xp) = (row.as_ptr(), qx.as_ptr());
+    let ones = _mm256_set1_epi16(1);
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut b = 0;
+    while b < nb {
+        let blk = rp.add(b * 34);
+        let w = _mm256_loadu_si256(blk.add(2) as *const __m256i);
+        let x = _mm256_loadu_si256(xp.add(b * 32) as *const __m256i);
+        let p = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(x, x), _mm256_sign_epi8(w, x)), ones);
+        let d = _mm256_set1_ps(f16_scale(blk) * *dx.get_unchecked(b));
+        if b & 1 == 0 {
+            acc0 = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(p), acc0);
+        } else {
+            acc1 = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(p), acc1);
+        }
+        b += 1;
+    }
+    hsum256(_mm256_add_ps(acc0, acc1))
+}
+
+/// The same with AVX-512 VNNI: vpdpbusd (u8 x s8, four products summed into each i32 lane) replaces vpmaddubsw + vpmaddwd, on
+/// 256-bit registers (one Q8_0 block of 32 bytes per instruction; EVEX-encoded, so it needs AVX512VL).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512vnni,avx2,fma,f16c")]
+unsafe fn dot_q8_0_vnni(row: &[u8], qx: &[i8], dx: &[f32]) -> f32 {
+    use core::arch::x86_64::*;
+    let nb = (row.len() / 34).min(qx.len() / 32).min(dx.len());
+    let (rp, xp) = (row.as_ptr(), qx.as_ptr());
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut b = 0;
+    while b < nb {
+        let blk = rp.add(b * 34);
+        let w = _mm256_loadu_si256(blk.add(2) as *const __m256i);
+        let x = _mm256_loadu_si256(xp.add(b * 32) as *const __m256i);
+        let p = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_sign_epi8(x, x), _mm256_sign_epi8(w, x));
+        let d = _mm256_set1_ps(f16_scale(blk) * *dx.get_unchecked(b));
+        if b & 1 == 0 {
+            acc0 = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(p), acc0);
+        } else {
+            acc1 = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(p), acc1);
+        }
+        b += 1;
+    }
+    hsum256(_mm256_add_ps(acc0, acc1))
+}
+
+/// f32 dot product with AVX2 + FMA (the K-quant paths and the attention scores), 32 floats a step in four accumulators.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use core::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let (ap, bp) = (a.as_ptr(), b.as_ptr());
+    let mut s = [_mm256_setzero_ps(); 4];
+    let mut i = 0;
+    while i + 32 <= n {
+        for j in 0..4 {
+            s[j] = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i + 8 * j)), _mm256_loadu_ps(bp.add(i + 8 * j)), s[j]);
+        }
+        i += 32;
+    }
+    while i + 8 <= n {
+        s[0] = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)), s[0]);
+        i += 8;
+    }
+    let mut t = hsum256(_mm256_add_ps(_mm256_add_ps(s[0], s[1]), _mm256_add_ps(s[2], s[3])));
+    while i < n {
+        t += *ap.add(i) * *bp.add(i);
+        i += 1;
+    }
+    t
+}
+
 #[inline]
 pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if simd() >= SIMD_AVX2 {
+        // SAFETY: set_simd's caller checked the CPU and the OS state
+        return unsafe { dot_f32_avx2(a, b) };
+    }
     let mut s = [0.0f32; 4];
     let n = a.len().min(b.len());
     let mut i = 0;
@@ -254,6 +449,19 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 
 #[inline]
 fn dot_q8_0(row: &[u8], qx: &[i8], dx: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: set_simd's caller checked the CPU and the OS state
+        match simd() {
+            SIMD_VNNI => return unsafe { dot_q8_0_vnni(row, qx, dx) },
+            SIMD_AVX2 => return unsafe { dot_q8_0_avx2(row, qx, dx) },
+            _ => {},
+        }
+    }
+    dot_q8_0_portable(row, qx, dx)
+}
+
+fn dot_q8_0_portable(row: &[u8], qx: &[i8], dx: &[f32]) -> f32 {
     let mut sum = 0.0f32;
     for (b, blk) in row.chunks_exact(34).enumerate() {
         let d = f16::to_f32(u16::from_le_bytes([blk[0], blk[1]]));
@@ -301,7 +509,7 @@ unsafe fn par_tramp<F: Fn(usize) + Sync>(ctx: *const (), i: usize) {
     (*(ctx as *const F))(i)
 }
 
-fn par_for<F: Fn(usize) + Sync>(n: usize, f: &F) {
+pub(crate) fn par_for<F: Fn(usize) + Sync>(n: usize, f: &F) {
     let p = PAR.load(core::sync::atomic::Ordering::Relaxed);
     if p == 0 || n <= 1 {
         for i in 0..n {
@@ -324,9 +532,12 @@ impl OutPtr {
     }
 }
 
-/// Rows per job, and rows between two calls of the yield function.
+/// Rows per job, and rows between two calls of the yield function. Every group is one round of jobs over the cores with a wait for
+/// the slowest at its end: 512-row groups meant ~1000 rounds per token for Qwen3-0.6B (its 151936-row output layer alone ~300),
+/// and those waits, not the arithmetic, set the decoding speed. A 4096-row group of an 8B model's widest matrix is ~18 MB of
+/// weights, well under a millisecond on a desktop's memory, so the yield function still runs often.
 const ROWS_PER_JOB: usize = 16;
-const ROWS_PER_GROUP: usize = 512;
+const ROWS_PER_GROUP: usize = 4096;
 
 /// Row `r` of `w` . every vector of the batch, into `out[t * rows + r]` -- without allocating.
 fn row_products(w: &QTensor, x: &XBatch, r: usize, out: &OutPtr) {
@@ -515,5 +726,44 @@ mod tests {
         let mut r = vec![0.0f32; cols];
         t.dequant_row(rows - 1, &mut r);
         assert!(r.iter().all(|v| *v == 0.5));
+    }
+
+    #[test]
+    fn simd_dot_products_match_the_portable_ones() {
+        // a Q8_0 row of 8 blocks (weights -127..127, mixed scales) against a quantized vector, every level this CPU has
+        let nb = 8;
+        let mut row = Vec::new();
+        for b in 0..nb {
+            row.extend_from_slice(&f16::from_f32(0.01 + b as f32 * 0.003).to_le_bytes());
+            for i in 0..32 {
+                row.push(((((b * 32 + i) * 37) % 255) as i32 - 127) as i8 as u8);
+            }
+        }
+        let qx: Vec<i8> = (0..nb * 32).map(|i| (((i * 53) % 255) as i32 - 127) as i8).collect();
+        let dx: Vec<f32> = (0..nb).map(|b| 0.02 + b as f32 * 0.001).collect();
+        let a: Vec<f32> = (0..301).map(|i| (i % 17) as f32 * 0.1 - 0.8).collect();
+        let bb: Vec<f32> = (0..301).map(|i| (i % 13) as f32 * 0.07 - 0.4).collect();
+        set_simd(SIMD_NONE);
+        let want = dot_q8_0(&row, &qx, &dx);
+        let want_f = dot_f32(&a, &bb);
+        let mut levels = vec![];
+        #[cfg(target_arch = "x86_64")]
+        {
+            extern crate std;
+            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") && std::is_x86_feature_detected!("f16c") {
+                levels.push(SIMD_AVX2);
+                if std::is_x86_feature_detected!("avx512vnni") && std::is_x86_feature_detected!("avx512vl") && std::is_x86_feature_detected!("avx512bw") {
+                    levels.push(SIMD_VNNI);
+                }
+            }
+        }
+        for l in levels {
+            set_simd(l);
+            let got = dot_q8_0(&row, &qx, &dx);
+            assert!((got - want).abs() <= 1e-4 * (1.0 + want.abs()), "{}: {got} vs {want}", simd_name());
+            let got_f = dot_f32(&a, &bb);
+            assert!((got_f - want_f).abs() <= 1e-4 * (1.0 + want_f.abs()), "{} f32: {got_f} vs {want_f}", simd_name());
+        }
+        set_simd(SIMD_NONE);
     }
 }

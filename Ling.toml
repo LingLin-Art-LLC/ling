@@ -1,6 +1,6 @@
 [package]
 name = "ling-lang"
-version = "2030.1.53"
+version = "2030.1.54"
 description = "Ling - The Omniglot Systems Language"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/taellinglin/ling"

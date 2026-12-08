@@ -140,6 +140,13 @@ fn flush(s: &mut Slot, force: bool) {
     if !s.dirty {
         return;
     }
+    crate::hitch::timed(b"database flush", || flush_untimed(s, force))
+}
+
+fn flush_untimed(s: &mut Slot, force: bool) {
+    if !s.dirty {
+        return;
+    }
     let now = crate::arch::timer::now_ms();
     if !force && now.saturating_sub(s.last_flush) < FLUSH_MS {
         return;

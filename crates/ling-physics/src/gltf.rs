@@ -145,6 +145,15 @@ pub struct GltfModel {
     /// Per-mesh multiplicative 0xRRGGBB tint (missing/short = white); set with
     /// `gltf_mesh_tint`, e.g. to colourize a greyscale hair texture.
     pub mesh_tint: Vec<u32>,
+    /// Per-mesh node that places it, for meshes on an UNSKINNED node (None for
+    /// skinned meshes / meshes no node references).
+    pub mesh_node: Vec<Option<usize>>,
+    /// An animation channel moves an unskinned mesh node directly (Flyff props'
+    /// rigid per-object TM animation: windmill sails, gears, signs), or the model
+    /// carries a Flyff prop's own clip ("embedded*"). Only then are
+    /// node transforms applied to unskinned meshes — every other model keeps the
+    /// raw mesh-local positions it always had.
+    pub rigid_anim: bool,
 }
 
 /// Shortest distance from point `p` to segment `a`→`b`.
@@ -227,8 +236,11 @@ impl GltfModel {
         }
 
         // ── meshes: ONE GltfMesh per primitive (so each keeps its own texture) ──
+        let mut mesh_ranges: Vec<(usize, usize)> = Vec::new();   // glTF mesh -> GltfMesh index range
         for mesh in doc.meshes() {
             let mname = mesh.name().unwrap_or("").to_string();
+            let first = model.meshes.len();
+            if mesh_ranges.len() <= mesh.index() { mesh_ranges.resize(mesh.index() + 1, (0, 0)); }
             for prim in mesh.primitives() {
                 let reader = prim.reader(|b| buffers.get(b.index()).map(|d| &d.0[..]));
                 let positions: Vec<[f32; 3]> = match reader.read_positions() {
@@ -260,10 +272,17 @@ impl GltfModel {
                 let base_tex = mat_idx.and_then(|m| mat_to_tex.get(&m).copied());
                 model.meshes.push(GltfMesh { name: mname.clone(), verts, indices, mat_idx, base_tex });
             }
+            mesh_ranges[mesh.index()] = (first, model.meshes.len());
         }
 
         // ── node hierarchy (name, transform, mesh ref, children) ──
+        model.mesh_node = vec![None; model.meshes.len()];
         for node in doc.nodes() {
+            if let (Some(m), None) = (node.mesh(), node.skin()) {
+                if let Some(&(a, z)) = mesh_ranges.get(m.index()) {
+                    for k in a..z { model.mesh_node[k] = Some(node.index()); }
+                }
+            }
             let transform = Mat4::from_cols_array_2d(&node.transform().matrix());
             model.nodes.push(GltfNode {
                 name: node.name().unwrap_or("").to_string(),
@@ -324,6 +343,12 @@ impl GltfModel {
             }
             model.animations.push(GltfAnimation { name: anim.name().unwrap_or("").to_string(), channels, duration });
         }
+        let rigid_nodes: std::collections::HashSet<usize> = model.mesh_node.iter().flatten().copied().collect();
+        // (or a Flyff prop's own clip — tools/bake/flyff2mesh names them "embedded"/
+        // "embedded_tm" — whose rigid pieces hang off its animated bones)
+        model.rigid_anim = !rigid_nodes.is_empty() && model.animations.iter().any(|a| {
+            a.name.starts_with("embedded") || a.channels.iter().any(|c| rigid_nodes.contains(&c.node_idx))
+        });
 
         Ok(model)
     }
@@ -465,6 +490,20 @@ impl GltfModel {
     /// per-mesh vertex positions in model space (same shape as `skin_local`).
     pub fn skin_animated(&self, anim_idx: usize, time: f32) -> Vec<Vec<[f32; 3]>> {
         let n = self.nodes.len();
+        if self.rigid_anim && n > 0 {
+            // rigid props: skinned meshes by the skin, unskinned ones by their node
+            let world = self.world_mats(anim_idx, time);
+            let mut out = if self.skins.is_empty() {
+                self.raw_positions()
+            } else {
+                let joint_mat: Vec<Mat4> = self.skins[0].joints.iter()
+                    .map(|j| if j.node_idx < n { world[j.node_idx] * j.inverse_bind } else { Mat4::IDENTITY })
+                    .collect();
+                self.skin_with(&joint_mat)
+            };
+            self.place_rigid(&world, &mut out);
+            return out;
+        }
         if n == 0 || self.skins.is_empty() {
             return self.bind_positions();
         }
@@ -528,6 +567,28 @@ impl GltfModel {
     }
 
     fn bind_positions(&self) -> Vec<Vec<[f32; 3]>> {
+        let mut out = self.raw_positions();
+        if self.rigid_anim && !self.nodes.is_empty() {
+            let rest = self.world_mats(usize::MAX, 0.0);
+            self.place_rigid(&rest, &mut out);
+        }
+        out
+    }
+
+    /// Move each unskinned mesh's vertices by its node's world matrix.
+    fn place_rigid(&self, world: &[Mat4], out: &mut [Vec<[f32; 3]>]) {
+        for (mi, verts) in out.iter_mut().enumerate() {
+            let Some(Some(ni)) = self.mesh_node.get(mi) else { continue };
+            let Some(m) = world.get(*ni) else { continue };
+            let src = &self.meshes[mi].verts;
+            for (o, v) in verts.iter_mut().zip(src.iter()) {
+                let p = *m * Vec4::new(v.pos.x, v.pos.y, v.pos.z, 1.0);
+                *o = [p.x, p.y, p.z];
+            }
+        }
+    }
+
+    fn raw_positions(&self) -> Vec<Vec<[f32; 3]>> {
         self.meshes.iter().enumerate().map(|(mi, m)| {
             if self.mesh_hidden.get(mi).copied().unwrap_or(false) { return Vec::new(); }
             m.verts.iter().map(|v| [v.pos.x, v.pos.y, v.pos.z]).collect()

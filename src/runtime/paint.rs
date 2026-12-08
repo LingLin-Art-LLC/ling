@@ -1,7 +1,8 @@
 //! Bridge between Ling values and the `ling-paint` engine (`art_*` builtins): LingAnime's layers, brushes,
 //! vectors, filters, 2.5D scenes, Stable Diffusion and pen tablets. The calls that paint pixels draw straight
 //! into the window's framebuffer (clipped by px_clip); `art_pen_pump` reads WinTab packets and maps them from
-//! screen pixels into the same buffer coordinates `mouse_x` / `mouse_y` report.
+//! screen pixels into the same buffer coordinates `mouse_x` / `mouse_y` report; it also hooks Windows Ink (WM_POINTER)
+//! pen input on the window, the path a Wacom Cintiq / Intuos takes by default.
 use super::{EvalErr, EvalResult, Interpreter, Value};
 #[cfg(feature = "art")]
 use ling_paint::{Fb, PenSample, Studio, Val};
@@ -108,6 +109,14 @@ impl Interpreter {
                     return Some(Ok(from_val(st.tablet_open(hwnd))));
                 }
                 "art_pen_pump" => {
+                    // Windows Ink: subclass the window once (and again after open_window made a new one)
+                    #[cfg(windows)]
+                    {
+                        let gfx = self.gfx.borrow();
+                        if let Some(w) = gfx.window.as_ref() {
+                            st.pen_attach(w.get_window_handle() as isize);
+                        }
+                    }
                     let pk = st.tablet_poll();
                     if pk.is_empty() {
                         return Some(Ok(Value::Number(0.0)));
@@ -119,7 +128,7 @@ impl Interpreter {
                         if let Some(win) = gfx.window.as_ref() {
                             let mapped: Vec<PenSample> = pk
                                 .iter()
-                                .filter_map(|p| screen_to_buffer(win, bw, bh, p.sx, p.sy).map(|(x, y)| PenSample { x, y, p: p.p, tilt: p.tilt, az: p.az, twist: p.twist, eraser: p.eraser }))
+                                .filter_map(|p| screen_to_buffer(win, bw, bh, p.sx, p.sy).map(|(x, y)| PenSample { x, y, p: p.p, tilt: p.tilt, az: p.az, twist: p.twist, eraser: p.eraser, contact: p.contact, buttons: p.buttons }))
                                 .collect();
                             let n = mapped.len();
                             st.pen_feed(mapped);

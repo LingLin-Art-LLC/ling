@@ -822,7 +822,7 @@ pub fn add_sat(dst: u32, src: u32) -> u32 {
     let r = (((dst >> 16) & 0xFF) + ((src >> 16) & 0xFF)).min(255);
     let g = (((dst >> 8) & 0xFF) + ((src >> 8) & 0xFF)).min(255);
     let b = ((dst & 0xFF) + (src & 0xFF)).min(255);
-    (r << 16) | (g << 8) | b
+    (r << 16) | (g << 8) | b | crate::gfx::thru(dst, 1.0)
 }
 
 /// Pre-scale an sRGB colour by `a` (for the additive fast path).
@@ -889,28 +889,35 @@ pub fn blend_pixel(
     if x < 0 || y < 0 || x as usize >= w || y as usize >= h {
         return;
     }
+    let idx = y as usize * w + x as usize;
+    if let Some(v) = blend_value(buf[idx], color, cov, additive) {
+        buf[idx] = v;
+    }
+}
+
+/// `blend_pixel`'s colour math on one pixel value: `None` = leave it unchanged.
+#[inline]
+fn blend_value(dst: u32, color: u32, cov: f32, additive: bool) -> Option<u32> {
     if !(cov > 0.0) {
-        return; // also rejects NaN
+        return None; // also rejects NaN
     }
     // 8-bit fixed-point coverage; red+blue blend together in one u32 (lanes at
     // bits 0 and 16), green in another — two multiplies instead of six float
     // lerps, two clamps and three float→int conversions per pixel.
     let a = if cov >= 1.0 { 256 } else { (cov * 256.0) as u32 };
     if a == 0 {
-        return;
+        return None;
     }
-    let idx = y as usize * w + x as usize;
-    let dst = buf[idx];
     let out = if additive {
         let src = ((((color & 0x00FF_00FF) * a) >> 8) & 0x00FF_00FF) | ((((color & 0x0000_FF00) * a) >> 8) & 0x0000_FF00);
-        add_sat(dst & crate::gfx::RGB_MASK, src)
+        add_sat(dst & !crate::gfx::UNLIT, src)
     } else {
         let ia = 256 - a;
         let rb = (((color & 0x00FF_00FF) * a + (dst & 0x00FF_00FF) * ia) >> 8) & 0x00FF_00FF;
         let g = (((color & 0x0000_FF00) * a + (dst & 0x0000_FF00) * ia) >> 8) & 0x0000_FF00;
-        rb | g
+        rb | g | crate::gfx::thru(dst, ia as f32 / 256.0)
     };
-    buf[idx] = out | crate::gfx::UNLIT;
+    Some(out | crate::gfx::UNLIT)
 }
 
 /// Xiaolin-Wu anti-aliased line. `additive` selects the blend mode.
@@ -1184,6 +1191,62 @@ pub fn fill_contours_aa(
     // and leave past their bottom, so each sub-scanline looks at the handful of
     // edges crossing it instead of every edge of the path.
     edges.sort_by(|a, b| a.y_lo.partial_cmp(&b.y_lo).unwrap_or(std::cmp::Ordering::Equal));
+
+    // A big fill with few edges (sky / screen-sized panels, ~2M px at 1080p): rows in parallel, each scanning the
+    // (sorted) edge list directly — the same edges in the same order as the active list below, so the same pixels.
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+    if edges.len() <= 64 && row_w * (y_end - y_start) as usize >= 1 << 16 && !fill_seq_forced() {
+        use rayon::prelude::*;
+        let edges = &edges;
+        // full coverage, normal blend: blend_value's result doesn't depend on the old pixel
+        let solid = if additive { None } else { blend_value(0, color, 1.0, false) };
+        let rows = &mut buf[y_start as usize * w..y_end as usize * w];
+        rows.par_chunks_mut(w).enumerate().for_each_init(
+            || (vec![0.0f32; row_w], Vec::<(f32, i32)>::with_capacity(16)),
+            |(cov, xs), (ry, row)| {
+                let py = y_start + ry as i32;
+                for c in cov.iter_mut() {
+                    *c = 0.0;
+                }
+                for s in 0..SS {
+                    let sy = py as f32 + (s as f32 + 0.5) * sub_w;
+                    xs.clear();
+                    for e in edges.iter() {
+                        if e.y_lo > sy {
+                            break;
+                        }
+                        if sy < e.y_hi {
+                            xs.push((e.x_at_lo + (sy - e.y_lo) * e.dxdy, e.dir));
+                        }
+                    }
+                    if xs.len() < 2 {
+                        continue;
+                    }
+                    xs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                    let mut wind = 0;
+                    for i in 0..xs.len() - 1 {
+                        wind += xs[i].1;
+                        if wind != 0 {
+                            add_span(cov, x_start, xs[i].0, xs[i + 1].0, sub_w);
+                        }
+                    }
+                }
+                let out = &mut row[x_start as usize..x_end as usize];
+                for (px, c) in out.iter_mut().zip(cov.iter()) {
+                    if *c >= 1.0 {
+                        if let Some(v) = solid {
+                            *px = v;
+                            continue;
+                        }
+                    }
+                    if let Some(v) = blend_value(*px, color, *c, additive) {
+                        *px = v;
+                    }
+                }
+            },
+        );
+        return;
+    }
     let mut next = 0usize;
     let mut active: Vec<usize> = Vec::with_capacity(16);
     for py in y_start..y_end {
@@ -1220,6 +1283,60 @@ pub fn fill_contours_aa(
             if *c > 0.0 {
                 blend_pixel(buf, w, h, x_start + i as i32, py, color, *c, additive);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FILL_FORCE_SEQ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(test)]
+fn fill_seq_forced() -> bool {
+    FILL_FORCE_SEQ.with(|c| c.get())
+}
+#[cfg(not(test))]
+#[inline(always)]
+fn fill_seq_forced() -> bool {
+    false
+}
+
+#[cfg(test)]
+mod fill_aa_par_tests {
+    use super::*;
+
+    /// The parallel big-fill path writes exactly the pixels the sequential active-edge path does.
+    #[test]
+    fn parallel_fill_matches_sequential() {
+        let (w, h) = (640usize, 400usize);
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for case in 0..60 {
+            let n = 3 + (rnd() % 14) as usize;
+            let mut pts: Vec<[f32; 2]> = (0..n)
+                .map(|_| [(rnd() % 900) as f32 - 130.0 + (rnd() % 100) as f32 / 100.0, (rnd() % 600) as f32 - 100.0 + (rnd() % 100) as f32 / 100.0])
+                .collect();
+            if case % 5 == 0 {
+                pts = vec![[0.0, 0.0], [w as f32, 0.0], [w as f32, h as f32], [0.0, h as f32]];
+            }
+            let p0 = pts[0];
+            pts.push(p0);
+            let color = rnd() | 0xFF00_0000;
+            let additive = case % 3 == 1;
+            let bg: Vec<u32> = (0..w * h).map(|_| rnd() & 0x00FF_FFFF).collect();
+            let mut a = bg.clone();
+            let mut b = bg.clone();
+            FILL_FORCE_SEQ.with(|c| c.set(true));
+            fill_contours_aa(&mut a, w, h, color, additive, std::slice::from_ref(&pts));
+            FILL_FORCE_SEQ.with(|c| c.set(false));
+            fill_contours_aa(&mut b, w, h, color, additive, std::slice::from_ref(&pts));
+            let diff = a.iter().zip(b.iter()).filter(|(x, y)| x != y).count();
+            assert_eq!(diff, 0, "case {case}: {diff} pixels differ");
         }
     }
 }
@@ -1432,7 +1549,7 @@ pub fn depth_of_field(
         }
     };
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     {
         use rayon::prelude::*;
         s.par_chunks_mut(row3).enumerate().for_each(|(y, r)| down_row(y, r));
@@ -1444,7 +1561,7 @@ pub fn depth_of_field(
             .enumerate()
             .for_each_init(|| Vec::with_capacity(row3), |rowv, (y, row)| comp_row(sr, y, row, rowv));
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     {
         s.chunks_mut(row3).enumerate().for_each(|(y, r)| down_row(y, r));
         tmp.chunks_mut(row3).enumerate().for_each(|(y, r)| hpass(&s, y, r));
@@ -2135,6 +2252,42 @@ pub fn fill_triangle_tex_shaded_mode<const M: u8>(
     let sgn = if tot0 > 0.0 { 1.0f32 } else { -1.0 };
     let de = [de0 * sgn, de1 * sgn, de2 * sgn];
     let ripples_on = shade.map(|s| !s.ripples.is_empty()).unwrap_or(false);
+    // Lighting split: a light whose radius dwarfs the scene (the world's sun / moon /
+    // sky glow are radius-0 = 1e6 lights) has a falloff k = 1 - d/r that changes by
+    // ~1e-4 across the whole view, so its term is evaluated once per VERTEX and
+    // interpolated perspective-correctly (error ~(edge length)^2 / (r d), i.e. far
+    // below one colour step) — no per-pixel world position or sqrt for it. Lights
+    // with a real radius (torches, fireflies) stay exact per pixel.
+    // Only for triangles covering a few pixels or more: on a pixel-sized one the three
+    // vertex evaluations cost more than the per-pixel work they replace.
+    let far_split = (max_x - min_x + 1) * (max_y - min_y + 1) >= 24;
+    let far_r: f32 = if far_split { 1.0e5 } else { f32::INFINITY };
+    let (far_pm, near_any) = match shade {
+        Some(sh) if lit && M != Z_PREPASS => {
+            let mut pm = [[0.0f32; 3]; 3];
+            for (k, vk) in v.iter().enumerate() {
+                let ivw = if vk.iw > 1e-12 { 1.0 / vk.iw } else { 0.0 };
+                let (wx, wy, wz) = (vk.wx * ivw, vk.wy * ivw, vk.wz * ivw);
+                let (mut lr, mut lg, mut lb) = (sh.amb, sh.amb, sh.amb);
+                for l in sh.lights.iter().filter(|l| l[7] >= far_r) {
+                    let (dx, dy, dz) = (wx - l[0], wy - l[1], wz - l[2]);
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    let r2 = l[7] * l[7];
+                    if d2 < r2 {
+                        let kf = 1.0 - (d2 / r2).sqrt();
+                        let e = kf * kf * l[6];
+                        lr += l[3] * e;
+                        lg += l[4] * e;
+                        lb += l[5] * e;
+                    }
+                }
+                // premultiplied by this vertex's 1/w, like the uv / world attributes
+                pm[k] = [lr * vk.iw, lg * vk.iw, lb * vk.iw];
+            }
+            (pm, sh.lights.iter().any(|l| l[7] < far_r))
+        }
+        _ => ([[0.0f32; 3]; 3], false),
+    };
     for py in min_y..=max_y {
         let fy = py as f32 + 0.5;
         let fx0 = min_x as f32 + 0.5;
@@ -2252,11 +2405,15 @@ pub fn fill_triangle_tex_shaded_mode<const M: u8>(
                                 if lit {
                                     if let Some(sh) = shade {
                                         let inv = if affine { 1.0 / v[0].iw } else { 1.0 / iw };
+                                        // ambient + the far lights: interpolated vertex terms
+                                        let mut lr = (far_pm[0][0] * w0 + far_pm[1][0] * w1 + far_pm[2][0] * w2) * inv;
+                                        let mut lg = (far_pm[0][1] * w0 + far_pm[1][1] * w1 + far_pm[2][1] * w2) * inv;
+                                        let mut lb = (far_pm[0][2] * w0 + far_pm[1][2] * w1 + far_pm[2][2] * w2) * inv;
+                                        if near_any {
                                         let px_w = (v[0].wx * w0 + v[1].wx * w1 + v[2].wx * w2) * inv;
                                         let py_w = (v[0].wy * w0 + v[1].wy * w1 + v[2].wy * w2) * inv;
                                         let pz_w = (v[0].wz * w0 + v[1].wz * w1 + v[2].wz * w2) * inv;
-                                        let (mut lr, mut lg, mut lb) = (sh.amb, sh.amb, sh.amb);
-                                        for l in &sh.lights {
+                                        for l in sh.lights.iter().filter(|l| l[7] < far_r) {
                                             let dx = px_w - l[0];
                                             let dy = py_w - l[1];
                                             let dz = pz_w - l[2];
@@ -2269,6 +2426,7 @@ pub fn fill_triangle_tex_shaded_mode<const M: u8>(
                                                 lg += l[4] * e;
                                                 lb += l[5] * e;
                                             }
+                                        }
                                         }
                                         sr = (sr * lr).min(255.0);
                                         sg = (sg * lg).min(255.0);
@@ -2290,7 +2448,7 @@ pub fn fill_triangle_tex_shaded_mode<const M: u8>(
                                 } else {
                                     (dr + (sr - dr) * a, dg + (sg - dg) * a, db + (sb - db) * a)
                                 };
-                                buf[idx] = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                                buf[idx] = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32) | crate::gfx::thru(dst, if mode == 1 { 1.0 } else { 1.0 - a });
                                 if zwrite && a > 0.97 {
                                     if let Some(zb) = zbuf.as_deref_mut() {
                                         zb[idx] = z;

@@ -1,0 +1,22 @@
+# Its own workspace on purpose: the ling workspace's Cargo.lock does not know about it, and the LingOS kernel and
+# errors.ling-lang.org both use it by path.
+[workspace]
+
+[package]
+name = "ling-report"
+version = "2030.0.1"
+edition = "2021"
+description = "LingOS error reports: ML-DSA-87 signed, HTMT (HyperTorus) proof of work, sealed to errors.ling-lang.org with X25519 + ML-KEM-1024. no_std + alloc."
+license = "Apache-2.0 OR MIT"
+
+[features]
+default = ["std"]
+std = ["ling-crypto/std"]
+
+[dependencies]
+ling-crypto = { path = "../ling-crypto", default-features = false, features = ["alloc"] }
+
+[[bin]]
+name = "lreport"
+path = "src/bin/lreport.rs"
+required-features = ["std"]

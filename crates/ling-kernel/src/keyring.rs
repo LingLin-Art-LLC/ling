@@ -54,6 +54,17 @@ pub fn is_unlocked() -> bool {
     unsafe { UNLOCKED }
 }
 
+/// Signed in AND the screen is not locked. The idle lock shows the sign-in screen but leaves the
+/// keyring open (apps go on behind it), so `is_unlocked` alone does not tell: what listens or
+/// watches (the microphone, dictation, packet capture) asks this.
+pub fn at_screen() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if crate::drivers::bluetooth::screen_locked() {
+        return false;
+    }
+    is_unlocked()
+}
+
 /// For Settings: what protects the session right now.
 pub fn status() -> String {
     match user() {
@@ -226,7 +237,73 @@ fn create(user: &str, password: &[u8]) -> bool {
     crate::console_write(b"keyring: created for ");
     crate::console_write(user.as_bytes());
     crate::console_write(if random { b" (random master key)\n" } else { b" (master key derived from the password: no hardware RNG)\n" });
+    #[cfg(target_arch = "x86_64")]
+    crate::diskcrypt::on_sign_in(user, &master);
     true
+}
+
+/// Parse a keyring file and open its master key with `pw`.
+fn parse(user: &str, text: &str, pw: &[u8]) -> Option<([u8; 32], &'static str, &'static str)> {
+    let field = |k: &str| -> Option<String> { text.lines().find_map(|l| l.strip_prefix(k).map(|v| String::from(v.trim()))) };
+    if !text.starts_with(HEADER) {
+        return None;
+    }
+    let kdf: &'static str = match field("kdf:")?.as_str() {
+        "argon2id" => "argon2id",
+        "blake3" => "blake3",
+        _ => return None,
+    };
+    let mode: &'static str = if field("mode:")?.as_str() == "random" { "random" } else { "derived" };
+    let salt = unhex(&field("salt:")?)?;
+    let nonce: [u8; 12] = unhex(&field("nonce:")?)?.try_into().ok()?;
+    let tag: [u8; 16] = unhex(&field("tag:")?)?.try_into().ok()?;
+    let mut wrapped = unhex(&field("wrapped:")?)?;
+    if wrapped.len() != 32 {
+        return None;
+    }
+    let k = kek(kdf, &salt, pw)?;
+    if !crate::crypto::chachapoly_open(&k, &nonce, &aad_for(user), &mut wrapped, &tag) {
+        return None;
+    }
+    let master: [u8; 32] = wrapped.try_into().ok()?;
+    Some((master, kdf, mode))
+}
+
+/// The open session's master key (drive encryption wraps drive keys with
+/// keys derived from it). None while locked.
+pub fn master() -> Option<[u8; 32]> {
+    if is_unlocked() {
+        Some(unsafe { *(&raw const MASTER) })
+    } else {
+        None
+    }
+}
+
+/// `user`'s master key, opened with `password`, without touching the
+/// session (SSH sign-in, an admin creating an account). An account with no
+/// keyring yet gets one; a keyring the password does not open is left alone.
+pub fn master_for(user: &str, password: &str) -> Option<[u8; 32]> {
+    if self::user().as_deref() == Some(user) {
+        return master();
+    }
+    let pw = password.as_bytes();
+    let mut raw = alloc::vec![0u8; 4096];
+    match crate::fs::lingfs::read_file_all(&path_for(user), &mut raw) {
+        Ok(Some(n)) => {
+            let text = String::from_utf8_lossy(&raw[..n]).into_owned();
+            parse(user, &text, pw).map(|(m, _, _)| m)
+        },
+        _ => {
+            let mut master = [0u8; 32];
+            if !crate::crypto::random_bytes(&mut master) {
+                return None;
+            }
+            let kdf_before = unsafe { KDF };
+            let ok = seal_master(user, pw, &master, "random");
+            unsafe { KDF = kdf_before };
+            ok.then_some(master)
+        },
+    }
 }
 
 /// Open `user`'s keyring with their password (right after `users::verify`
@@ -247,33 +324,7 @@ pub fn unlock(user: &str, password: &str) -> bool {
         Ok(Some(n)) => String::from_utf8_lossy(&raw[..n]).into_owned(),
         _ => return create(user, pw),
     };
-    let field = |k: &str| -> Option<String> {
-        text.lines().find_map(|l| l.strip_prefix(k).map(|v| String::from(v.trim())))
-    };
-    let parsed = (|| -> Option<([u8; 32], &'static str, &'static str)> {
-        if !text.starts_with(HEADER) {
-            return None;
-        }
-        let kdf: &'static str = match field("kdf:")?.as_str() {
-            "argon2id" => "argon2id",
-            "blake3" => "blake3",
-            _ => return None,
-        };
-        let mode: &'static str = if field("mode:")?.as_str() == "random" { "random" } else { "derived" };
-        let salt = unhex(&field("salt:")?)?;
-        let nonce: [u8; 12] = unhex(&field("nonce:")?)?.try_into().ok()?;
-        let tag: [u8; 16] = unhex(&field("tag:")?)?.try_into().ok()?;
-        let mut wrapped = unhex(&field("wrapped:")?)?;
-        if wrapped.len() != 32 {
-            return None;
-        }
-        let k = kek(kdf, &salt, pw)?;
-        if !crate::crypto::chachapoly_open(&k, &nonce, &aad_for(user), &mut wrapped, &tag) {
-            return None;
-        }
-        let master: [u8; 32] = wrapped.try_into().ok()?;
-        Some((master, kdf, mode))
-    })();
+    let parsed = parse(user, &text, pw);
     match parsed {
         Some((master, kdf, mode)) => {
             set_session(user, master, mode);
@@ -283,6 +334,9 @@ pub fn unlock(user: &str, password: &str) -> bool {
             crate::console_write(b"keyring: unlocked for ");
             crate::console_write(user.as_bytes());
             crate::console_write(b"\n");
+            // the drives this account can unlock (drive encryption)
+            #[cfg(target_arch = "x86_64")]
+            crate::diskcrypt::on_sign_in(user, &master);
             true
         },
         None => {

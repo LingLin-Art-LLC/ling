@@ -252,7 +252,47 @@ pub fn write_slave(lba: u32, buf: &[u8]) -> Result<(), ()> {
     }
     lock();
     let mut res = Ok(());
-    for (i, sec) in buf.chunks(SECTOR_SIZE).enumerate() {
+    // Whole MULTI-sector blocks by WRITE MULTIPLE (as reads do): one command and one DRQ wait per
+    // 16 sectors instead of per sector -- QEMU makes each command its own host write (a host flush
+    // each on a writethrough disk), so a 256 KiB FAT flush took 512 of them and over a second.
+    let total = buf.len() / SECTOR_SIZE;
+    let mut done = 0usize;
+    if slave_set_multiple() {
+        'multi: while total - done >= MULTI {
+            let n = ((total - done) / MULTI * MULTI).min(128);
+            let cur = lba + done as u32;
+            if wait_ready().is_err() {
+                res = Err(());
+                break;
+            }
+            unsafe {
+                outb(DRIVE_HEAD, 0xF0 | ((cur >> 24) & 0x0F) as u8);
+                outb(ERROR_FEATURES, 0x00);
+                outb(SECTOR_COUNT, n as u8);
+                outb(LBA_LOW, (cur & 0xFF) as u8);
+                outb(LBA_MID, ((cur >> 8) & 0xFF) as u8);
+                outb(LBA_HIGH, ((cur >> 16) & 0xFF) as u8);
+                outb(STATUS_COMMAND, 0xC5); // WRITE MULTIPLE
+            }
+            for b in 0..n / MULTI {
+                if wait_ready().is_err() || wait_drq().is_err() {
+                    res = Err(());
+                    break 'multi;
+                }
+                let at = (done + b * MULTI) * SECTOR_SIZE;
+                unsafe { outsw(DATA, buf[at..at + MULTI * SECTOR_SIZE].as_ptr() as *const u16, MULTI * SECTOR_SIZE / 2) };
+            }
+            if wait_ready().is_err() {
+                res = Err(());
+                break;
+            }
+            done += n;
+        }
+    }
+    for (i, sec) in buf.chunks(SECTOR_SIZE).enumerate().skip(done) {
+        if res.is_err() {
+            break;
+        }
         let cur = lba + i as u32;
         if wait_ready().is_err() {
             res = Err(());

@@ -1,7 +1,15 @@
-//! Pen tablets through WinTab (wintab32.dll, shipped by Wacom, Huion, XP-Pen, Gaomon drivers): pressure,
-//! tilt (altitude / azimuth), barrel twist and the eraser end, at the pen's own packet rate. Positions come back
-//! in screen pixels with sub-pixel precision; the host maps them into its window.
-//! Without a WinTab driver `open` fails and painting falls back to the mouse with simulated pressure.
+//! Pen tablets on Windows, two ways:
+//! * Windows Ink (WM_POINTER, Windows 8+): every pen with a Windows Ink driver - a Wacom Cintiq / Intuos with
+//!   "Use Windows Ink" on (the default), Surface pens, Huion / XP-Pen. The window is subclassed by
+//!   [`Tablet::attach`] and the pen's coalesced samples (GetPointerPenInfoHistory: every report, not one per
+//!   frame) are collected with pressure, tilt, rotation, the barrel button and the eraser end. Positions are the
+//!   same screen pixels the cursor uses, so a pen display that is a second monitor lands on the right spot.
+//! * WinTab (wintab32.dll, shipped by Wacom, Huion, XP-Pen, Gaomon drivers), opened on request with
+//!   [`Tablet::open`]: pressure, tilt (altitude / azimuth), barrel twist and the eraser end, at the pen's packet
+//!   rate, mapped over the area the driver's default system context covers.
+//! While Windows Ink delivers, WinTab packets (the same pen, twice) are dropped. Positions come back in screen
+//! pixels with sub-pixel precision; the host maps them into its window. Without either, painting falls back to
+//! the mouse with simulated pressure.
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Packet {
@@ -14,7 +22,10 @@ pub struct Packet {
     pub az: f32,
     pub twist: f32,
     pub eraser: bool,
+    /// bit 0 tip, bit 1 barrel button, bit 2 second barrel button
     pub buttons: u32,
+    /// the tip / eraser touches the surface (false while hovering in range)
+    pub contact: bool,
 }
 
 #[cfg(all(windows, feature = "std"))]
@@ -114,15 +125,21 @@ mod imp {
         alt_max: f32,
         org: (i32, i32),
         pub name: String,
+        /// when Windows Ink last delivered a pen sample
+        ink_at: Option<std::time::Instant>,
     }
     impl Default for Tablet {
         fn default() -> Self {
-            Tablet { lib: None, ctx: 0, pmax: 1023.0, alt_max: 900.0, org: (0, 0), name: String::new() }
+            Tablet { lib: None, ctx: 0, pmax: 1023.0, alt_max: 900.0, org: (0, 0), name: String::new(), ink_at: None }
         }
     }
     impl Tablet {
         pub fn is_open(&self) -> bool {
-            self.ctx != 0
+            self.ctx != 0 || self.ink_at.is_some()
+        }
+        /// Read Windows Ink pen input arriving at `hwnd` (idempotent; a new window is subclassed again).
+        pub fn attach(&mut self, hwnd: isize) {
+            super::ink::attach(hwnd);
         }
         pub fn open(&mut self, hwnd: isize) -> Result<String, String> {
             if self.ctx != 0 {
@@ -200,6 +217,21 @@ mod imp {
             self.lib = None;
         }
         pub fn poll(&mut self) -> Vec<Packet> {
+            let ink = super::ink::take();
+            if !ink.is_empty() {
+                if self.ink_at.is_none() && self.ctx == 0 {
+                    self.name = "Windows Ink pen".into();
+                }
+                self.ink_at = Some(std::time::Instant::now());
+            }
+            let wt = self.poll_wintab();
+            // the same pen reaches both APIs: Windows Ink wins while it is delivering
+            if self.ink_at.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0) {
+                return ink;
+            }
+            wt
+        }
+        fn poll_wintab(&mut self) -> Vec<Packet> {
             let mut out = Vec::new();
             let Some(lib) = &self.lib else { return out };
             if self.ctx == 0 {
@@ -224,6 +256,7 @@ mod imp {
                             twist: (p.twist as f32 / 10.0).to_radians(),
                             eraser: p.cursor % 3 == 2 || p.altitude < 0,
                             buttons: p.buttons,
+                            contact: p.pressure > 0 || p.buttons & 1 != 0,
                         });
                     }
                     if (n as usize) < buf.len() {
@@ -258,8 +291,221 @@ mod imp {
             Err("pen tablets are read through WinTab on Windows; elsewhere the mouse with simulated pressure is used".into())
         }
         pub fn close(&mut self) {}
+        pub fn attach(&mut self, _hwnd: isize) {}
         pub fn poll(&mut self) -> Vec<Packet> {
             Vec::new()
+        }
+    }
+}
+
+/// Windows Ink: the host window is subclassed and WM_POINTER pen messages are turned into [`Packet`]s.
+#[cfg(all(windows, feature = "std"))]
+mod ink {
+    use super::Packet;
+    use libloading::Library;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    const WM_POINTERUPDATE: u32 = 0x0245;
+    const WM_POINTERLEAVE: u32 = 0x024A;
+    const PT_PEN: u32 = 3;
+    const POINTER_FLAG_INCONTACT: u32 = 0x4;
+    const PEN_FLAG_BARREL: u32 = 0x1;
+    const PEN_FLAG_INVERTED: u32 = 0x2;
+    const PEN_FLAG_ERASER: u32 = 0x4;
+    const PEN_MASK_PRESSURE: u32 = 0x1;
+    const PEN_MASK_ROTATION: u32 = 0x2;
+    const PEN_MASK_TILT_X: u32 = 0x4;
+    const PEN_MASK_TILT_Y: u32 = 0x8;
+    const GWLP_WNDPROC: i32 = -4;
+    /// no press-and-hold ring / right-click, no tap / barrel feedback, no flicks while drawing
+    const TABLET_FLAGS: isize = 0x1 | 0x8 | 0x10 | 0x10000;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Pt {
+        x: i32,
+        y: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Rect {
+        l: i32,
+        t: i32,
+        r: i32,
+        b: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct PointerInfo {
+        pointer_type: u32,
+        pointer_id: u32,
+        frame_id: u32,
+        pointer_flags: u32,
+        source_device: isize,
+        hwnd_target: isize,
+        pt_pixel: Pt,
+        pt_himetric: Pt,
+        pt_pixel_raw: Pt,
+        pt_himetric_raw: Pt,
+        time: u32,
+        history_count: u32,
+        input_data: i32,
+        key_states: u32,
+        performance_count: u64,
+        button_change: u32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct PenInfo {
+        info: PointerInfo,
+        pen_flags: u32,
+        pen_mask: u32,
+        pressure: u32,
+        rotation: u32,
+        tilt_x: i32,
+        tilt_y: i32,
+    }
+
+    type GetPointerType = unsafe extern "system" fn(u32, *mut u32) -> i32;
+    type GetPointerPenInfo = unsafe extern "system" fn(u32, *mut PenInfo) -> i32;
+    type GetPointerPenInfoHistory = unsafe extern "system" fn(u32, *mut u32, *mut PenInfo) -> i32;
+    type GetPointerDeviceRects = unsafe extern "system" fn(isize, *mut Rect, *mut Rect) -> i32;
+
+    struct Api {
+        _lib: Library,
+        ptype: GetPointerType,
+        pen: GetPointerPenInfo,
+        history: GetPointerPenInfoHistory,
+        rects: Option<GetPointerDeviceRects>,
+    }
+    // the function pointers are plain user32 entry points
+    unsafe impl Send for Api {}
+    unsafe impl Sync for Api {}
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowLongPtrW(hwnd: isize, idx: i32, v: isize) -> isize;
+        fn CallWindowProcW(prev: isize, hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
+        fn SetPropW(hwnd: isize, name: *const u16, data: isize) -> i32;
+    }
+
+    static API: OnceLock<Option<Api>> = OnceLock::new();
+    static HWND: AtomicIsize = AtomicIsize::new(0);
+    static OLD_PROC: AtomicIsize = AtomicIsize::new(0);
+    static QUEUE: Mutex<Vec<Packet>> = Mutex::new(Vec::new());
+
+    fn api() -> Option<&'static Api> {
+        API.get_or_init(|| unsafe {
+            // Windows 8+ (user32 exports the pointer API there); looked up at run time so older systems still start
+            let lib = Library::new("user32.dll").ok()?;
+            let ptype = *lib.get::<GetPointerType>(b"GetPointerType\0").ok()?;
+            let pen = *lib.get::<GetPointerPenInfo>(b"GetPointerPenInfo\0").ok()?;
+            let history = *lib.get::<GetPointerPenInfoHistory>(b"GetPointerPenInfoHistory\0").ok()?;
+            let rects = lib.get::<GetPointerDeviceRects>(b"GetPointerDeviceRects\0").ok().map(|f| *f);
+            Some(Api { _lib: lib, ptype, pen, history, rects })
+        })
+        .as_ref()
+    }
+
+    pub fn attach(hwnd: isize) {
+        if hwnd == 0 || HWND.load(Ordering::Relaxed) == hwnd || api().is_none() {
+            return;
+        }
+        unsafe {
+            let name: Vec<u16> = "MicrosoftTabletPenServiceProperty\0".encode_utf16().collect();
+            SetPropW(hwnd, name.as_ptr(), TABLET_FLAGS);
+            let old = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wndproc as *const () as isize);
+            if old != 0 {
+                OLD_PROC.store(old, Ordering::Relaxed);
+                HWND.store(hwnd, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn take() -> Vec<Packet> {
+        QUEUE.lock().map(|mut q| core::mem::take(&mut *q)).unwrap_or_default()
+    }
+
+    unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize {
+        if (WM_POINTERUPDATE..=WM_POINTERLEAVE).contains(&msg) {
+            collect(msg, (wp & 0xFFFF) as u32);
+        }
+        // the window's own procedure (minifb's) still sees everything: DefWindowProc turns the pen into the
+        // mouse messages mouse_x / mouse_down read
+        CallWindowProcW(OLD_PROC.load(Ordering::Relaxed), hwnd, msg, wp, lp)
+    }
+
+    unsafe fn collect(msg: u32, id: u32) {
+        let Some(a) = api() else { return };
+        let mut t = 0u32;
+        if (a.ptype)(id, &mut t) == 0 || t != PT_PEN {
+            return;
+        }
+        let mut buf = [PenInfo::default(); 64];
+        let mut n = 0usize;
+        if msg == WM_POINTERUPDATE {
+            let mut cnt = buf.len() as u32;
+            if (a.history)(id, &mut cnt, buf.as_mut_ptr()) != 0 {
+                n = (cnt as usize).min(buf.len());
+            }
+        }
+        if n == 0 {
+            if (a.pen)(id, &mut buf[0]) == 0 {
+                return;
+            }
+            n = 1;
+        }
+        let Ok(mut q) = QUEUE.lock() else { return };
+        // the history comes newest first
+        for pi in buf[..n].iter().rev() {
+            q.push(to_packet(a, pi));
+        }
+        if q.len() > 4096 {
+            let k = q.len() - 4096;
+            q.drain(..k);
+        }
+    }
+
+    unsafe fn to_packet(a: &Api, pi: &PenInfo) -> Packet {
+        let i = &pi.info;
+        let contact = i.pointer_flags & POINTER_FLAG_INCONTACT != 0;
+        // sub-pixel position from the HIMETRIC location and the device's rectangles; the whole-pixel location
+        // when they disagree (a DPI-virtualized window sees scaled pixels)
+        let (mut sx, mut sy) = (i.pt_pixel.x as f32, i.pt_pixel.y as f32);
+        if let Some(rects) = a.rects {
+            let (mut dev, mut disp) = (Rect::default(), Rect::default());
+            if rects(i.source_device, &mut dev, &mut disp) != 0 && dev.r > dev.l && dev.b > dev.t {
+                let fx = disp.l as f32 + (i.pt_himetric.x - dev.l) as f32 * (disp.r - disp.l) as f32 / (dev.r - dev.l) as f32;
+                let fy = disp.t as f32 + (i.pt_himetric.y - dev.t) as f32 * (disp.b - disp.t) as f32 / (dev.b - dev.t) as f32;
+                if (fx - sx).abs() < 1.5 && (fy - sy).abs() < 1.5 {
+                    (sx, sy) = (fx, fy);
+                }
+            }
+        }
+        let p = if pi.pen_mask & PEN_MASK_PRESSURE != 0 { (pi.pressure as f32 / 1024.0).clamp(0.0, 1.0) } else if contact { 1.0 } else { 0.0 };
+        // tilt: the angles (degrees) the pen leans along screen x / y -> how far from upright (0..1, 1 = flat)
+        // and the azimuth, clockwise from up (the WinTab convention the brushes use)
+        let (tx, ty) = (
+            if pi.pen_mask & PEN_MASK_TILT_X != 0 { pi.tilt_x as f32 } else { 0.0 },
+            if pi.pen_mask & PEN_MASK_TILT_Y != 0 { pi.tilt_y as f32 } else { 0.0 },
+        );
+        let (gx, gy) = (tx.clamp(-89.0, 89.0).to_radians().tan(), ty.clamp(-89.0, 89.0).to_radians().tan());
+        let lean = (gx * gx + gy * gy).sqrt().atan();
+        let tilt = (lean / core::f32::consts::FRAC_PI_2).clamp(0.0, 1.0);
+        let az = if lean > 0.001 { gx.atan2(-gy) } else { 0.0 };
+        let twist = if pi.pen_mask & PEN_MASK_ROTATION != 0 { (pi.rotation as f32).to_radians() } else { 0.0 };
+        let barrel = pi.pen_flags & PEN_FLAG_BARREL != 0;
+        Packet {
+            sx,
+            sy,
+            p: if contact { p } else { 0.0 },
+            tilt,
+            az,
+            twist,
+            eraser: pi.pen_flags & (PEN_FLAG_INVERTED | PEN_FLAG_ERASER) != 0,
+            buttons: (contact as u32) | ((barrel as u32) << 1),
+            contact,
         }
     }
 }

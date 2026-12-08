@@ -34,8 +34,281 @@ static mut REDHCP_LAST_MS: u64 = 0;
 /// PCs: a link joined this session dropped and has not been rejoined yet.
 #[cfg(not(target_arch = "aarch64"))]
 static mut X86_REJOIN: bool = false;
+/// PCs: the rejoin's green thread is running (tick() keeps off the radio meanwhile).
+#[cfg(not(target_arch = "aarch64"))]
+static mut X86_REJOIN_BUSY: bool = false;
+
+/// The PC's rejoin itself, on the "wifi-rejoin" green thread (see tick()).
+#[cfg(not(target_arch = "aarch64"))]
+fn x86_rejoin(ssid: &str, psk: &str) {
+    match crate::drivers::iwlwifi::join(ssid, psk) {
+        Ok(_) => {
+            unsafe {
+                *(&raw mut LAST) = String::from(ssid);
+                REJOIN_WAIT_MS = 15_000;
+                X86_REJOIN = false;
+                *(&raw mut REJOIN_NOTE) = String::new();
+            }
+            let got = crate::drivers::netstack::configure();
+            crate::console_write(if got { b"wifi: rejoined, address configured\n" } else { b"wifi: rejoined, no address yet\n" });
+        },
+        Err(e) => {
+            unsafe {
+                REJOIN_WAIT_MS = (REJOIN_WAIT_MS * 2).min(120_000);
+                *(&raw mut REJOIN_NOTE) = format!("rejoin failed: {e} (next try in {} s)", REJOIN_WAIT_MS / 1000);
+            }
+            crate::console_write(b"wifi: rejoin failed: ");
+            crate::console_write(e.as_bytes());
+            crate::console_write(b"\n");
+        },
+    }
+}
 
 const CONF: &str = "wifi.conf";
+/// Blocked networks, one SSID per line: never listed, joined or rejoined.
+const BLOCK: &str = "wifi-block.conf";
+static mut BLOCKED: Vec<String> = Vec::new();
+/// Whether BLOCKED was read from mounted storage (read again once it mounts).
+static mut BLOCK_LOADED: bool = false;
+/// How many networks the last scan hid because they are blocked.
+static mut HIDDEN: usize = 0;
+
+fn block_list() -> &'static mut Vec<String> {
+    unsafe {
+        let b = &mut *(&raw mut BLOCKED);
+        if !BLOCK_LOADED && crate::fs::lingfs::is_mounted() {
+            BLOCK_LOADED = true;
+            if crate::fs::lingfs::path_kind(BLOCK) == Some(false) {
+                if let Some(size) = crate::fs::lingfs::file_size(BLOCK) {
+                    let mut buf = alloc::vec![0u8; size.min(64 * 1024)];
+                    if let Ok(Some(n)) = crate::fs::lingfs::read_file_all(BLOCK, &mut buf) {
+                        for l in String::from_utf8_lossy(&buf[..n]).lines() {
+                            if !l.is_empty() && !b.iter().any(|x| x == l) {
+                                b.push(String::from(l));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        b
+    }
+}
+
+fn block_save() {
+    if crate::fs::lingfs::is_mounted() {
+        let mut t = String::new();
+        for s in block_list().iter() {
+            t.push_str(s);
+            t.push('\n');
+        }
+        let _ = crate::fs::lingfs::write_path_any(BLOCK, t.as_bytes());
+    }
+}
+
+/// Is this network on the block list? (exact SSID match, case and spaces count)
+pub fn is_blocked(ssid: &str) -> bool {
+    block_list().iter().any(|b| b == ssid)
+}
+
+/// The blocked SSIDs, in the order they were added.
+pub fn blocked() -> Vec<String> {
+    block_list().clone()
+}
+
+/// Networks the last scan left out because they are blocked.
+pub fn hidden_last() -> usize {
+    unsafe { HIDDEN }
+}
+
+/// Block a network: it disappears from scans and can no longer be joined. When
+/// it is the joined or the remembered network, it is left and forgotten.
+pub fn block(ssid: &str) -> Result<String, String> {
+    if ssid.is_empty() {
+        return Err(String::from("which network? (wifi block <ssid>)"));
+    }
+    if ssid.contains('\n') || ssid.len() > 32 {
+        return Err(String::from("an SSID is at most 32 bytes on one line"));
+    }
+    if is_blocked(ssid) {
+        return Ok(format!("{ssid} was already blocked"));
+    }
+    block_list().push(String::from(ssid));
+    block_save();
+    let mut note = String::new();
+    if joined() && unsafe { (&*(&raw const LAST)).as_str() } == ssid {
+        disconnect();
+        note.push_str(", left it");
+    }
+    if remembered_raw().map(|(s, _)| s == ssid).unwrap_or(false) {
+        if crate::fs::lingfs::is_mounted() {
+            let _ = crate::fs::lingfs::write_path_any(CONF, b"");
+        }
+        note.push_str(", forgot its password");
+    }
+    Ok(format!("blocked {ssid}{note}"))
+}
+
+/// Take a network off the block list.
+pub fn unblock(ssid: &str) -> Result<String, String> {
+    let l = block_list();
+    let before = l.len();
+    l.retain(|b| b != ssid);
+    if l.len() == before {
+        return Err(format!("{ssid} is not blocked"));
+    }
+    block_save();
+    Ok(format!("unblocked {ssid}"))
+}
+
+/// The allow list: when it is switched on, only these SSIDs are listed, joined
+/// or rejoined, and every other network is treated as blocked. The first line
+/// of the file is "on" or "off", then one SSID per line (exact match, case and
+/// spaces count). The block list still applies on top of it.
+const ALLOW: &str = "wifi-allow.conf";
+static mut ALLOWED: Vec<String> = Vec::new();
+static mut ALLOW_ON: bool = false;
+static mut ALLOW_LOADED: bool = false;
+
+fn allow_list() -> &'static mut Vec<String> {
+    unsafe {
+        let a = &mut *(&raw mut ALLOWED);
+        if !ALLOW_LOADED && crate::fs::lingfs::is_mounted() {
+            ALLOW_LOADED = true;
+            if crate::fs::lingfs::path_kind(ALLOW) == Some(false) {
+                if let Some(size) = crate::fs::lingfs::file_size(ALLOW) {
+                    let mut buf = alloc::vec![0u8; size.min(64 * 1024)];
+                    if let Ok(Some(n)) = crate::fs::lingfs::read_file_all(ALLOW, &mut buf) {
+                        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        let mut lines = text.lines();
+                        ALLOW_ON = lines.next().map(|l| l.trim() == "on").unwrap_or(false);
+                        for l in lines {
+                            if !l.is_empty() && !a.iter().any(|x| x == l) {
+                                a.push(String::from(l));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        a
+    }
+}
+
+fn allow_save() {
+    if crate::fs::lingfs::is_mounted() {
+        let mut t = String::from(if allow_on() { "on\n" } else { "off\n" });
+        for s in allow_list().iter() {
+            t.push_str(s);
+            t.push('\n');
+        }
+        let _ = crate::fs::lingfs::write_path_any(ALLOW, t.as_bytes());
+    }
+}
+
+/// Is the allow list switched on (only listed networks may be used)?
+pub fn allow_on() -> bool {
+    let _ = allow_list();
+    unsafe { ALLOW_ON }
+}
+
+/// The allowed SSIDs, in the order they were added.
+pub fn allowed() -> Vec<String> {
+    allow_list().clone()
+}
+
+pub fn is_allowed(ssid: &str) -> bool {
+    allow_list().iter().any(|a| a == ssid)
+}
+
+/// May this network be listed, joined or rejoined? No when it is blocked, or
+/// when the allow list is on and does not name it.
+pub fn refused(ssid: &str) -> bool {
+    is_blocked(ssid) || (allow_on() && !is_allowed(ssid))
+}
+
+/// The joined network, when there is one ("" otherwise).
+fn current() -> String {
+    if joined() { ssid() } else { String::new() }
+}
+
+/// Leave the joined (and forget the remembered) network when it may no longer
+/// be used; the note says what happened, for the message.
+fn enforce(note: &mut String) {
+    let cur = current();
+    if !cur.is_empty() && refused(&cur) {
+        disconnect();
+        note.push_str(&format!(", left {cur}"));
+    }
+    if let Some((s, _)) = remembered_raw() {
+        if refused(&s) {
+            if crate::fs::lingfs::is_mounted() {
+                let _ = crate::fs::lingfs::write_path_any(CONF, b"");
+            }
+            note.push_str(&format!(", forgot {s}"));
+        }
+    }
+}
+
+/// Put a network on the allow list.
+pub fn allow(ssid: &str) -> Result<String, String> {
+    if ssid.is_empty() {
+        return Err(String::from("which network? (wifi allow <ssid>)"));
+    }
+    if ssid.contains('\n') || ssid.len() > 32 {
+        return Err(String::from("an SSID is at most 32 bytes on one line"));
+    }
+    if is_allowed(ssid) {
+        return Ok(format!("{ssid} was already allowed"));
+    }
+    allow_list().push(String::from(ssid));
+    allow_save();
+    let mut note = String::new();
+    if is_blocked(ssid) {
+        note.push_str(" (it is also blocked: unblock it to use it)");
+    }
+    Ok(format!("allowed {ssid}{note}"))
+}
+
+/// Take a network off the allow list; with the list on, it is left and forgotten.
+pub fn disallow(ssid: &str) -> Result<String, String> {
+    let l = allow_list();
+    let before = l.len();
+    l.retain(|a| a != ssid);
+    if l.len() == before {
+        return Err(format!("{ssid} is not on the allow list"));
+    }
+    allow_save();
+    let mut note = String::new();
+    if allow_on() {
+        enforce(&mut note);
+    }
+    Ok(format!("removed {ssid} from the allow list{note}"))
+}
+
+/// Switch the allow list on or off. Switching it on with an empty list first
+/// adds the joined network (so turning it on never strands the machine); with
+/// nothing joined and nothing listed it refuses rather than block every network.
+pub fn allow_set(on: bool) -> Result<String, String> {
+    if !on {
+        unsafe { ALLOW_ON = false };
+        allow_save();
+        return Ok(String::from("allow list off: every network that is not blocked can be used"));
+    }
+    let mut note = String::new();
+    if allow_list().is_empty() {
+        let cur = current();
+        if cur.is_empty() {
+            return Err(String::from("the allow list is empty: add a network first (or join one)"));
+        }
+        allow_list().push(cur.clone());
+        note.push_str(&format!(", added {cur}"));
+    }
+    unsafe { ALLOW_ON = true };
+    allow_save();
+    enforce(&mut note);
+    Ok(format!("allow list on: only {} network(s) can be used{note}", allow_list().len()))
+}
 
 pub fn set_demo(on: bool) {
     unsafe { DEMO = on };
@@ -61,7 +334,17 @@ pub fn available() -> bool {
     }
 }
 
+/// Scan for networks, leaving out blocked ones and, with the allow list on,
+/// unlisted ones (hidden_last() counts them).
 pub fn scan() -> Result<Vec<Network>, String> {
+    let mut v = scan_radio()?;
+    let n = v.len();
+    v.retain(|net| !refused(&net.ssid));
+    unsafe { HIDDEN = n - v.len() };
+    Ok(v)
+}
+
+fn scan_radio() -> Result<Vec<Network>, String> {
     if demo() {
         return Ok(alloc::vec![
             Network { ssid: String::from("LingCountry"), rssi: -41, secure: 3, channel: 6 },
@@ -91,6 +374,12 @@ pub fn scan() -> Result<Vec<Network>, String> {
 
 /// Join and, on success, remember the network and get an address.
 pub fn connect(ssid: &str, psk: &str) -> Result<String, String> {
+    if is_blocked(ssid) {
+        return Err(format!("{ssid} is blocked (unblock it in the Wi-Fi window or with `wifi unblock`)"));
+    }
+    if refused(ssid) {
+        return Err(format!("{ssid} is not on the allow list (Settings > Wi-Fi, or `wifi allow`)"));
+    }
     if demo() {
         if psk.len() < 8 && !psk.is_empty() {
             return Err(String::from("a WPA2 passphrase is 8-63 characters"));
@@ -299,6 +588,10 @@ pub fn tick() {
         if demo() || !crate::drivers::iwlwifi::present() {
             return;
         }
+        // a rejoin is running on its own green thread: leave the radio to it
+        if unsafe { X86_REJOIN_BUSY } {
+            return;
+        }
         let now = crate::arch::timer::now_ms();
         if now.saturating_sub(unsafe { TICK_LAST_MS }) < 1000 {
             return;
@@ -327,26 +620,21 @@ pub fn tick() {
         crate::console_write(b"wifi: link lost, rejoining ");
         crate::console_write(ssid.as_bytes());
         crate::console_write(b"\n");
-        match crate::drivers::iwlwifi::join(&ssid, &psk) {
-            Ok(_) => {
-                unsafe {
-                    *(&raw mut LAST) = ssid.clone();
-                    REJOIN_WAIT_MS = 15_000;
-                    X86_REJOIN = false;
-                    *(&raw mut REJOIN_NOTE) = String::new();
-                }
-                let got = crate::drivers::netstack::configure();
-                crate::console_write(if got { b"wifi: rejoined, address configured\n" } else { b"wifi: rejoined, no address yet\n" });
-            },
-            Err(e) => {
-                unsafe {
-                    REJOIN_WAIT_MS = (REJOIN_WAIT_MS * 2).min(120_000);
-                    *(&raw mut REJOIN_NOTE) = format!("rejoin failed: {e} (next try in {} s)", REJOIN_WAIT_MS / 1000);
-                }
-                crate::console_write(b"wifi: rejoin failed: ");
-                crate::console_write(e.as_bytes());
-                crate::console_write(b"\n");
-            },
+        // The rejoin (scan, association, 4-way handshake, DHCP) runs on its own green thread:
+        // done inline here, inside present(), it froze the whole desktop until it finished
+        // (a 157 s hitch on the PC). While it runs, tick() leaves the radio alone, and the
+        // rest of the network stack stays off it by itself (no authorized link yet).
+        unsafe { X86_REJOIN_BUSY = true };
+        let id = crate::coro::spawn(
+            "wifi-rejoin",
+            false,
+            alloc::boxed::Box::new(move || {
+                x86_rejoin(&ssid, &psk);
+                unsafe { X86_REJOIN_BUSY = false };
+            }),
+        );
+        if id == 0 {
+            unsafe { X86_REJOIN_BUSY = false };
         }
     }
     #[cfg(target_arch = "aarch64")]
@@ -414,8 +702,13 @@ pub fn tick() {
     }
 }
 
-/// The remembered network, if storage holds one.
+/// The remembered network, if storage holds one and it may be used (not
+/// blocked, and on the allow list when that is on).
 pub fn remembered() -> Option<(String, String)> {
+    remembered_raw().filter(|(s, _)| !refused(s))
+}
+
+fn remembered_raw() -> Option<(String, String)> {
     if !crate::fs::lingfs::is_mounted() || crate::fs::lingfs::path_kind(CONF) != Some(false) {
         return None;
     }
@@ -454,7 +747,7 @@ pub fn boot_autojoin() {
     }
 }
 
-/// Console `wifi [scan | join <ssid> [psk] | leave | demo | status]`.
+/// Console `wifi [scan | join <ssid> [psk] | leave | block <ssid> | unblock <ssid> | blocked | allow <ssid> | disallow <ssid> | allowed | allowlist on|off | demo | status]`.
 pub fn console(args: &[u8]) {
     let a = core::str::from_utf8(args).unwrap_or("").trim();
     let w = |s: &str| crate::console_write(s.as_bytes());
@@ -468,6 +761,9 @@ pub fn console(args: &[u8]) {
                 for n in list {
                     let sec = ["open", "WEP", "WPA", "WPA2", "WPA3"][n.secure.min(4) as usize];
                     w(&format!("  {:<32} {:>4} dBm  ch {:<3} {}\n", n.ssid, n.rssi, n.channel, sec));
+                }
+                if hidden_last() > 0 {
+                    w(&format!("  ({} blocked or not-allowed network(s) hidden -- `wifi blocked` / `wifi allowed` list them)\n", hidden_last()));
                 }
             },
             Err(e) => w(&format!("wifi: {e}\n")),
@@ -485,6 +781,43 @@ pub fn console(args: &[u8]) {
     } else if a == "forget" {
         forget();
         w("wifi: left (and forgot the saved network)\n");
+    } else if let Some(s) = a.strip_prefix("block ") {
+        match block(s.trim()) {
+            Ok(m) | Err(m) => w(&format!("wifi: {m}\n")),
+        }
+    } else if let Some(s) = a.strip_prefix("unblock ") {
+        match unblock(s.trim()) {
+            Ok(m) | Err(m) => w(&format!("wifi: {m}\n")),
+        }
+    } else if a == "blocked" {
+        let l = blocked();
+        if l.is_empty() {
+            w("wifi: no blocked networks\n");
+        }
+        for s in l {
+            w(&format!("  {s}\n"));
+        }
+    } else if a == "allowlist on" || a == "allowlist off" {
+        match allow_set(a == "allowlist on") {
+            Ok(m) | Err(m) => w(&format!("wifi: {m}\n")),
+        }
+    } else if let Some(s) = a.strip_prefix("allow ") {
+        match allow(s.trim()) {
+            Ok(m) | Err(m) => w(&format!("wifi: {m}\n")),
+        }
+    } else if let Some(s) = a.strip_prefix("disallow ") {
+        match disallow(s.trim()) {
+            Ok(m) | Err(m) => w(&format!("wifi: {m}\n")),
+        }
+    } else if a == "allowed" || a == "allowlist" {
+        w(&format!("wifi: allow list {}\n", if allow_on() { "on (only these networks)" } else { "off" }));
+        let l = allowed();
+        if l.is_empty() {
+            w("  (empty)\n");
+        }
+        for s in l {
+            w(&format!("  {s}\n"));
+        }
     } else if let Some(cc) = a.strip_prefix("country ") {
         #[cfg(target_arch = "aarch64")]
         match crate::arch::wifi::set_country(cc) {
@@ -502,6 +835,6 @@ pub fn console(args: &[u8]) {
         }
         w(&format!("wifi: {}\n", status()));
     } else {
-        w("usage: wifi [scan | join <ssid> [passphrase] | leave | forget | country <CC> | status | demo]\n");
+        w("usage: wifi [scan | join <ssid> [passphrase] | leave | forget | block <ssid> | unblock <ssid> | blocked | allow <ssid> | disallow <ssid> | allowed | allowlist on|off | country <CC> | status | demo]\n");
     }
 }

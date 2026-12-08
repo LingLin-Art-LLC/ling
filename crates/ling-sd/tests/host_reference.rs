@@ -21,10 +21,17 @@ impl ling_sd::Source for FileSrc {
         self.len
     }
     fn read_at(&self, off: u64, buf: &mut [u8]) -> bool {
+        #[cfg(windows)]
         use std::os::windows::fs::FileExt;
+        #[cfg(unix)]
+        use std::os::unix::fs::FileExt;
         let mut done = 0;
         while done < buf.len() {
-            match self.f.seek_read(&mut buf[done..], off + done as u64) {
+            #[cfg(windows)]
+            let r = self.f.seek_read(&mut buf[done..], off + done as u64);
+            #[cfg(unix)]
+            let r = self.f.read_at(&mut buf[done..], off + done as u64);
+            match r {
                 Ok(0) | Err(_) => return false,
                 Ok(n) => done += n,
             }
@@ -37,28 +44,110 @@ fn threads() -> usize {
     std::env::var("SD_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4))
 }
 
+// A persistent pool, like LingOS's worker cores (spawning threads per call cost more than some of the layers). STATE packs
+// (generation, job count, next job); a claim is a CAS that only succeeds for the current generation, so a worker that wakes late
+// can never run an old call's function on a new call's index. CTX / FUN are read after a successful claim: the call is then
+// still running (that job is not done), so they still hold its values.
+static GEN: AtomicUsize = AtomicUsize::new(0);
+static STATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DONE: AtomicUsize = AtomicUsize::new(0);
+static CTX: AtomicUsize = AtomicUsize::new(0);
+static FUN: AtomicUsize = AtomicUsize::new(0);
+static POOL: std::sync::Once = std::sync::Once::new();
+
+fn claim_and_run(g: u64) {
+    loop {
+        let s = STATE.load(Ordering::Acquire);
+        let (sg, n, i) = (s >> 48, (s >> 24) & 0xFF_FFFF, s & 0xFF_FFFF);
+        if sg != g || i >= n {
+            return;
+        }
+        if STATE.compare_exchange_weak(s, s + 1, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+            continue;
+        }
+        let (ctx, f) = (CTX.load(Ordering::Acquire), FUN.load(Ordering::Acquire));
+        let f: unsafe fn(*const (), usize) = unsafe { std::mem::transmute(f) };
+        unsafe { f(ctx as *const (), i as usize) };
+        DONE.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 fn par(n: usize, ctx: *const (), f: unsafe fn(*const (), usize)) {
-    let next = AtomicUsize::new(0);
-    let ctx = ctx as usize;
-    let t = threads().min(n);
-    std::thread::scope(|s| {
-        for _ in 0..t {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= n {
-                    break;
+    POOL.call_once(|| {
+        for _ in 1..threads() {
+            std::thread::spawn(|| {
+                let mut seen = 0;
+                loop {
+                    let mut spins = 0u32;
+                    while GEN.load(Ordering::Acquire) == seen {
+                        spins += 1;
+                        if spins < 20000 {
+                            std::hint::spin_loop();
+                        } else {
+                            std::thread::yield_now();
+                        }
+                    }
+                    seen = GEN.load(Ordering::Acquire);
+                    claim_and_run((seen & 0xFFFF) as u64);
                 }
-                unsafe { f(ctx as *const (), i) };
             });
         }
     });
+    CTX.store(ctx as usize, Ordering::Release);
+    FUN.store(f as usize, Ordering::Release);
+    DONE.store(0, Ordering::Release);
+    let g = ((GEN.load(Ordering::Acquire) + 1) & 0xFFFF) as u64;
+    STATE.store(g << 48 | (n as u64) << 24, Ordering::Release);
+    GEN.fetch_add(1, Ordering::AcqRel);
+    claim_and_run(g);
+    while DONE.load(Ordering::Acquire) < n {
+        std::hint::spin_loop();
+    }
+}
+
+static TRACE: std::sync::Mutex<Vec<(usize, usize, usize, usize, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+fn trace(b: usize, m: usize, n: usize, k: usize, ns: u64) {
+    let mut t = TRACE.lock().unwrap();
+    if let Some(e) = t.iter_mut().find(|e| e.0 == b && e.1 == m && e.2 == n && e.3 == k) {
+        e.4 += ns;
+        e.5 += 1;
+    } else {
+        t.push((b, m, n, k, ns, 1));
+    }
+}
+
+fn print_trace(scale: f64) {
+    let mut t = TRACE.lock().unwrap();
+    t.sort_by(|a, b| b.4.cmp(&a.4));
+    let names = ling_sd::kern::PROF_NAMES;
+    for e in t.iter().take(40) {
+        let flops = 2.0 * e.1 as f64 * e.2 as f64 * e.3 as f64 * e.5 as f64 * if e.0 == ling_sd::kern::PROF_ATTN { 2.0 } else { 1.0 };
+        println!("TRACE {:<10} m {:>6} n {:>6} k {:>6} x{:<3} {:>7.1} ms  {:>6.0} GFLOPS", names[e.0], e.1, e.2, e.3, e.5 as f64 * scale, e.4 as f64 * 1e-6 * scale, flops / e.4 as f64);
+    }
+    t.clear();
+}
+
+fn clock_ns() -> u64 {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_nanos() as u64 + 1
 }
 
 fn setup() {
     ling_sd::kern::set_parallel(par, threads());
+    if std::env::var("SD_PROFILE").is_ok() {
+        ling_sd::kern::set_clock(clock_ns);
+    }
+    if std::env::var("SD_TRACE").is_ok() {
+        ling_sd::kern::set_trace(trace);
+    }
+    // SD_F32=1: keep the weights widened to f32 (what LingOS does when the RAM above 4 GiB holds them)
+    ling_sd::ops::set_f32_weights(std::env::var("SD_F32").is_ok());
+    // SD_AVX512=1: the AVX-512 kernels (only where the CPU has AVX-512F)
+    ling_sd::kern::set_avx512(std::env::var("SD_AVX512").is_ok() && is_x86_feature_detected!("avx512f"));
     let avx = std::env::var("SD_SSE").is_err() && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c");
     ling_sd::kern::set_avx2(avx);
-    println!("kernels: {}, {} threads", if avx { "AVX2+FMA" } else { "SSE" }, threads());
+    println!("kernels: {}, {} threads, weights {}", ling_sd::kern::simd_name(), threads(), if ling_sd::ops::f32_weights() { "f32" } else { "f16 (widened per layer)" });
 }
 
 fn ckpt() -> String {
@@ -193,6 +282,41 @@ fn matches_the_host_engine() {
     let maxd = got.iter().zip(want.iter()).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
     println!("VAE decode 512x512 (host {th:.1} s, ling-sd {tl:.1} s): {off} of {} bytes differ, by at most {maxd}", got.len());
     assert!(maxd <= 2);
+
+    // ── VAE encoder (img2img), on the picture just decoded ──
+    // the host samples the posterior (mean + std * noise); ling-sd takes its mean. The SD VAE's std is tiny next to the mean,
+    // so the two agree to well under a percent.
+    let enc = m.encoder.as_ref().expect("the checkpoint has a VAE encoder");
+    let t0 = Instant::now();
+    let want = flat(&host.encode_image(&got, 512, 512).unwrap());
+    let th = t0.elapsed().as_secs_f64();
+    let t0 = Instant::now();
+    let mine = enc.encode(&mut m.eng, &got, 512, 512).to_chw();
+    let tl = t0.elapsed().as_secs_f64();
+    println!("VAE encode 512x512 (host {th:.1} s, ling-sd {tl:.1} s):");
+    assert!(diff("latent", &mine, &want) < 1e-2);
+
+    // ── a short img2img end to end (256x256, 4 of 8 steps) ──
+    let init: Vec<u8> = (0..256 * 256)
+        .flat_map(|p| {
+            let (x, y) = (p % 256, p / 256);
+            [x as u8, y as u8, ((x + y) / 2) as u8]
+        })
+        .collect();
+    let p = ling_sd::Params { prompt: prompt.into(), negative: negative.into(), sampler: "Euler a".into(), steps: 8, cfg: 7.0, width: 256, height: 256, seed: 7, clip_skip: 1 };
+    let mut sampled = 0;
+    let img = m
+        .img2img(&p, &init, 0.5, &mut |pr| {
+            if pr.stage == ling_sd::Stage::Sampling {
+                sampled = pr.step;
+                assert_eq!(pr.steps, 4, "steps * denoise steps run");
+            }
+            true
+        })
+        .expect("img2img");
+    assert_eq!((img.w, img.h, sampled), (256, 256, 4));
+    assert!(img.info.contains("Denoising strength: 0.5"), "{}", img.info);
+    println!("img2img 256x256, denoise 0.5: ran {sampled} steps");
 }
 
 /// A whole image both ways from the same seed (the host's noise is reproduced exactly), saved as PNGs in the scratch folder.
@@ -290,19 +414,40 @@ fn bench_step() {
     let mut x = Vec::new();
     r.randn(4 * 64 * 64, &mut x);
     let _ = m.denoise(&x, 64, 64, 5.0, &c, &u, 7.0, &table); // warm-up
+    ling_sd::kern::prof_reset();
     let t0 = Instant::now();
     let n = 2;
     for _ in 0..n {
         let _ = m.denoise(&x, 64, 64, 5.0, &c, &u, 7.0, &table);
     }
     let step = t0.elapsed().as_secs_f64() / n as f64;
+    if std::env::var("SD_PROFILE").is_ok() {
+        print!("PROFILE per guided step:");
+        for (name, s) in ling_sd::kern::profile() {
+            if s > 0.0 {
+                print!(" {name} {:.3} s,", s / n as f64);
+            }
+        }
+        println!(" GEMM {:.0} GFLOP at {:.0} GFLOPS", ling_sd::kern::gemm_flops() as f64 / n as f64 * 1e-9, ling_sd::kern::gemm_flops() as f64 / n as f64 * 1e-9 / step);
+        print_trace(1.0 / n as f64);
+        ling_sd::kern::prof_reset();
+    }
     let t0 = Instant::now();
     let _ = m.vae.decode(&mut m.eng, &Act::from_chw(4, 64, 64, &x));
     let vae = t0.elapsed().as_secs_f64();
+    if std::env::var("SD_PROFILE").is_ok() {
+        print!("PROFILE VAE decode:");
+        for (name, s) in ling_sd::kern::profile() {
+            if s > 0.0 {
+                print!(" {name} {s:.3} s,");
+            }
+        }
+        println!(" GEMM {:.0} GFLOP at {:.0} GFLOPS", ling_sd::kern::gemm_flops() as f64 * 1e-9, ling_sd::kern::gemm_flops() as f64 * 1e-9 / vae);
+    }
     println!(
         "BENCH {} threads {}: {step:.2} s per guided step (2 UNet passes), VAE decode {vae:.2} s, 20-step image ~{:.0} s",
         threads(),
-        if ling_sd::kern::avx2() { "AVX2+FMA" } else { "SSE" },
+        ling_sd::kern::simd_name(),
         20.0 * step + vae
     );
 }

@@ -105,8 +105,26 @@ fn http_start(method: String, url: String, headers: String, body: String) -> Str
     let job = id.clone();
     super::web::async_runtime_handle().spawn(async move {
         let m = reqwest::Method::from_bytes(method.to_uppercase().as_bytes()).unwrap_or(reqwest::Method::GET);
-        let mut rq = client().request(m, &url);
-        for (k, v) in parse_headers(&headers) {
+        // "X-Horizon-Jar: 1": a page's own request (Horizon's scripts) -- through the browser's
+        // cookie jar, first-party rules and all; the header itself is not sent
+        let hs = parse_headers(&headers);
+        let jar = hs.iter().any(|(k, v)| k.eq_ignore_ascii_case("x-horizon-jar") && v == "1")
+            && super::cookiejar::is_on();
+        // a page's file with nothing special asked for: the cache may have it
+        if jar && m == reqwest::Method::GET && body.is_empty() && hs.len() == 1 {
+            let out = match super::cookiejar::get_cached(&url).await {
+                Ok((st, _, _, b)) => format!("{st}\n{}", super::cookiejar::body_text(b)),
+                Err(e) => format!("0\nERROR: {e}"),
+            };
+            jobs().lock().unwrap().insert(job, Some(out));
+            return;
+        }
+        let c = if jar { super::cookiejar::client() } else { client() };
+        let mut rq = c.request(m, &url);
+        for (k, v) in hs {
+            if k.eq_ignore_ascii_case("x-horizon-jar") {
+                continue;
+            }
             rq = rq.header(k, v);
         }
         if !body.is_empty() {

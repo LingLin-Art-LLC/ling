@@ -31,6 +31,7 @@ pub const FILTERS: &[FilterDef] = &[
     ("hsl", "Hue / Saturation / Lightness...", &[("Hue", -180.0, 180.0, 0.0), ("Saturation", -1.0, 1.0, 0.0), ("Lightness", -1.0, 1.0, 0.0)]),
     ("bc", "Brightness / Contrast...", &[("Brightness", -1.0, 1.0, 0.0), ("Contrast", -1.0, 1.0, 0.0)]),
     ("noise", "Add Noise...", &[("Amount", 0.0, 1.0, 0.1), ("Monochrome", 0.0, 1.0, 1.0)]),
+    ("crosshatch", "Crosshatch (keyed / signed)...", &[("Spacing (px)", 2.0, 40.0, 6.0), ("Angle", -90.0, 90.0, 45.0), ("Directions", 1.0, 4.0, 3.0), ("Line weight", 0.05, 1.0, 0.35), ("Wobble", 0.0, 1.0, 0.3), ("Contrast", 0.2, 3.0, 1.0), ("Seed: SHAKE-256 / ML-DSA-87", 0.0, 1.0, 1.0), ("Use watermark", 0.0, 1.0, 1.0), ("Ink: transparent / white / over picture", 0.0, 2.0, 0.0)]),
     ("invert", "Invert", &[]),
     ("desaturate", "Desaturate", &[]),
 ];
@@ -157,7 +158,7 @@ impl Region {
 }
 
 /// box blur of an f32 channel image, radius r (separable running sums)
-fn box1(v: &mut [f32], w: usize, h: usize, r: usize, stride_ch: usize, ch: usize) {
+pub(crate) fn box1(v: &mut [f32], w: usize, h: usize, r: usize, stride_ch: usize, ch: usize) {
     if r == 0 {
         return;
     }
@@ -301,6 +302,8 @@ pub struct FilterEnv<'a> {
     pub bg: [f32; 3],
     pub grad: &'a Gradient,
     pub palette: &'a [[f32; 3]],
+    /// crosshatch: the derived key material (None: the filter does nothing)
+    pub hatch: Option<&'a crate::crosshatch::Keyed>,
 }
 
 fn quantize(c: [f32; 3], pal: u8, levels: f32, env: &FilterEnv) -> [f32; 3] {
@@ -587,6 +590,17 @@ pub fn run(name: &str, p: &[f32], t: &mut Tiles, sel: Option<&Mask>, rect: [i32;
                     };
                 }
             }
+            reg.write(t, sel, canvas);
+        }
+        "crosshatch" => {
+            let Some(key) = env.hatch else { return };
+            let g = crate::crosshatch::Geo::from(p);
+            let mut reg = Region::read(t, rect);
+            if reg.w == 0 || reg.h == 0 {
+                return;
+            }
+            let dark = crate::crosshatch::tone(&g, &reg);
+            crate::crosshatch::render(&g, key, &mut reg, &dark, env.fg);
             reg.write(t, sel, canvas);
         }
         "dither" => {

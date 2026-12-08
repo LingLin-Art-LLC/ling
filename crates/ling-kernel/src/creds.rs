@@ -168,6 +168,39 @@ pub fn allow(service: &str, app: &str, on: bool) -> bool {
     save()
 }
 
+// ── kernel-side access (the `claude` shell command), not reachable from apps: no
+// caller-name consent applies because no app is asking. A new entry is the desktop's,
+// so Settings > Sign-in lists it and its grants work as for one saved there.
+
+pub(crate) fn kernel_get(service: &str) -> Option<String> {
+    ensure_loaded();
+    store().iter().find(|e| e.service == service).map(|e| e.secret.clone())
+}
+
+pub(crate) fn kernel_set(service: &str, secret: &str) -> bool {
+    ensure_loaded();
+    if !valid_service(service) || secret.is_empty() || secret.len() > MAX_SECRET || path().is_none() {
+        return false;
+    }
+    match store().iter_mut().find(|e| e.service == service) {
+        Some(e) => e.secret = String::from(secret),
+        None => {
+            if store().len() >= MAX_ENTRIES {
+                return false;
+            }
+            store().push(Entry { service: String::from(service), secret: String::from(secret), owner: String::from(DESKTOP), allowed: alloc::vec![String::from(DESKTOP)] });
+        },
+    }
+    save()
+}
+
+pub(crate) fn kernel_forget(service: &str) -> bool {
+    ensure_loaded();
+    let before = store().len();
+    store().retain(|e| e.service != service);
+    store().len() != before && save()
+}
+
 /// Delete a credential: its owner or the desktop.
 pub fn forget(service: &str) -> bool {
     ensure_loaded();

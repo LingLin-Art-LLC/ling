@@ -18,6 +18,8 @@ pub mod gfx;
 pub mod lexer;
 pub mod lexicon;
 pub mod mir;
+#[cfg(target_arch = "wasm32")]
+pub mod wasm_jit;
 pub mod parser;
 pub mod polyglot;
 pub mod runtime;

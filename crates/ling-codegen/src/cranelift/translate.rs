@@ -4,7 +4,8 @@
 //! source of truth.
 
 use super::branchfuse;
-use super::numtype::{int_literal_value, NumberTypes};
+use super::numtype::{int_literal_value, MathFn, NumberTypes};
+use super::ranges::{high_magic, small_magic};
 use super::runtime;
 use cranelift::codegen::ir::{FuncRef, GlobalValue, InstBuilder, StackSlotData, StackSlotKind};
 use cranelift::prelude::*;
@@ -58,7 +59,9 @@ pub(crate) fn build_function_body(
             // `local_is_int` case skips unboxing), so it must be
             // unboxed here at entry to match, not left as the
             // incoming boxed bit pattern.
-            let stored = if ctx.nt.local_is_int(ctx.fname, j + 1) {
+            // The JIT's own calls (NumberTypes::native) pass proven numbers
+            // in their final representation already.
+            let stored = if !ctx.nt.native() && ctx.nt.local_is_int(ctx.fname, j + 1) {
                 boxed_to_int(builder, *val)
             } else {
                 *val
@@ -80,16 +83,14 @@ pub(crate) fn build_function_body(
         // releasing unit is a no-op. Parameters were just defined
         // above; integer locals are never touched by retain/release.
         let unit = builder.ins().iconst(types::I64, runtime::TAG_UNIT as i64);
-        if !ctx.nt.local_is_int(ctx.fname, 0) {
+        if !ctx.is_number_local(Local(0)) {
             if let Some(&var) = ctx.vars.get(&Local(0)) {
                 builder.def_var(var, unit);
             }
         }
-        for &l in ctx.boxed_sweep {
-            if l > func.arg_count {
-                if let Some(&var) = ctx.vars.get(&Local(l)) {
-                    builder.def_var(var, unit);
-                }
+        for l in (func.arg_count + 1..ctx.vars.len()).map(Local) {
+            if let Some(&var) = ctx.vars.get(&l).filter(|_| !ctx.is_number_local(l)) {
+                builder.def_var(var, unit);
             }
         }
     }
@@ -267,6 +268,9 @@ pub(crate) struct TransCtx<'a> {
     pub runtime_refs: &'a HashMap<String, FuncRef>,
     pub func_refs: &'a HashMap<String, FuncRef>,
     pub func_arities: &'a HashMap<String, usize>,
+    /// JIT only: a permanent handle for every string literal, for the places
+    /// that only borrow their operand (see `borrow_op`).
+    pub literals: Option<&'a HashMap<String, u64>>,
     pub nt: &'a NumberTypes,
     pub fname: &'a str,
     /// Ownership-based frees. When set, the backend maintains the invariant
@@ -285,6 +289,199 @@ pub(crate) struct TransCtx<'a> {
     /// initialised to unit on entry and released at every return. Empty when
     /// `frees` is off.
     pub boxed_sweep: &'a [usize],
+    /// The consuming list calls (`list_push` / `list_set`, by the address of their
+    /// `Rvalue`) whose list argument is a local that is dead after the call
+    /// (`consume_sites`): that box is handed over as-is -- no retain, so no
+    /// copy-on-write of the whole list -- and the local is reset to unit. This is what
+    /// keeps `acc = list_push(list_push(acc, a), b)` linear; retaining `acc` for the inner
+    /// push and its temporary for the outer one copied the list twice per step.
+    pub consumable: &'a std::collections::HashSet<usize>,
+}
+
+impl TransCtx<'_> {
+    /// Proven numbers are never heap boxes: no retain, no release.
+    pub(crate) fn is_number_local(&self, l: Local) -> bool {
+        self.nt.local_is_int(self.fname, l.0) || self.nt.local_is_float(self.fname, l.0)
+    }
+
+    pub(crate) fn repr_of(&self, func: &str, local: usize) -> Repr {
+        if self.nt.local_is_int(func, local) {
+            Repr::Int
+        } else if self.nt.local_is_float(func, local) {
+            Repr::Float
+        } else {
+            Repr::Boxed
+        }
+    }
+}
+
+/// Convert a value between representations.
+pub(crate) fn coerce(builder: &mut FunctionBuilder, v: Value, from: Repr, to: Repr) -> Value {
+    match (from, to) {
+        (Repr::Int, Repr::Boxed) => int_to_boxed(builder, v),
+        (Repr::Int, Repr::Float) => builder.ins().fcvt_from_sint(types::F64, v),
+        (Repr::Boxed, Repr::Int) => boxed_to_int(builder, v),
+        (Repr::Boxed, Repr::Float) => i64_as_f64(builder, v),
+        (Repr::Float, Repr::Boxed) => f64_as_i64(builder, v),
+        (Repr::Float, Repr::Int) => builder.ins().fcvt_to_sint_sat(types::I64, v),
+        _ => v,
+    }
+}
+
+/// Every local an operand list reads, in order (a Ref/MutRef counts as a read of its
+/// local; `refs` collects those, which are never consumed).
+fn stmt_reads(kind: &StatementKind, out: &mut Vec<Local>, refs: &mut std::collections::HashSet<Local>) {
+    let op = |o: &Operand, out: &mut Vec<Local>| {
+        if let Operand::Copy(l) | Operand::Move(l) = o {
+            out.push(*l);
+        }
+    };
+    match kind {
+        StatementKind::Assign(_, rv) => match rv {
+            Rvalue::Use(o) | Rvalue::UnaryOp(_, o) | Rvalue::GetAttr(o, _) | Rvalue::VectorSplat(o, _) => op(o, out),
+            Rvalue::BinaryOp(_, a, b) | Rvalue::GetIndex(a, b) | Rvalue::VectorLoad(a, b, _) => {
+                op(a, out);
+                op(b, out);
+            },
+            Rvalue::Call { func, args } => {
+                op(func, out);
+                for a in args {
+                    op(a, out);
+                }
+            },
+            Rvalue::Aggregate(_, os) => {
+                for o in os {
+                    op(o, out);
+                }
+            },
+            Rvalue::VectorFMA(a, b, c) => {
+                op(a, out);
+                op(b, out);
+                op(c, out);
+            },
+            Rvalue::Ref(l) | Rvalue::MutRef(l) => {
+                out.push(*l);
+                refs.insert(*l);
+            },
+            Rvalue::InlineAsm(_) => {},
+        },
+        StatementKind::SetAttr(a, _, b) => {
+            op(a, out);
+            op(b, out);
+        },
+        StatementKind::SetIndex(a, b, c) | StatementKind::VectorStore(a, b, c) => {
+            op(a, out);
+            op(b, out);
+            op(c, out);
+        },
+        StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Drop(_) => {},
+    }
+}
+
+/// Can statement `i` of block `b`, the only read of `l`, run again before `l` is assigned
+/// again? A temporary computed inside the loop that reads it cannot; one LICM moved out in
+/// front of the loop can, and taking its box on the first pass left unit for the next ones.
+fn read_again(func: &MirFunction, b: usize, i: usize, l: Local) -> bool {
+    let assigns = |st: &Statement| matches!(&st.kind, StatementKind::Assign(d, _) if *d == l);
+    // (an assignment before the read covers every later pass, one after it too)
+    if func.basic_blocks[b].statements.iter().enumerate().any(|(j, st)| j != i && assigns(st)) {
+        return false;
+    }
+    let mut seen = vec![false; func.basic_blocks.len()];
+    let mut todo = vec![b];
+    while let Some(at) = todo.pop() {
+        let mut go = |t: usize| {
+            if !std::mem::replace(&mut seen[t], true) && (t == b || !func.basic_blocks[t].statements.iter().any(assigns)) {
+                todo.push(t);
+            }
+        };
+        match func.basic_blocks[at].terminator.as_ref().map(|t| &t.kind) {
+            Some(TerminatorKind::Goto { target }) => go(target.0),
+            Some(TerminatorKind::SwitchInt { targets, otherwise, .. }) => {
+                targets.iter().for_each(|(_, t)| go(t.0));
+                go(otherwise.0);
+            },
+            _ => {},
+        }
+        if seen[b] {
+            return true;
+        }
+    }
+    false
+}
+
+/// The consuming list calls of `func` whose list argument dies at the call (see
+/// `TransCtx::consumable`), by `Rvalue` address. A local is dead after the call when it
+/// is an unnamed temporary read nowhere else, or when the rest of the same block assigns
+/// it before any read of it (the `acc` of `acc = list_push(list_push(acc, a), b)`).
+/// Anything less certain (a read in a later block, a reference taken) keeps the retain.
+pub(crate) fn consume_sites(func: &MirFunction) -> std::collections::HashSet<usize> {
+    let mut sites = std::collections::HashSet::new();
+    let mut refs = std::collections::HashSet::new();
+    let mut uses: HashMap<Local, u32> = HashMap::new();
+    let mut reads_of: Vec<Vec<Vec<Local>>> = Vec::with_capacity(func.basic_blocks.len());
+    for bb in &func.basic_blocks {
+        let mut per = Vec::with_capacity(bb.statements.len());
+        for st in &bb.statements {
+            let mut r = Vec::new();
+            stmt_reads(&st.kind, &mut r, &mut refs);
+            for l in &r {
+                *uses.entry(*l).or_insert(0) += 1;
+            }
+            per.push(r);
+        }
+        if let Some(Terminator { kind: TerminatorKind::SwitchInt { discr: Operand::Copy(l) | Operand::Move(l), .. }, .. }) = &bb.terminator {
+            *uses.entry(*l).or_insert(0) += 1;
+        }
+        reads_of.push(per);
+    }
+    let first_temp = func.arg_count + 1;
+    let unnamed_temp = |l: Local| l.0 >= first_temp && func.locals.get(l.0 - first_temp).is_some_and(|d| d.name.is_none());
+    for (b, bb) in func.basic_blocks.iter().enumerate() {
+        for (i, st) in bb.statements.iter().enumerate() {
+            let StatementKind::Assign(dest, rv) = &st.kind else { continue };
+            // the local whose box this statement may take over: a consuming list call's list
+            // argument, or the source of a plain copy (`acc = <temporary>`)
+            let l = match rv {
+                Rvalue::Call { func: Operand::Constant(Constant::Function(name)), args } if consumes_list_arg0(name, args.len()) => {
+                    match args.first() {
+                        Some(Operand::Copy(l) | Operand::Move(l)) => *l,
+                        _ => continue,
+                    }
+                },
+                Rvalue::Use(Operand::Copy(l) | Operand::Move(l)) => *l,
+                _ => continue,
+            };
+            if l == *dest || l.0 == 0 || refs.contains(&l) {
+                continue;
+            }
+            // read only here (once: the list argument itself)
+            let here = reads_of[b][i].iter().filter(|&&x| x == l).count() as u32;
+            if here != 1 {
+                continue;
+            }
+            let dead = if unnamed_temp(l) && uses.get(&l) == Some(&1) && !read_again(func, b, i, l) {
+                true
+            } else {
+                // the rest of this block assigns it before reading it
+                let mut verdict = false;
+                for (j, later) in bb.statements.iter().enumerate().skip(i + 1) {
+                    if reads_of[b][j].contains(&l) {
+                        break;
+                    }
+                    if matches!(&later.kind, StatementKind::Assign(d, _) if *d == l) {
+                        verdict = true;
+                        break;
+                    }
+                }
+                verdict
+            };
+            if dead {
+                sites.insert(rv as *const Rvalue as usize);
+            }
+        }
+    }
+    sites
 }
 
 /// `__ling_free(handle)`: give back the box a handle owns. A no-op at runtime
@@ -315,7 +512,22 @@ pub(crate) fn emit_retain(builder: &mut FunctionBuilder, ctx: &TransCtx, handle:
 /// Is this operand a read of a local that can hold a heap box? (Integer-typed
 /// locals are stored raw and boxed back as numbers on demand — never a box.)
 pub(crate) fn is_boxed_local_op(op: &Operand, ctx: &TransCtx) -> bool {
-    matches!(op, Operand::Copy(l) | Operand::Move(l) if !ctx.nt.local_is_int(ctx.fname, l.0))
+    matches!(op, Operand::Copy(l) | Operand::Move(l) if !ctx.is_number_local(*l))
+}
+
+fn literal(op: &Operand, ctx: &TransCtx) -> Option<u64> {
+    let Operand::Constant(Constant::Str(s)) = op else { return None };
+    ctx.literals?.get(s.as_str()).copied()
+}
+
+/// `translate_op` for a consumer that only borrows the value: a string literal
+/// is its permanent handle, so nothing is allocated. Pair with
+/// `release_const_str`, which leaves that handle alone.
+fn borrow_op(op: &Operand, builder: &mut FunctionBuilder, ctx: &TransCtx) -> Value {
+    match literal(op, ctx) {
+        Some(h) => builder.ins().iconst(types::I64, h as i64),
+        None => translate_op(op, builder, ctx),
+    }
 }
 
 /// Release the box a `Constant::Str` operand materialized. String literals are
@@ -330,7 +542,7 @@ pub(crate) fn release_const_str(
     op: &Operand,
     val: Value,
 ) {
-    if ctx.frees && matches!(op, Operand::Constant(Constant::Str(_))) {
+    if ctx.frees && matches!(op, Operand::Constant(Constant::Str(_))) && literal(op, ctx).is_none() {
         emit_release(builder, ctx, val);
     }
 }
@@ -401,6 +613,8 @@ pub(crate) enum Repr {
     /// A raw native `i64` integer — only for locals/temps `numtype` proved
     /// integral, kept unboxed so loops avoid the NaN-box round-trip.
     Int,
+    /// A raw `f64` in a float register: every other proven number (JIT only).
+    Float,
 }
 
 pub(crate) fn translate_stmt(stmt: &Statement, builder: &mut FunctionBuilder, ctx: &TransCtx) {
@@ -413,22 +627,17 @@ pub(crate) fn translate_stmt(stmt: &Statement, builder: &mut FunctionBuilder, ct
             // integer writers, so (Boxed, dest=Int) is the rare divisor-fallback
             // case where an integer rides the float path — a truncating round-trip
             // recovers it exactly.
-            let dest_int = ctx.nt.local_is_int(ctx.fname, local.0);
             // Ownership frees: this local owned the box its current handle
             // points at, and the new value was fully computed above, so even a
             // self-referencing assign (`bind a = a + ..`) read the old box
             // before this release. Skipped for integer locals (never boxed)
             // and when an in-place list builtin just recycled the old box into
             // `val` itself (releasing it would free the new value).
-            if ctx.frees && !dest_int && !recycled {
+            if ctx.frees && !ctx.is_number_local(*local) && !recycled {
                 let old = builder.use_var(var);
                 emit_release(builder, ctx, old);
             }
-            let stored = match (repr, dest_int) {
-                (Repr::Int, false) => int_to_boxed(builder, val),
-                (Repr::Boxed, true) => boxed_to_int(builder, val),
-                _ => val,
-            };
+            let stored = coerce(builder, val, repr, ctx.repr_of(ctx.fname, local.0));
             builder.def_var(var, stored);
         }
     }
@@ -444,12 +653,30 @@ pub(crate) fn translate_rvalue(
         Rvalue::Use(op) => {
             if ctx.nt.operand_is_int(ctx.fname, op) {
                 (translate_op_int(op, builder, ctx), Repr::Int)
+            } else if ctx.nt.operand_is_native_num(ctx.fname, op) {
+                (translate_op_f64(op, builder, ctx), Repr::Float)
             } else {
                 let v = translate_op(op, builder, ctx);
                 // A plain local-to-local copy is one of the two places an
                 // alias of a box would be created (see TransCtx::frees):
-                // clone it so source and destination each own their own box.
-                let v = if is_boxed_local_op(op, ctx) {
+                // clone it so source and destination each own their own box --
+                // unless the source dies here (consume_sites: `acc = <temporary>`),
+                // then the box moves and the source is reset to unit. A clone
+                // would leave the list shared until the temporary is next
+                // overwritten, and the next push on `acc` would copy it whole.
+                let moved = match op {
+                    Operand::Copy(l) | Operand::Move(l)
+                        if ctx.frees && ctx.consumable.contains(&(rvalue as *const Rvalue as usize)) && dest != Some(*l) =>
+                    {
+                        ctx.vars.get(l).copied()
+                    },
+                    _ => None,
+                };
+                let v = if let Some(var) = moved {
+                    let unit = builder.ins().iconst(types::I64, runtime::TAG_UNIT as i64);
+                    builder.def_var(var, unit);
+                    v
+                } else if is_boxed_local_op(op, ctx) {
                     emit_retain(builder, ctx, v)
                 } else {
                     v
@@ -457,13 +684,31 @@ pub(crate) fn translate_rvalue(
                 (v, Repr::Boxed)
             }
         },
+        // `(x - x % c) / c`, Ling's integer division: exact, so a plain shift
+        // or multiply
+        Rvalue::BinaryOp(BinOp::Div, lhs, rhs)
+            if ctx.nt.is_exact_div(rvalue) && ctx.nt.operand_is_int(ctx.fname, lhs) =>
+        {
+            let a = translate_op_int(lhs, builder, ctx);
+            let c = int_literal_value(rhs).expect("exact division has a literal divisor");
+            let q = if (c as u64).is_power_of_two() {
+                builder.ins().sshr_imm(a, c.trailing_zeros() as i64)
+            } else {
+                builder.ins().sdiv_imm(a, c)
+            };
+            (q, Repr::Int)
+        },
         Rvalue::BinaryOp(op, lhs, rhs) => translate_binop_rvalue(op, lhs, rhs, builder, ctx),
         Rvalue::UnaryOp(UnOp::Neg, operand) if ctx.nt.operand_is_int(ctx.fname, operand) => {
             let v = translate_op_int(operand, builder, ctx);
             (builder.ins().ineg(v), Repr::Int)
         },
+        Rvalue::UnaryOp(UnOp::Neg, operand) if ctx.nt.operand_is_native_num(ctx.fname, operand) => {
+            let v = translate_op_f64(operand, builder, ctx);
+            (builder.ins().fneg(v), Repr::Float)
+        },
         Rvalue::UnaryOp(op, operand) => {
-            let v = translate_op(operand, builder, ctx);
+            let v = borrow_op(operand, builder, ctx);
             let out = translate_unop(op, builder, v, ctx.runtime_refs);
             release_const_str(builder, ctx, operand, v);
             (out, Repr::Boxed)
@@ -473,6 +718,15 @@ pub(crate) fn translate_rvalue(
                 Operand::Constant(Constant::Function(n)) => n.clone(),
                 _ => String::new(),
             };
+            // Math on a proven number: no tag check, no boxing.
+            if let Some(f) = MathFn::of(&callee_name, args.len()) {
+                if !ctx.func_refs.contains_key(&callee_name)
+                    && ctx.nt.operand_is_native_num(ctx.fname, &args[0])
+                {
+                    let x = translate_op_f64(&args[0], builder, ctx);
+                    return (emit_math(f, x, builder, ctx), Repr::Float);
+                }
+            }
             let is_sys_or_kernel =
                 callee_name.starts_with("ling_kernel_") || callee_name.starts_with("ling_sys_");
             // Only these two intrinsics scan their string argument for a NUL
@@ -502,9 +756,21 @@ pub(crate) fn translate_rvalue(
                     }
                     cal_args.push(translate_op_int(arg, builder, ctx));
                 }
+            } else if ctx.nt.native() && ctx.func_refs.contains_key(&callee_name) {
+                let arity = ctx.func_arities.get(&callee_name).copied().unwrap_or(0);
+                for (j, arg) in args.iter().enumerate() {
+                    let repr = if j < arity { ctx.repr_of(&callee_name, j + 1) } else { Repr::Boxed };
+                    cal_args.push(match repr {
+                        Repr::Int => translate_op_int(arg, builder, ctx),
+                        Repr::Float => translate_op_f64(arg, builder, ctx),
+                        Repr::Boxed => translate_op(arg, builder, ctx),
+                    });
+                }
             } else {
+                let borrows = !ctx.func_refs.contains_key(&callee_name);
                 for arg in args {
-                    cal_args.push(translate_op(arg, builder, ctx));
+                    let v = if borrows { borrow_op(arg, builder, ctx) } else { translate_op(arg, builder, ctx) };
+                    cal_args.push(v);
                 }
             }
             let v: (Value, Repr) = if let Some(&fr) = ctx.func_refs.get(&callee_name) {
@@ -535,6 +801,8 @@ pub(crate) fn translate_rvalue(
                 let raw = builder.inst_results(inst)[0];
                 if is_sys_or_kernel {
                     (dynamic_from_raw(builder, raw), Repr::Boxed)
+                } else if ctx.nt.native() {
+                    (raw, ctx.repr_of(&callee_name, 0))
                 } else {
                     (raw, Repr::Boxed)
                 }
@@ -547,6 +815,20 @@ pub(crate) fn translate_rvalue(
                         consumes_list_arg0(&callee_name, args.len())
                             && matches!(args.first(), Some(Operand::Copy(l) | Operand::Move(l)) if *l == d)
                     });
+                // A single-use temporary handed to a consuming list builtin (the inner call of a
+                // nested `list_push(list_push(acc, a), b)`): its box is consumed too, and the
+                // temporary is reset to unit after the call so nothing frees it again.
+                let consumed_temp = match args.first() {
+                    Some(Operand::Copy(l) | Operand::Move(l))
+                        if ctx.frees
+                            && !recycled_self
+                            && ctx.consumable.contains(&(rvalue as *const Rvalue as usize))
+                            && !ctx.is_number_local(*l) =>
+                    {
+                        ctx.vars.get(l).copied()
+                    },
+                    _ => None,
+                };
                 // String-literal arguments materialized fresh boxes that no
                 // local owns; builtins only borrow their arguments (the
                 // dispatcher clones values out), so give those boxes back
@@ -555,13 +837,17 @@ pub(crate) fn translate_rvalue(
                 let const_strs: Vec<Value> = if ctx.frees && !is_sys_or_kernel {
                     args.iter()
                         .zip(cal_args.iter())
-                        .filter(|(a, _)| matches!(a, Operand::Constant(Constant::Str(_))))
+                        .filter(|(a, _)| matches!(a, Operand::Constant(Constant::Str(_))) && literal(a, ctx).is_none())
                         .map(|(_, v)| *v)
                         .collect()
                 } else {
                     Vec::new()
                 };
-                let out = emit_builtin_call(callee_name, cal_args, builder, ctx, recycled_self);
+                let out = emit_builtin_call(callee_name, cal_args, builder, ctx, recycled_self || consumed_temp.is_some());
+                if let Some(var) = consumed_temp {
+                    let unit = builder.ins().iconst(types::I64, runtime::TAG_UNIT as i64);
+                    builder.def_var(var, unit);
+                }
                 for v in const_strs {
                     emit_release(builder, ctx, v);
                 }
@@ -572,7 +858,7 @@ pub(crate) fn translate_rvalue(
         Rvalue::Aggregate(_, ops) => {
             let mut list = emit_runtime_call0(builder, "__ling_list_new", ctx.runtime_refs);
             for op in ops {
-                let v = translate_op(op, builder, ctx);
+                let v = borrow_op(op, builder, ctx);
                 list = emit_runtime_call2(builder, "__ling_list_push", list, v, ctx.runtime_refs);
                 // the push decoded (cloned) the element; a literal's box has
                 // no owner, so give it back here
@@ -581,8 +867,8 @@ pub(crate) fn translate_rvalue(
             (list, Repr::Boxed)
         },
         Rvalue::GetIndex(obj, idx) => {
-            let obj_val = translate_op(obj, builder, ctx);
-            let idx_val = translate_op(idx, builder, ctx);
+            let obj_val = borrow_op(obj, builder, ctx);
+            let idx_val = borrow_op(idx, builder, ctx);
             let v = emit_runtime_call2(
                 builder,
                 "__ling_list_get",
@@ -643,8 +929,8 @@ fn translate_binop_rvalue(
                 if let Some(c) = int_literal_value(rhs) {
                     if c != 0 && c != -1 {
                         let a = translate_op_int(lhs, builder, ctx);
-                        let b = builder.ins().iconst(types::I64, c);
-                        return (builder.ins().srem(a, b), Repr::Int);
+                        let max = ctx.nt.nonneg_max(ctx.fname, lhs);
+                        return (emit_int_rem(builder, a, c, max), Repr::Int);
                     }
                 }
             },
@@ -667,17 +953,103 @@ fn translate_binop_rvalue(
             _ => {},
         }
     }
+    // Both proven numbers: compute in float registers.
+    if ctx.nt.operand_is_native_num(ctx.fname, lhs) && ctx.nt.operand_is_native_num(ctx.fname, rhs)
+    {
+        let arith = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem);
+        if arith {
+            let a = translate_op_f64(lhs, builder, ctx);
+            let b = translate_op_f64(rhs, builder, ctx);
+            let r = match op {
+                BinOp::Add => builder.ins().fadd(a, b),
+                BinOp::Sub => builder.ins().fsub(a, b),
+                BinOp::Mul => builder.ins().fmul(a, b),
+                BinOp::Div => builder.ins().fdiv(a, b),
+                _ => {
+                    let div = builder.ins().fdiv(a, b);
+                    let whole = builder.ins().trunc(div);
+                    let prod = builder.ins().fmul(whole, b);
+                    builder.ins().fsub(a, prod)
+                },
+            };
+            return (r, Repr::Float);
+        }
+    }
     let tys = OperandTypes {
         both_num: ctx.nt.operand_is_num(ctx.fname, lhs) && ctx.nt.operand_is_num(ctx.fname, rhs),
         l_bool: ctx.nt.operand_is_bool(ctx.fname, lhs),
         r_bool: ctx.nt.operand_is_bool(ctx.fname, rhs),
     };
-    let lv = translate_op(lhs, builder, ctx);
-    let rv = translate_op(rhs, builder, ctx);
+    let lv = borrow_op(lhs, builder, ctx);
+    let rv = borrow_op(rhs, builder, ctx);
     let out = translate_binop(op, builder, lv, rv, tys, ctx.runtime_refs);
     release_const_str(builder, ctx, lhs, lv);
     release_const_str(builder, ctx, rhs, rv);
     (out, Repr::Boxed)
+}
+
+/// `a % c` for a literal `c` (not 0 or -1). With `a` proven in `0..=max` the
+/// sign fix-ups go away, and usually the 128-bit multiply does too.
+fn emit_int_rem(builder: &mut FunctionBuilder, a: Value, c: i64, max: Option<i64>) -> Value {
+    let (Some(max), true) = (max, c > 1) else {
+        let b = builder.ins().iconst(types::I64, c);
+        return builder.ins().srem(a, b);
+    };
+    if (c as u64).is_power_of_two() {
+        return builder.ins().band_imm(a, c - 1);
+    }
+    if max < c {
+        return a;
+    }
+    if max < 2 * c {
+        // at most one `c` to take off
+        let less = builder.ins().iadd_imm(a, -c);
+        let fits = builder.ins().icmp_imm(IntCC::SignedLessThan, a, c);
+        return builder.ins().select(fits, a, less);
+    }
+    let q = if let Some((m, s)) = small_magic(max, c) {
+        let p = builder.ins().imul_imm(a, m as i64);
+        builder.ins().ushr_imm(p, s as i64)
+    } else if let Some((m, s)) = high_magic(max, c) {
+        let m = builder.ins().iconst(types::I64, m as i64);
+        let p = builder.ins().umulhi(a, m);
+        builder.ins().ushr_imm(p, s as i64)
+    } else {
+        return builder.ins().urem_imm(a, c);
+    };
+    let whole = builder.ins().imul_imm(q, c);
+    builder.ins().isub(a, whole)
+}
+
+fn emit_math(f: MathFn, x: Value, builder: &mut FunctionBuilder, ctx: &TransCtx) -> Value {
+    let shim = match f {
+        MathFn::Sqrt => return builder.ins().sqrt(x),
+        MathFn::Abs => return builder.ins().fabs(x),
+        MathFn::Floor => return builder.ins().floor(x),
+        MathFn::Ceil => return builder.ins().ceil(x),
+        MathFn::Trunc => return builder.ins().trunc(x),
+        MathFn::Sin => "__ling_sin",
+        MathFn::Cos => "__ling_cos",
+        MathFn::Round => "__ling_round",
+    };
+    let inst = builder.ins().call(ctx.runtime_refs[shim], &[x]);
+    builder.inst_results(inst)[0]
+}
+
+/// Evaluate a proven number as a raw `f64`.
+pub(crate) fn translate_op_f64(op: &Operand, builder: &mut FunctionBuilder, ctx: &TransCtx) -> Value {
+    match op {
+        Operand::Constant(Constant::F64(bits)) => builder.ins().f64const(f64::from_bits(*bits)),
+        Operand::Constant(Constant::I64(v)) => builder.ins().f64const(*v as f64),
+        Operand::Copy(l) | Operand::Move(l) if ctx.nt.native() => {
+            let v = builder.use_var(ctx.vars[l]);
+            coerce(builder, v, ctx.repr_of(ctx.fname, l.0), Repr::Float)
+        },
+        _ => {
+            let v = translate_op(op, builder, ctx);
+            i64_as_f64(builder, v)
+        },
+    }
 }
 
 /// Evaluate an operand as a NaN-boxed value (the universal representation).
@@ -687,11 +1059,7 @@ pub(crate) fn translate_op(op: &Operand, builder: &mut FunctionBuilder, ctx: &Tr
     match op {
         Operand::Copy(l) | Operand::Move(l) => {
             let raw = builder.use_var(vars[l]);
-            if ctx.nt.local_is_int(ctx.fname, l.0) {
-                int_to_boxed(builder, raw)
-            } else {
-                raw
-            }
+            coerce(builder, raw, ctx.repr_of(ctx.fname, l.0), Repr::Boxed)
         },
         Operand::Constant(c) => match c {
             Constant::I64(v) => {
@@ -1589,6 +1957,13 @@ pub(crate) fn translate_terminator(
             builder.ins().jump(blocks[target.0], &[]);
         },
         TerminatorKind::SwitchInt { discr, targets, otherwise } => {
+            if let (Some(plan), [(1, then)]) = (fusion_plan, targets.as_slice()) {
+                if ctx.nt.native() {
+                    let (then, els) = (blocks[then.0], blocks[otherwise.0]);
+                    branchfuse::emit_branch(plan.condition(), then, els, builder, ctx);
+                    return;
+                }
+            }
             let is_truthy = if let Some(plan) = fusion_plan {
                 // Fused path: the condition's comparisons were absorbed from
                 // the statement list; emit them as the branch test directly.
@@ -1644,7 +2019,12 @@ pub(crate) fn translate_terminator(
             // the return integral (translate_stmt's assignment coercion
             // keeps it consistent with that internal representation), so it
             // must be boxed here at the actual return, not just left as-is.
-            let ret = if ctx.nt.local_is_int(ctx.fname, 0) { int_to_boxed(builder, ret) } else { ret };
+            // (Between JIT functions, proven numbers return unboxed instead.)
+            let ret = if !ctx.nt.native() && ctx.nt.local_is_int(ctx.fname, 0) {
+                int_to_boxed(builder, ret)
+            } else {
+                ret
+            };
             // Ownership frees: this frame owns every boxed local's box (see
             // TransCtx::frees), so give them all back before leaving. The
             // return slot is excluded — its box now belongs to the caller.

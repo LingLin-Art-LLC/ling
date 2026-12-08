@@ -43,7 +43,9 @@ const RESERVE: u64 = 96 << 20;
 const PIECE: usize = 1 << 20;
 const SYSTEM: &str = "You are the assistant built into LingOS, a small operating system written in the Ling language. Answer briefly and plainly.";
 /// the model files the Terminal looks for when none is named (smallest first: it answers fastest)
-const DEFAULT_MODELS: [&str; 3] = ["assets/models/Qwen3-0.6B-Q8_0.gguf", "assets/models/Qwen3-1.7B-Q8_0.gguf", "assets/models/Qwen3-4B-Q4_K_M.gguf"];
+/// What `ask` loads with no model named, the first one found. The 8B (an uncensored Qwen3 fine-tune, Q8_0, ~8 GB of RAM) comes
+/// first: where it is on a data drive the machine has the RAM for it (the load is refused, not attempted, when RAM is short).
+const DEFAULT_MODELS: [&str; 4] = ["assets/models/Qwen3-8B-Hivemind-Heretic-Uncensored-Q8_0.gguf", "assets/models/Qwen3-0.6B-Q8_0.gguf", "assets/models/Qwen3-1.7B-Q8_0.gguf", "assets/models/Qwen3-4B-Q4_K_M.gguf"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -278,6 +280,49 @@ fn free_bytes() -> u64 {
     crate::mm::frame::free_frame_count() as u64 * 4096
 }
 
+// -- weights above 4 GiB -------------------------------------------------------------
+//
+// The general allocators only hand out RAM below 4 GiB (about 2.6 GB on the Z590), so an 8 GB model (Qwen3-8B Q8_0) was refused
+// for "not enough memory" on a 64 GB PC. The weight chunks (at most 8 MiB each) now come from the RAM above 4 GiB
+// (`mm::highmem`), carved from 256 MiB blocks; only the KV cache and the working buffers stay on the heap.
+
+/// The arena's blocks: (address, length), and how far the newest one is used.
+static mut HI_BLOCKS: Vec<(*mut u8, usize)> = Vec::new();
+static mut HI_USED: usize = 0;
+/// chunks handed out and not yet given back
+static mut HI_LIVE: usize = 0;
+
+fn hi_alloc(len: usize) -> Option<*mut u8> {
+    let len = (len + 63) & !63;
+    unsafe {
+        let blocks = &mut *(&raw mut HI_BLOCKS);
+        let fits = blocks.last().is_some_and(|&(_, cap)| HI_USED + len <= cap);
+        if !fits {
+            let (p, cap) = crate::mm::highmem::alloc(len, 256 << 20)?;
+            blocks.push((p, cap));
+            HI_USED = 0;
+        }
+        let (base, _) = *blocks.last()?;
+        let p = base.add(HI_USED);
+        HI_USED += len;
+        HI_LIVE += 1;
+        Some(p)
+    }
+}
+
+fn hi_free(_p: *mut u8, _len: usize) {
+    unsafe {
+        HI_LIVE = HI_LIVE.saturating_sub(1);
+        if HI_LIVE == 0 {
+            // the model is gone: every block goes back to the pool
+            for (p, cap) in core::mem::take(&mut *(&raw mut HI_BLOCKS)) {
+                crate::mm::highmem::free(p, cap);
+            }
+            HI_USED = 0;
+        }
+    }
+}
+
 // ── the task ───────────────────────────────────────────────────────────────────
 
 fn fail_load(h: i64, msg: String) {
@@ -325,7 +370,10 @@ fn do_load(h: i64, loc: &str) {
     let free = free_bytes();
     // (+3%: the allocator rounds each 8 MiB-or-smaller piece up to a power of two; ling-llm sizes its pieces to waste little)
     let weights = src.len() + src.len() / 32;
-    let room = free.saturating_sub(weights + RESERVE);
+    // the weights go above 4 GiB first (less a block's worth of slack); only what does not fit there takes heap RAM
+    let high = crate::mm::highmem::free_bytes().saturating_sub(256 << 20);
+    let weights_low = weights.saturating_sub(high);
+    let room = free.saturating_sub(weights_low + RESERVE);
     let mut ctx = ((room / kv_per_tok.max(1)) as usize).min(CTX).min(cfg.n_ctx.max(1));
     // one layer's K (or V) cache is one allocation of ctx * kv_dim f16s: an exact power of two plus the allocator's header would
     // take twice the RAM (2048 tokens x 1024 = 4 MiB -> 8 MiB), so stay a few tokens under one
@@ -335,7 +383,15 @@ fn do_load(h: i64, loc: &str) {
     }
     if ctx < MIN_CTX {
         let need = weights + RESERVE + kv_per_tok * MIN_CTX as u64;
-        return fail_load(h, alloc::format!("not enough memory for {loc}: {} MB free, the model needs about {} MB (try a smaller model, e.g. Qwen3-0.6B-Q8_0)", free >> 20, need >> 20));
+        return fail_load(
+            h,
+            alloc::format!(
+                "not enough memory for {loc}: {} MB free + {} MB above 4 GiB, the model needs about {} MB (try a smaller model, e.g. Qwen3-0.6B-Q8_0)",
+                free >> 20,
+                high >> 20,
+                need >> 20
+            ),
+        );
     }
     note(alloc::format!("llm: {}; context {ctx} tokens; loading (the desktop stays live)...", ling_llm::model::describe(&cfg)));
     let mut last_pct = 0;
@@ -370,12 +426,28 @@ fn do_load(h: i64, loc: &str) {
     }
 }
 
+/// The engine's dot products: AVX-512 VNNI (vpdpbusd) where the CPU has it, else AVX2, else portable -- as the CPU, the
+/// kernel's XCR0 state and the `simd` command allow (x86); portable on the Pi.
+pub fn set_simd() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::arch::cpudrv;
+        let level = match cpudrv::simd_level() {
+            2 if cpudrv::avx512_vnni() => ling_llm::quant::SIMD_VNNI,
+            0 => ling_llm::quant::SIMD_NONE,
+            _ => ling_llm::quant::SIMD_AVX2,
+        };
+        ling_llm::quant::set_simd(level);
+    }
+}
+
 fn run_job(id: String) {
     let Some(m) = (unsafe { (*&raw mut LOADED).as_mut() }) else { return };
     let Some(j) = job(&id) else { return };
     j.running = true;
     let (system, history, max_tokens, temperature, top_p, echo) = (j.system.clone(), j.history.clone(), j.max_tokens, j.temperature, j.top_p, j.echo);
     unsafe { PHASE = Phase::Generating };
+    set_simd();
     let t0 = timer::now_us();
     let seed = t0 ^ 0x9E37_79B9;
     let res = m.llm.generate(&mut m.st, &system, &history, max_tokens, temperature, top_p, seed, &mut |piece| {
@@ -399,7 +471,7 @@ fn run_job(id: String) {
     match res {
         Ok(n) => {
             let ms = ((timer::now_us() - t0) / 1000).max(1);
-            let msg = alloc::format!("llm: {n} tokens in {}.{} s ({} ms a token)", ms / 1000, (ms % 1000) / 100, ms / (n as u64).max(1));
+            let msg = alloc::format!("llm: {n} tokens in {}.{} s ({} ms a token, {})", ms / 1000, (ms % 1000) / 100, ms / (n as u64).max(1), ling_llm::quant::simd_name());
             if echo {
                 note(msg);
             } else {
@@ -437,6 +509,7 @@ fn llm_parallel(n: usize, ctx: *const (), f: unsafe fn(*const (), usize)) {
 fn task() {
     ling_llm::quant::set_yield(maybe_yield);
     ling_llm::quant::set_parallel(llm_parallel);
+    ling_llm::quant::set_chunk_alloc(hi_alloc, hi_free);
     loop {
         if let Some((h, loc)) = unsafe { (*&raw mut WANT).take() } {
             do_load(h, &loc);
@@ -528,13 +601,33 @@ fn new_job(handle: i64, system: &str, history: &str, max_tokens: usize, temperat
 
 // ── the app builtins ──────────────────────────────────────────────────────────
 
+/// The model `ask` (and `llm_load("")`) loads: "disk" or its media/... path, None when there is none.
+pub fn default_model() -> Option<String> {
+    // an app's Settings page asks every frame: the answer is kept for 3 s (the model disk is a sector read, the volumes a search)
+    static mut SEEN: (u64, Option<String>) = (u64::MAX, None);
+    let now = timer::now_ms();
+    let seen = unsafe { &mut *(&raw mut SEEN) };
+    if seen.0 == u64::MAX || now.wrapping_sub(seen.0) >= 3000 {
+        *seen = (now, locate("").ok());
+    }
+    seen.1.clone()
+}
+
 /// `llm_load`: a handle, or -1 (the reason on the console and in `llm_status()`).
 pub fn load(path: &str) -> i64 {
     let loc = match locate(path) {
         Ok(l) => l,
-        Err(e) => {
-            note_err(alloc::format!("llm_load: {e}"));
-            return -1;
+        // an app naming a model file this machine does not have (a desktop's Settings > AI path, one of LingStationX's
+        // Qwen3-1.7B / 0.6B / 4B names, a model moved since it was chosen) gets the installed default: the one `ask` uses
+        Err(e) => match locate("") {
+            Ok(l) => {
+                note(alloc::format!("llm_load: {e} -- loading {l} instead"));
+                l
+            },
+            Err(_) => {
+                note_err(alloc::format!("llm_load: {e}"));
+                return -1;
+            },
         },
     };
     // the quick checks now, so the app hears "no" at once: readable, and not hopelessly bigger than the RAM
@@ -595,6 +688,8 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
     let n = |i: usize, d: f64| args.get(i).map(|&v| to_f64(v)).filter(|x| x.is_finite()).unwrap_or(d);
     Some(match name {
         b"daw_ai_available" => boolean(true),
+        // LingOS only: the installed model `llm_load("")` loads ("" = none), for an app's Settings > AI to show and use
+        b"daw_ai_default_model" => mk_str(&default_model().unwrap_or_default()),
         b"llm_load" => num(load(&s(0).replace('\\', "/")) as f64),
         b"llm_generate_start" => {
             let h = n(0, -1.0) as i64;

@@ -135,12 +135,59 @@ pub fn decode(data: &[u8]) -> Option<(u32, u8, Vec<i16>)> {
     let setup = header::read_header_setup(&packets[2], ident.audio_channels, (ident.blocksize_0, ident.blocksize_1)).ok()?;
     let ch = ident.audio_channels;
     let mut pwr = audio::PreviousWindowRight::new();
+    // The PCM goes into ONE allocation, and the kernel heap's largest block is
+    // 64 MiB: a growing Vec would double past it (a 5-minute stereo song is
+    // ~53 MB, its next doubling 64 MiB + header) and the failed allocation
+    // panics the kernel. So: size it once from the last page's granule
+    // position (the stream's frame count), fall back to mono when stereo does
+    // not fit (a 7-minute theme), and give up (None) rather than grow.
+    // (no granule: guess from the size -- 16 frames a byte is ~22 kbit/s stereo -- within ~60 MiB)
+    let guess = (data.len() * 16).min(30 << 20) / ch.max(1) as usize;
+    let frames = last_granule(data).map(|g| g as usize).unwrap_or(guess) + 8192;
+    let mut mono = false;
     let mut out: Vec<i16> = Vec::new();
+    if out.try_reserve_exact(frames * ch as usize).is_err() {
+        if ch < 2 || out.try_reserve_exact(frames).is_err() {
+            return None;
+        }
+        mono = true;
+    }
     for p in &packets[3..] {
         match audio::read_audio_packet_generic::<samples::InterleavedSamples<i16>>(&ident, &setup, p, &mut pwr) {
-            Ok(s) => out.extend_from_slice(&s.samples),
+            Ok(s) => {
+                let room = out.capacity() - out.len();
+                if mono {
+                    let n = ch as usize;
+                    for f in s.samples.chunks_exact(n).take(room) {
+                        out.push(((f[0] as i32 + f[1] as i32) / 2) as i16);
+                    }
+                } else {
+                    out.extend_from_slice(&s.samples[..s.samples.len().min(room)]);
+                }
+                if out.len() == out.capacity() {
+                    break; // the granule count was short: keep what fits
+                }
+            },
             Err(_) => continue, // a damaged packet: skip it, keep the rest
         }
     }
-    Some((ident.audio_sample_rate, ch, out))
+    Some((ident.audio_sample_rate, if mono { 1 } else { ch }, out))
+}
+
+/// The granule position (PCM frame count) of the last Ogg page.
+fn last_granule(data: &[u8]) -> Option<u64> {
+    let tail = data.len().saturating_sub(128 * 1024);
+    let mut off = data.len().saturating_sub(27);
+    while off > tail {
+        if &data[off..off + 4] == b"OggS" {
+            let mut g = [0u8; 8];
+            g.copy_from_slice(&data[off + 6..off + 14]);
+            let v = u64::from_le_bytes(g);
+            if v != u64::MAX {
+                return Some(v);
+            }
+        }
+        off -= 1;
+    }
+    None
 }

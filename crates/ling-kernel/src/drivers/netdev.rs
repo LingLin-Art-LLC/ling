@@ -71,25 +71,35 @@ pub fn mac() -> [u8; 6] {
 }
 
 pub fn transmit(buf: &[u8]) -> bool {
-    if wifi() {
-        return iwlwifi::transmit(buf);
+    let ok = if wifi() {
+        iwlwifi::transmit(buf)
+    } else {
+        match active() {
+            Nic::E1000 => net_e1000::transmit(buf),
+            Nic::Igc => net_igc::transmit(buf),
+            _ => false,
+        }
+    };
+    if ok {
+        super::netmon::frame(buf, true);
     }
-    match active() {
-        Nic::E1000 => net_e1000::transmit(buf),
-        Nic::Igc => net_igc::transmit(buf),
-        _ => false,
-    }
+    ok
 }
 
 pub fn receive(out: &mut [u8]) -> Option<usize> {
-    if wifi() {
-        return iwlwifi::receive(out);
+    let r = if wifi() {
+        iwlwifi::receive(out)
+    } else {
+        match active() {
+            Nic::E1000 => net_e1000::receive(out),
+            Nic::Igc => net_igc::receive(out),
+            _ => None,
+        }
+    };
+    if let Some(n) = r {
+        super::netmon::frame(&out[..n], false);
     }
-    match active() {
-        Nic::E1000 => net_e1000::receive(out),
-        Nic::Igc => net_igc::receive(out),
-        _ => None,
-    }
+    r
 }
 
 pub fn self_ip() -> [u8; 4] {

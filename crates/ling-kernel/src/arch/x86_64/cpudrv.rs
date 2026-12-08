@@ -163,6 +163,18 @@ pub fn microcode() -> Option<u32> {
     }
 }
 
+/// System Management Interrupts taken since reset (MSR_SMI_COUNT, Intel since
+/// Nehalem). An SMI stops every core inside the firmware for as long as it
+/// likes and no kernel code can see it happen: the stall recorder compares
+/// this count across a late frame to tell a firmware stall from our own.
+pub fn smi_count() -> Option<u64> {
+    let f = features();
+    if !f.intel || f.family != 6 || f.model < 0x1A || f.hypervisor {
+        return None;
+    }
+    Some(unsafe { cpu::read_msr(0x34) } & 0xFFFF_FFFF)
+}
+
 fn thermal_ok(f: &Features) -> bool {
     f.intel && f.family == 6 && f.dts && !f.hypervisor
 }
@@ -256,6 +268,22 @@ const XCR0_AVX512: u64 = 0b1110_0000;
 /// legacy encodings leave the upper YMM/ZMM halves alone. Kernel code is still
 /// compiled for SSE -- only `#[target_feature(enable = "avx2,fma")]` functions
 /// chosen at run time through `avx2()` use the wider units.
+///
+/// No FXSAVE/XSAVE anywhere, on purpose (checked 2026-11-14 for AVX-512):
+/// * sched.rs / coro.rs switch stacks inside a function call, and the SysV ABI
+///   has no callee-saved vector registers, so nothing in xmm/ymm/zmm/k is live
+///   across a switch (MXCSR / the x87 control word are never changed);
+/// * the kernel-mode timer tick (trap.rs `timer_trap_rust`) is integer-only
+///   (disassembled: no xmm use on the ring-0 path); the `x86-interrupt` handlers
+///   (keyboard, mouse + cursor overlay, SMP wake) save the xmm registers they
+///   touch with legacy SSE moves, which leave bits 128-511 and zmm16-31 / k0-7
+///   alone -- as long as no interrupt handler ever calls a
+///   `#[target_feature(enable = "avx...")]` function (none does);
+/// * worker cores only run `parallel_for` jobs, without switching inside one.
+/// What is NOT preserved: a ring-3 process preempted by the timer (trap.rs
+/// saves only its GPRs) loses its SSE state when another process runs -- a
+/// pre-existing gap for user programs that use floating point, unrelated to
+/// the kernel's own SIMD.
 fn enable_avx() {
     unsafe {
         let (max_leaf, _, _, _) = cpu::cpuid(0, 0);
@@ -322,6 +350,87 @@ pub fn avx512() -> bool {
     }
 }
 
+/// AVX-512 VNNI + VL + BW usable (CPU + OS state): the int8 dot products (vpdpbusd on 256-bit
+/// registers) ling-llm's Q8_0 kernel uses. Rocket Lake / Ice Lake / Sapphire Rapids have it.
+pub fn avx512_vnni() -> bool {
+    avx512() && {
+        let (_, b, c, _) = unsafe { cpu::cpuid(7, 0) };
+        c & (1 << 11) != 0 && b & (1 << 31) != 0 && b & (1 << 30) != 0
+    }
+}
+
+/// The user's cap on the compute engines' SIMD (the `simd` command): 2 = AVX-512 allowed.
+static SIMD_CAP: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(2);
+
+/// The widest SIMD the compute engines (ling-sd's GEMMs, ling-llm's dot products) may use:
+/// 2 = AVX-512, 1 = AVX2 + FMA + F16C, 0 = SSE -- what the CPU and the enabled XCR0 state allow,
+/// capped by `simd avx2|sse`. The engines only use it between task switches and never in an
+/// interrupt handler, so no XSAVE area is needed (see the note on `enable_avx`).
+pub fn simd_level() -> u8 {
+    let f16c = unsafe { cpu::cpuid(1, 0).2 & (1 << 29) != 0 };
+    let hw = if avx2() && f16c {
+        if avx512() {
+            2
+        } else {
+            1
+        }
+    } else {
+        0
+    };
+    hw.min(SIMD_CAP.load(Ordering::Relaxed))
+}
+
+/// `simd avx512` was typed: run the Stable Diffusion GEMMs on AVX-512 too.
+static SD_AVX512: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether ling-sd's GEMMs use the AVX-512 micro-kernels. Off unless asked for: measured on the
+/// user's i9-11900K (2026-11-14) the AVX2 kernels were 25-35% faster on every UNet layer (one
+/// core: AVX2 156 vs AVX-512 108 GFLOPS) -- Rocket Lake has one 512-bit FMA port, so zmm buys no
+/// throughput there, only a lower clock. The LLM's VNNI dot product is unaffected.
+pub fn sd_avx512() -> bool {
+    SD_AVX512.load(Ordering::Relaxed) && simd_level() >= 2
+}
+
+/// `simd [auto | avx2 | sse]`: show, or cap, what the compute engines use (from the next image /
+/// answer on). For A/B timing, or if an AVX-512 path ever misbehaves on a machine.
+pub fn simd_command(arg: &str) -> String {
+    match arg.trim() {
+        "avx512" | "avx-512" => SD_AVX512.store(true, Ordering::Relaxed),
+        "auto" | "avx2" | "sse" => SD_AVX512.store(false, Ordering::Relaxed),
+        _ => {},
+    }
+    let cap = match arg.trim() {
+        "" => None,
+        "auto" | "avx512" | "avx-512" => Some(2),
+        "avx2" => Some(1),
+        "sse" => Some(0),
+        other => return format!("simd: unknown level '{other}' (auto, avx512, avx2 or sse)\n"),
+    };
+    if let Some(c) = cap {
+        SIMD_CAP.store(c, Ordering::Relaxed);
+    }
+    let lvl = simd_level();
+    format!(
+        "simd: CPU has {}{}{}; the engines may use {}\n  Stable Diffusion (ling-sd) GEMMs: {}; language model (ling-llm) Q8_0 dots: {}\n  `simd avx512` also runs the SD GEMMs on AVX-512 (slower on an i9-11900K), `simd avx2` / `simd sse` cap everything, `simd auto` is the default\n",
+        if avx2() { "AVX2 + FMA" } else { "SSE" },
+        if avx512() { ", AVX-512F" } else { "" },
+        if avx512_vnni() { " + VNNI" } else { "" },
+        ["SSE", "AVX2 + FMA", "AVX-512"][lvl as usize],
+        if sd_avx512() {
+            "AVX-512 (16-wide zmm, 12x32 tile; opted in)"
+        } else if lvl >= 1 {
+            "AVX2 + FMA (8-wide, 6x16 tile)"
+        } else {
+            "SSE"
+        },
+        match lvl {
+            2 if avx512_vnni() => "AVX-512 VNNI (vpdpbusd)",
+            0 => "portable",
+            _ => "AVX2 (vpmaddubsw)",
+        }
+    )
+}
+
 /// Write the wanted HWP request on this core if it changed (workers call this
 /// whenever they wake; cheap when nothing changed).
 #[inline]
@@ -342,6 +451,26 @@ pub fn note_temp(me: usize) {
             TEMP_C[me].store(t as u64, Ordering::Relaxed);
         }
     }
+}
+
+/// TjMax in degrees C (0 = unknown), for `hwinfo`.
+pub fn tjmax() -> u32 {
+    unsafe { TJMAX }
+}
+
+/// The last temperature each core reported (deg C, 0 = unknown), for `hwinfo`.
+pub fn core_temps() -> alloc::vec::Vec<u32> {
+    let n = super::smp::cores_online().max(1).min(TEMP_C.len());
+    let mut v: alloc::vec::Vec<u32> = TEMP_C.iter().take(n).map(|t| t.load(Ordering::Relaxed) as u32).collect();
+    if let Some(t) = core_temp() {
+        v[0] = t;
+    }
+    v
+}
+
+/// The HWP request in force (0 = HWP not used), for `hwinfo`.
+pub fn hwp_request_now() -> u64 {
+    HWP_WANT.load(Ordering::Relaxed)
 }
 
 /// Boot core: detect, enable HWP when present, print one line.
@@ -386,7 +515,7 @@ pub fn set_epp(epp: u8) -> bool {
 }
 
 /// Effective MHz of this core over `us` microseconds of busy work.
-fn measure_mhz(us: u64) -> Option<u32> {
+pub fn measure_mhz(us: u64) -> Option<u32> {
     let (a0, m0) = aperf_mperf()?;
     super::timer::delay_us(us);
     let (a1, m1) = aperf_mperf()?;

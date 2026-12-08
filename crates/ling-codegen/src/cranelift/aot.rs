@@ -716,14 +716,14 @@ fn visit_term_strings(
 /// which exhausts memory on large programs. The translator only ever looks up
 /// the symbols a function references, so we declare only those.
 #[derive(Default)]
-struct FuncRefs {
-    strings: HashSet<String>,
+pub(crate) struct FuncRefs {
+    pub(crate) strings: HashSet<String>,
     /// Direct callee names — either user functions (resolved to `FuncId`) or
     /// builtin names (resolved to a name-string `DataId`).
-    names: HashSet<String>,
+    pub(crate) names: HashSet<String>,
 }
 
-fn collect_func_refs(func: &MirFunction) -> FuncRefs {
+pub(crate) fn collect_func_refs(func: &MirFunction) -> FuncRefs {
     let mut refs = FuncRefs::default();
     for bb in &func.basic_blocks {
         for stmt in &bb.statements {
@@ -964,6 +964,7 @@ impl CodegenBackend for CraneliftBackend {
                 }
             }
 
+            let no_temps = std::collections::HashSet::new();
             let tctx = TransCtx {
                 vars: &vars,
                 string_gvs: &string_gvs,
@@ -971,6 +972,7 @@ impl CodegenBackend for CraneliftBackend {
                 runtime_refs: &runtime_refs,
                 func_refs: &func_refs,
                 func_arities: &func_arities,
+                literals: None,
                 nt: &num_types,
                 fname: &func.name,
                 // Ownership frees are JIT-only for now: the LingOS/ling-user
@@ -978,6 +980,7 @@ impl CodegenBackend for CraneliftBackend {
                 // short-lived (the OS reclaims at exit).
                 frees: false,
                 boxed_sweep: &[],
+                consumable: &no_temps,
             };
             build_function_body(&mut builder, func, &blocks, &tctx);
             builder.finalize();

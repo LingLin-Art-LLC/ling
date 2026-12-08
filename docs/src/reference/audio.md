@@ -20,6 +20,9 @@ Things to know first:
 | `audio_bgm_volume(level)` | `背景乐音量` | `BGM音量` | `배경음악음량` | `ระดับเพลงประกอบ` | Background-music volume |
 | `audio_tone(slot, x, y, z, w, freq, amp, lfo_rate, lfo_depth, wave, duty)` | `音调` | `音調` | `음조` | `เสียงโทน` | Continuous positional oscillator |
 | `audio_glide(amp_ms, freq_ms)` | — | — | — | — | Smoothing time for tone changes |
+| `audio_hrtf(on)` | `双耳音频` | `バイノーラル` | `바이노럴` | — | Binaural (HRTF) spatialization on/off |
+| `audio_chime(x, y, z, freq, amp, duration, kind)` | `风铃` | `風鈴` | `풍경` | — | Struck positional chime / bell / bowl |
+| `audio_drone(slot, x, y, z, freq, amp, detune, bright, motion)` | `持续音` | `ドローン音` | `드론음` | — | Held positional drone pad |
 | `audio_listener(cos_yaw, sin_yaw, cos_pitch, sin_pitch)` | `音频监听` | `音声リスナー` | `오디오리스너` | `ผู้ฟัง` | Listener orientation |
 | `audio_blip(freq, duration, wave, amp)` | `提示音` | `ビープ音` | `효과음` | `เสียงบี๊บ` | Short interface blip |
 | `ui_sound(name)` | `界面音` | `UI音` | `인터페이스음` | `เสียงปุ่ม` | Built-in interface sound |
@@ -95,6 +98,18 @@ Creates or retunes a continuous oscillator. Reusing a slot updates that tone in 
 ### `audio_glide(amp_ms, freq_ms)`
 
 Sets how long tone amplitude and frequency take to glide to a new value, in milliseconds (0 or less keeps the default). A chiptune player that updates tones once per frame sounds smoother at about 10 ms.
+
+### `audio_hrtf(on)`
+
+Switches every positional voice (tones, sfx, morph notes, chimes, drones and positional samples) from equal-power stereo panning to a binaural head model: interaural time delay, head shadow, pinna notches that change with elevation, a darker sound from behind, and air absorption with distance. Use it with headphones. `audio_hrtf(0)` returns to panning. It is off by default.
+
+### `audio_chime(x, y, z, freq, amp, duration, kind)`
+
+Strikes a chime at a world point. Like `audio_sfx`, the position is relative to the listener position. `duration` (default 2) is the ring time in seconds. Higher partials die away sooner. `kind`: 0 wind chime (free-bar partials, default), 1 bell, 2 singing bowl (slowly beating partials), 3 glockenspiel.
+
+### `audio_drone(slot, x, y, z, freq, amp, detune, bright, motion)`
+
+Holds a drone pad in `slot` (0–31): sub-octave, root, fifth and octave plus a detuned saw pair through a slowly sweeping low-pass filter. Call it every frame to move or retune it. A new drone swells in, and `amp` 0 fades it out. `detune` is the saw spread in cents (default 7), `bright` 0–1 opens the filter (default 0.3), and `motion` is the sweep/breath rate in Hz (default 0.08). The position is listener-relative, like `audio_sfx`.
 
 ### `audio_listener(cos_yaw, sin_yaw, cos_pitch, sin_pitch)`
 

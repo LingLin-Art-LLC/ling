@@ -14,7 +14,19 @@ fn is_ling_source(name: &str) -> bool {
         || name.ends_with(".ลิง")
 }
 
+/// Release the GPU renderer in an orderly way, then exit with `code`. `process::exit` runs
+/// thread-local destructors inside `ExitProcess`, where destroying a Vulkan device crashes.
+fn exit_after_gpu_shutdown(code: i32) -> ! {
+    ling::gfx::gpu_shutdown();
+    std::process::exit(code);
+}
+
 fn main() {
+    real_main();
+    ling::gfx::gpu_shutdown();
+}
+
+fn real_main() {
     let args: Vec<String> = std::env::args().collect();
 
     match args.get(1).map(|s| s.as_str()) {
@@ -144,12 +156,12 @@ fn run_file(path: &str) {
     let resolved = std::path::Path::new(path);
     if !resolved.exists() {
         eprintln!("[ling] error: file does not exist: {}", resolved.display());
-        std::process::exit(1);
+        exit_after_gpu_shutdown(1);
     }
 
     let source = std::fs::read_to_string(path).unwrap_or_else(|e| {
         eprintln!("error reading '{}': {}", path, e);
-        std::process::exit(1);
+        exit_after_gpu_shutdown(1);
     });
 
     let lang = ling::detect_language(&source);
@@ -159,7 +171,7 @@ fn run_file(path: &str) {
     let src_dir = resolved.parent().map(|p| p.to_path_buf());
     if let Err(e) = ling::run_named(&source, src_dir, Some(path)) {
         eprintln!("{e}");
-        std::process::exit(1);
+        exit_after_gpu_shutdown(1);
     }
 }
 
@@ -167,12 +179,12 @@ fn run_file_jit(path: &str, opt_override: Option<ling::core::OptimizationLevel>)
     let resolved = std::path::Path::new(path);
     if !resolved.exists() {
         eprintln!("[ling] error: file does not exist: {}", resolved.display());
-        std::process::exit(1);
+        exit_after_gpu_shutdown(1);
     }
 
     let source = std::fs::read_to_string(path).unwrap_or_else(|e| {
         eprintln!("error reading '{}': {}", path, e);
-        std::process::exit(1);
+        exit_after_gpu_shutdown(1);
     });
 
     let lang = ling::detect_language(&source);
@@ -189,7 +201,7 @@ fn run_file_jit(path: &str, opt_override: Option<ling::core::OptimizationLevel>)
         let src_dir = resolved.parent().map(|p| p.to_path_buf());
         if let Err(e) = ling::run_named(&source, src_dir, Some(path)) {
             eprintln!("{e}");
-            std::process::exit(1);
+            exit_after_gpu_shutdown(1);
         }
         return;
     }
@@ -214,12 +226,12 @@ fn run_file_jit(path: &str, opt_override: Option<ling::core::OptimizationLevel>)
                     "{}",
                     ling::diag::render_parse(&m, &source, Some(path), out_lang)
                 );
-                std::process::exit(1);
+                exit_after_gpu_shutdown(1);
             },
             // The JIT executed and failed mid-run; output may already be on screen.
             LingError::Mir(m) => {
                 eprintln!("{m}");
-                std::process::exit(1);
+                exit_after_gpu_shutdown(1);
             },
             // The JIT could not compile this program (an unsupported construct).
             // Nothing ran yet, so fall back to the full-language tree-walker.
@@ -227,7 +239,7 @@ fn run_file_jit(path: &str, opt_override: Option<ling::core::OptimizationLevel>)
                 let src_dir = resolved.parent().map(|p| p.to_path_buf());
                 if let Err(e) = ling::run_named(&source, src_dir, Some(path)) {
                     eprintln!("{e}");
-                    std::process::exit(1);
+                    exit_after_gpu_shutdown(1);
                 }
             },
         }
@@ -502,6 +514,8 @@ struct LingProject {
     /// the entry program as the whole kernel, boot LingOS (console, USB, setup)
     /// and offer the program as a built-in app of that name, started from the console.
     kernel_app: Option<String>,
+    /// `packs = true` (the x86 desktop): every app's files in a pack of its own, next to the kernel
+    packs: bool,
     /// `bundle_app = "<name>:<path/to/main.ling>"` (kernel targets): compile a
     /// second program into the image as a built-in app (its own object, local
     /// symbols, entry `__ling_app_<name>`) next to the entry program — e.g.
@@ -583,6 +597,7 @@ fn discover_project(target: &str) -> LingProject {
             includes: Vec::new(),
             embed_root: None,
             kernel_app: None,
+            packs: false,
             bundle_app: None,
             bundle_apps: Vec::new(),
             graphics: false,
@@ -632,6 +647,7 @@ fn discover_project(target: &str) -> LingProject {
             includes: Vec::new(),
             embed_root: None,
             kernel_app: None,
+            packs: false,
             bundle_app: None,
             bundle_apps: Vec::new(),
             graphics: false,
@@ -720,6 +736,7 @@ fn parse_lingfu_toml(toml: &Path, base: &Path) -> LingProject {
         includes,
         embed_root: None,
         kernel_app: None,
+        packs: false,
         bundle_app: None,
         bundle_apps: Vec::new(),
         graphics: false,
@@ -756,6 +773,7 @@ fn parse_ling_toml(toml: &Path, base: &Path) -> LingProject {
     let mut graphics = false;
     let mut embed_root: Option<PathBuf> = None;
     let mut kernel_app: Option<String> = None;
+    let mut packs = false;
     let mut bundle_app: Option<(String, PathBuf)> = None;
     let mut entry_os: Option<PathBuf> = None;
     let mut portable: Option<String> = None;
@@ -797,6 +815,9 @@ fn parse_ling_toml(toml: &Path, base: &Path) -> LingProject {
         if let Some(v) = toml_kv(line, "embed_root") {
             embed_root = Some(base.join(v));
         }
+        if let Some(v) = toml_kv(line, "packs") {
+            packs = v == "true";
+        }
         if let Some(v) = toml_kv(line, "kernel_app") {
             kernel_app = Some(v.to_string());
         }
@@ -835,6 +856,7 @@ fn parse_ling_toml(toml: &Path, base: &Path) -> LingProject {
         includes,
         embed_root,
         kernel_app,
+        packs,
         bundle_app,
         bundle_apps,
         graphics,
@@ -1641,6 +1663,31 @@ fn build_native(
         // [includes] → files baked into the kernel image, registered with
         // `ling_kernel::appfs` (after zero_bss, before the program runs) so the
         // program's file/font builtins find them by their relative names.
+        // `packs = true` (the x86 desktop): each app's files go into a pack of their own,
+        // loaded by the boot loader next to the kernel, so an install can leave an app out.
+        // Fonts stay in the kernel: apps read each other's.
+        if project.packs {
+            let dir = Path::new(out).join("packs");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create packs/");
+            let font = |r: &str| [".ttf", ".otf", ".ttc"].iter().any(|e| r.to_ascii_lowercase().ends_with(e));
+            let mut used: Vec<String> = Vec::new();
+            for app in project.bundle_apps.iter().filter(|a| !a.name.starts_with("iso_")) {
+                let prefix = format!("apps/{}/", app.name);
+                let mine: Vec<(String, PathBuf)> = resources.iter().filter(|(r, _)| r.starts_with(&prefix) && !font(r)).cloned().collect();
+                resources.retain(|(r, _)| !r.starts_with(&prefix) || font(r));
+                // 8.3: the EFI partition's FAT is written without long names
+                let short: String = app.name.chars().take(8).collect::<String>().to_ascii_uppercase();
+                if used.contains(&short) {
+                    eprintln!("    two apps would share the pack name {short}.PAK");
+                    std::process::exit(1);
+                }
+                let pak = make_pack(&app.name, &mine);
+                println!("    pack {short}.PAK: {} file(s), {:.1} MB", mine.len(), pak.len() as f64 / 1_048_576.0);
+                std::fs::write(dir.join(format!("{short}.PAK")), pak).expect("write a pack");
+                used.push(short);
+            }
+        }
         if !resources.is_empty() {
             // One static per distinct file content: several bundled apps ship
             // the same font under their own names, which must not cost the
@@ -1684,7 +1731,7 @@ fn build_native(
             std::fs::write(build_dir.join("src/embedded.rs"), emb).expect("write src/embedded.rs");
             main_rs = main_rs
                 .replacen("extern crate ling_kernel;", "extern crate ling_kernel;\nmod embedded;", 1)
-                .replacen("__main__();", "embedded::register();\n        __main__();", 1);
+                .replacen("__main__();", if project.packs { "embedded::register();\n        ling_kernel::appfs::load_packs();\n        __main__();" } else { "embedded::register();\n        __main__();" }, 1);
             println!(
                 "    embedded {} file(s), {:.1} MB → src/embedded.rs",
                 resources.len(),
@@ -3018,6 +3065,30 @@ fn main() {
 }
 
 // ── [includes] resource handling ───────────────────────────────────────────────
+
+/// An app pack (ling-kernel appfs.rs reads it): "LINGPAK1", u32 files, u32 length of the app's
+/// name, the name; then per file u32 name length, u64 offset, u64 size, the name; then the data,
+/// each file on a 16-byte boundary. Little endian.
+fn make_pack(app: &str, files: &[(String, PathBuf)]) -> Vec<u8> {
+    let data: Vec<Vec<u8>> = files.iter().map(|(_, p)| std::fs::read(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))).collect();
+    let mut at = (16 + app.len() + files.iter().map(|f| 20 + f.0.len()).sum::<usize>()).next_multiple_of(16);
+    let mut out = b"LINGPAK1".to_vec();
+    out.extend((files.len() as u32).to_le_bytes());
+    out.extend((app.len() as u32).to_le_bytes());
+    out.extend(app.as_bytes());
+    for ((name, _), d) in files.iter().zip(&data) {
+        out.extend((name.len() as u32).to_le_bytes());
+        out.extend((at as u64).to_le_bytes());
+        out.extend((d.len() as u64).to_le_bytes());
+        out.extend(name.as_bytes());
+        at = (at + d.len()).next_multiple_of(16);
+    }
+    for d in &data {
+        out.resize(out.len().next_multiple_of(16), 0);
+        out.extend(d);
+    }
+    out
+}
 
 /// Parse the manifest `[includes]` block (or an inline `includes = [...]`).
 /// Accepts the section form the user writes:

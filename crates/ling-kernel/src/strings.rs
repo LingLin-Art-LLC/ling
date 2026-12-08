@@ -65,11 +65,73 @@ fn alloc_string(len: usize) -> *mut u8 {
     buf
 }
 
+// ── String literals, made once ───────────────────────────────────────────────
+// Compiled Ling code calls `ling_str_new` each time it evaluates a literal: every `st_lget("d_y", k)`
+// allocated a fresh "d_y" (Horizon: some 650 000 objects every other frame, and the heap's free lists
+// so scattered by it that every allocation got slower by the minute). Text in the image's read-only
+// data never changes, so its string object is made once and handed out from then on. These objects
+// are not on the collector's list: they are never swept, and marking one does no harm.
+
+const LIT_SLOTS: usize = 1 << 17;
+const LIT_PROBE: usize = 8;
+#[derive(Clone, Copy)]
+struct Lit {
+    at: usize,
+    len: usize,
+    val: u64,
+}
+static mut LITS: alloc::vec::Vec<Lit> = alloc::vec::Vec::new();
+
+extern "C" {
+    static _text_end: u8;
+    static _rodata_end: u8;
+}
+
+unsafe fn literal(bytes: *const u8, len: usize) -> Option<u64> {
+    let at = bytes as usize;
+    if at < (&raw const _text_end) as usize || at >= (&raw const _rodata_end) as usize || len > 4096 {
+        return None;
+    }
+    crate::lingrt::ensure_init();
+    let t = &mut *(&raw mut LITS);
+    if t.is_empty() {
+        let mut v = alloc::vec::Vec::new();
+        v.try_reserve_exact(LIT_SLOTS).ok()?;
+        v.resize(LIT_SLOTS, Lit { at: 0, len: 0, val: 0 });
+        *t = v;
+    }
+    let h = (at ^ (len << 20)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - 17);
+    for k in 0..LIT_PROBE {
+        let e = &mut t[(h + k) & (LIT_SLOTS - 1)];
+        if e.at == at && e.len == len {
+            return Some(e.val);
+        }
+        if e.at == 0 {
+            let _g = crate::mm::IrqLock::acquire();
+            if e.at != 0 {
+                return None;
+            }
+            let base = crate::lingrt::gc_immortal(crate::lingrt::GC_HDR + 4 + len, crate::lingrt::GK_STR)?;
+            let buf = base.add(crate::lingrt::GC_HDR);
+            ptr::copy_nonoverlapping((len as u32).to_le_bytes().as_ptr(), buf, 4);
+            ptr::copy_nonoverlapping(bytes, data_ptr(buf), len);
+            e.val = encode(buf);
+            e.len = len;
+            e.at = at;
+            return Some(e.val);
+        }
+    }
+    None
+}
+
 /// Build a new Ling string object from raw bytes (e.g. a string literal's
 /// data, or a byte buffer assembled by a kernel intrinsic like
 /// `ling_kernel_read_line`).
 #[no_mangle]
 pub unsafe extern "C" fn ling_str_new(bytes: *const u8, len: usize) -> u64 {
+    if let Some(v) = literal(bytes, len) {
+        return v;
+    }
     let buf = alloc_string(len);
     ptr::copy_nonoverlapping(bytes, data_ptr(buf), len);
     encode(buf)

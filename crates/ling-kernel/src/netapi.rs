@@ -25,6 +25,7 @@ mod imp {
 
     const MAX_PEERS: usize = 8;
     /// TLS records are built in a 4 KiB buffer: request plaintext per record.
+    #[allow(dead_code)]
     const TLS_CHUNK: usize = 3800;
 
     struct Peer {
@@ -50,7 +51,10 @@ mod imp {
         discover_port: Option<u16>,
         /// (ip, info, last seen ms)
         found: Vec<([u8; 4], String, u64)>,
-        jobs: Vec<(String, String)>,
+        /// (id, text for job_poll, status, header block): each job keeps its own
+        /// answer, so several can run at once and `http_header` still describes
+        /// the one the app just took.
+        jobs: Vec<(String, String, u16, String)>,
         next_job: u64,
         last_status: u16,
         /// Header block of the last response (`http_header`).
@@ -101,8 +105,68 @@ mod imp {
         format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
     }
 
+    /// The app whose net_* lobby this is (appres.rs; 0 = none / the desktop).
+    static mut LOBBY_UID: u32 = 0;
+    /// (job id, owner) of every HTTP job not taken yet.
+    static mut JOB_OWNERS: Vec<(String, u32)> = Vec::new();
+
+    /// Horizon: the app that last opened a page with `nav_async` (0 = none). Its
+    /// requests carry the browser's own name, and its pages' files are cached.
+    static mut BROWSER: u32 = 0;
+    static mut CACHE: ling_httpcache::Cache = ling_httpcache::Cache::new(32 << 20);
+
+    fn cache() -> &'static mut ling_httpcache::Cache {
+        unsafe { &mut *(&raw mut CACHE) }
+    }
+    pub fn cache_clear() {
+        cache().clear();
+    }
+    fn is_browser() -> bool {
+        let b = unsafe { BROWSER };
+        b != 0 && b == crate::appres::owner()
+    }
+    fn secs() -> u64 {
+        crate::arch::timer::now_ms() / 1000
+    }
+
+    fn job_owned(id: &str) {
+        let v = unsafe { &mut *(&raw mut JOB_OWNERS) };
+        v.push((String::from(id), crate::appres::owner()));
+    }
+
+    /// App `uid` ended: its lobby closes (peers, announce, discovery) and the
+    /// answers of its HTTP jobs nobody will poll now go.
+    pub fn app_ended(uid: u32, f: &mut crate::appres::Freed) {
+        let n = net();
+        if unsafe { LOBBY_UID } == uid {
+            f.sockets += n.peers.len() as u32;
+            close();
+            n.events.clear();
+            n.announce = None;
+            n.discover_port = None;
+            n.found.clear();
+            unsafe { LOBBY_UID = 0 };
+        }
+        if unsafe { BROWSER } == uid {
+            unsafe { BROWSER = 0 };
+            cache_clear();
+            crate::cookies::flush(true);
+        }
+        let owners = unsafe { &mut *(&raw mut JOB_OWNERS) };
+        let mine: Vec<String> = owners.iter().filter(|o| o.1 == uid).map(|o| o.0.clone()).collect();
+        owners.retain(|o| o.1 != uid);
+        let before = n.jobs.len();
+        n.jobs.retain(|j| !mine.contains(&j.0));
+        f.jobs += (mine.len().max(before - n.jobs.len())) as u32;
+    }
+
+    fn lobby_owned() {
+        unsafe { LOBBY_UID = crate::appres::owner() };
+    }
+
     pub fn host(port: u16) {
         close();
+        lobby_owned();
         let n = net();
         n.role = Role::Host { port, next_id: 1 };
         n.status = 2;
@@ -111,6 +175,7 @@ mod imp {
 
     pub fn join(ip: &str, port: u16) {
         close();
+        lobby_owned();
         let Some(addr) = parse_ip(ip).or_else(|| ns::dns_resolve(ip)) else {
             crate::console_write(format!("net_join {ip}:{port}: no such host\n").as_bytes());
             return;
@@ -272,6 +337,7 @@ mod imp {
     }
 
     pub fn announce(port: u16, info: &str) {
+        lobby_owned();
         net().announce = Some((port, String::from(info), 0));
         pump();
     }
@@ -283,6 +349,7 @@ mod imp {
     pub fn discover(port: u16) -> String {
         let n = net();
         if n.discover_port != Some(port) {
+            lobby_owned();
             ns::udp_listen(port);
             n.discover_port = Some(port);
             n.found.clear();
@@ -311,8 +378,9 @@ mod imp {
     // ── HTTP ─────────────────────────────────────────────────────────────────
 
     // 4 MiB: whole modern pages (a Wikipedia article is 0.3-1 MB); 256 KiB cut them off
-    static mut RESP: [u8; 4 * 1024 * 1024] = [0; 4 * 1024 * 1024];
 
+
+    #[allow(dead_code)]
     fn parse_status(resp: &[u8]) -> u16 {
         // "HTTP/1.x NNN"
         if resp.len() < 12 || !resp.starts_with(b"HTTP/") {
@@ -328,6 +396,7 @@ mod imp {
 
     /// Plain HTTP/1.0 request over a socket handle; the whole response lands
     /// in `out`.
+    #[allow(dead_code)]
     fn plain_request(host: &str, port: u16, method: &str, path: &str, content_type: &str, extra: &str, body: &[u8], out: &mut [u8]) -> usize {
         let Some(ip) = parse_ip(host).or_else(|| ns::dns_resolve(host)) else { return 0 };
         let Some(h) = ns::tcp_connect_h(ip, port, 5_000_000) else { return 0 };
@@ -351,54 +420,72 @@ mod imp {
         total
     }
 
-    /// `(status, body)` of an HTTP(S) request; status 0 = no response at all.
-    pub fn request(method: &str, url: &str, content_type: &str, body: &str) -> (u16, String) {
-        let Some((host, port, path, https)) = ns::parse_url(url) else { return (0, String::new()) };
-        // One whole transaction under the net lock: `RESP`, `last_status` and
-        // `last_headers` are shared, so two cooperative tasks (a green-thread
-        // fetch and main's) must not interleave requests. Re-entrant, so the
-        // inner connect/read/TLS acquisitions still work; this is also what
-        // lets poll_until's coroutine yield cover the full fetch.
-        let _g = ns::NetGuard::new();
-        let _ = ns::arp_gateway(); // warm the gateway's MAC so the first SYN is not lost
+    /// The biggest page body handed to an app (a Wikipedia article is 0.3-1 MB).
+    const PAGE_MAX: usize = 8 * 1024 * 1024;
+
+    /// `(status, header block, body)` of an HTTP(S) request; status 0 = no
+    /// response at all. Runs on LingSockets (`lingsock::request_full`): a
+    /// connection of its own (or a kept-alive one to the same host), a SHARED
+    /// net claim, gzip asked for -- so a page's stylesheets, scripts and
+    /// pictures load side by side instead of one after another.
+    fn fetch(method: &str, url: &str, content_type: &str, body: &str) -> (u16, String, String) {
+        fetch_h(method, url, content_type, body, "", is_browser())
+    }
+
+    /// What every browser sends with a top-level page navigation. Cloudflare's
+    /// managed challenge (claude.ai and many other sites) answers a page GET
+    /// without them with 403 + `cf-mitigated: challenge` ("Just a moment...");
+    /// with them the real page comes back -- verified against claude.ai/login
+    /// with this kernel's exact TLS ClientHello (Upgrade-Insecure-Requests is
+    /// the one that decides it).
+    pub const NAV_HEADERS: &str = "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\nAccept-Language: en-US,en;q=0.9\nUpgrade-Insecure-Requests: 1\n";
+
+    /// `fetch` with `extra` request headers ("Name: value" lines).
+    fn fetch_h(method: &str, url: &str, content_type: &str, body: &str, extra: &str, browser: bool) -> (u16, String, String) {
+        let Some((host, _port, path, https)) = ns::parse_url(url) else { return (0, String::new(), String::new()) };
+        let mut headers = String::new();
         // the first-party cookies for this request (cookies.rs); nothing for another site
-        let extra = crate::cookies::header_for(host, path, https).map(|c| format!("Cookie: {c}\r\n")).unwrap_or_default();
-        let resp = unsafe { &mut *(&raw mut RESP) };
-        let n = if https {
-            // TLS progress goes to the serial log (a failed fetch says why there).
-            // The first connect after boot sometimes fails (ARP/DNS warm-up,
-            // the same retry lingfu does), so one retry.
-            let mut log = |m: &[u8]| crate::console_write(m);
-            let mut got = 0;
-            for attempt in 0..2 {
-                match crate::tls::https_request(host, port, method, path, content_type, &extra, body.as_bytes(), resp, TLS_CHUNK, &mut log) {
-                    Ok(n) => {
-                        got = n;
-                        break;
-                    },
-                    Err(e) => {
-                        crate::console_write(b"[http] ");
-                        crate::console_write(e.as_bytes());
-                        crate::console_write(if attempt == 0 { b" (retrying)\n" } else { b"\n" });
-                    },
-                }
-            }
-            got
-        } else {
-            plain_request(host, port, method, path, content_type, &extra, body.as_bytes(), resp)
-        };
-        if n == 0 {
-            net().last_status = 0;
-            net().last_headers.clear();
-            return (0, String::new());
+        // (www.youtube.com pages also get the user's YouTube sign-in cookies, ytauth.rs)
+        if let Some(c) = crate::drivers::ytauth::merge_cookie_header(crate::cookies::header_for(host, path, https), host, path, https) {
+            headers.push_str(&format!("Cookie: {c}\n"));
         }
-        let status = parse_status(&resp[..n]);
+        if !body.is_empty() || method == "POST" {
+            headers.push_str(&format!("Content-Type: {}\n", if content_type.is_empty() { "application/x-www-form-urlencoded" } else { content_type }));
+        }
+        headers.push_str("User-Agent: ");
+        headers.push_str(if browser { crate::lingsock::HORIZON_UA } else { "LingOS" });
+        headers.push('\n');
+        // (after the User-Agent: the order the challenge-free probe used)
+        headers.push_str(extra);
+        if !extra.is_empty() && !extra.ends_with('\n') {
+            headers.push('\n');
+        }
+        // The first connect after boot sometimes fails (ARP/DNS warm-up): one retry.
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            match crate::lingsock::request_full(method, url, &headers, body.as_bytes(), PAGE_MAX) {
+                Ok((status, head, b)) => {
+                    crate::cookies::store_from_response(host, path, https, &head);
+                    crate::drivers::ytauth::absorb(host, &head);
+                    return (status, head, String::from_utf8_lossy(&b).into_owned());
+                },
+                Err(e) => {
+                    crate::console_write(format!("[http] {e}{}\n", if attempt == 0 { " (retrying)" } else { "" }).as_bytes());
+                    last_err = e;
+                },
+            }
+        }
+        let _ = last_err;
+        (0, String::new(), String::new())
+    }
+
+    /// `(status, body)` of an HTTP(S) request (synchronous callers); sets what
+    /// `http_get_status` / `http_header` report.
+    pub fn request(method: &str, url: &str, content_type: &str, body: &str) -> (u16, String) {
+        let (status, head, b) = fetch(method, url, content_type, body);
         net().last_status = status;
-        let off = crate::tls::http_body_offset(&resp[..n]);
-        net().last_headers = String::from_utf8_lossy(&resp[..off.min(n)]).into_owned();
-        crate::cookies::store_from_response(host, path, https, &net().last_headers);
-        let start = if off > 0 && off <= n { off } else { 0 };
-        (status, String::from_utf8_lossy(&resp[start..n]).into_owned())
+        net().last_headers = head;
+        (status, b)
     }
 
     pub fn last_status() -> u16 {
@@ -439,20 +526,22 @@ mod imp {
         let n = net();
         let id = format!("job{}", n.next_job);
         n.next_job += 1;
+        job_owned(&id);
+        let browser = is_browser();
         let (u, b, ct, jid) = (String::from(url), String::from(body), String::from(content_type), id.clone());
         let spawned = crate::coro::spawn(
             "http_post",
             false,
             alloc::boxed::Box::new(move || {
-                let (status, out) = request("POST", &u, &ct, &b);
+                let (status, head, out) = fetch_h("POST", &u, &ct, &b, "", browser);
                 let result = job_result(status, out, &u);
-                net().jobs.push((jid, result));
+                net().jobs.push((jid, result, status, head));
             }),
         );
         if spawned == 0 {
-            let (status, out) = request("POST", url, content_type, body);
+            let (status, head, out) = fetch("POST", url, content_type, body);
             let result = job_result(status, out, url);
-            net().jobs.push((id.clone(), result));
+            net().jobs.push((id.clone(), result, status, head));
         }
         id
     }
@@ -461,31 +550,63 @@ mod imp {
     /// polls `job_poll` and keeps drawing its spinner while the TLS handshake
     /// and body stream run on the green thread.
     pub fn get_async(url: &str) -> String {
+        get_async_h(url, "")
+    }
+
+    /// `get_async` for a top-level page navigation (`http_nav_async`): the GET
+    /// carries a browser's navigation headers (`NAV_HEADERS`).
+    pub fn nav_async(url: &str) -> String {
+        unsafe { BROWSER = crate::appres::owner() };
+        get_async_h(url, NAV_HEADERS)
+    }
+
+    fn get_async_h(url: &str, extra: &'static str) -> String {
         let n = net();
         let id = format!("job{}", n.next_job);
         n.next_job += 1;
+        job_owned(&id);
+        let browser = is_browser();
+        // a page's file (not the page itself) may come from the cache
+        let site = if browser && extra.is_empty() { Some(crate::cookies::site()) } else { None };
+        if let Some(a) = site.as_ref().and_then(|s| cache().get(s, url, secs())) {
+            let out = String::from_utf8_lossy(&a.body).into_owned();
+            n.jobs.push((id.clone(), job_result(200, out, url), 200, a.head));
+            return id;
+        }
         let (u, jid) = (String::from(url), id.clone());
         let spawned = crate::coro::spawn(
             "http_get",
             false,
             alloc::boxed::Box::new(move || {
-                let (status, out) = request("GET", &u, "", "");
+                let (status, head, out) = fetch_h("GET", &u, "", "", extra, browser);
+                // (not if the browser closed meanwhile: its cache is gone for good)
+                if let (200, Some(s), true) = (status, &site, unsafe { BROWSER } != 0) {
+                    cache().put(s, &u, &head, out.as_bytes(), secs());
+                }
                 let result = job_result(status, out, &u);
-                net().jobs.push((jid, result));
+                net().jobs.push((jid, result, status, head));
             }),
         );
         if spawned == 0 {
-            let (status, out) = request("GET", url, "", "");
+            let (status, head, out) = fetch_h("GET", url, "", "", extra, browser);
             let result = job_result(status, out, url);
-            net().jobs.push((id.clone(), result));
+            net().jobs.push((id.clone(), result, status, head));
         }
         id
     }
 
     pub fn job_poll(id: &str) -> String {
+        crate::cookies::flush(false);
         let n = net();
-        match n.jobs.iter().position(|(j, _)| j == id) {
-            Some(i) => n.jobs.remove(i).1,
+        match n.jobs.iter().position(|(j, ..)| j == id) {
+            Some(i) => {
+                let (_, text, status, head) = n.jobs.remove(i);
+                unsafe { (*(&raw mut JOB_OWNERS)).retain(|o| o.0 != id) };
+                // the app reads http_get_status / http_header right after taking it
+                n.last_status = status;
+                n.last_headers = head;
+                text
+            },
             None => String::new(),
         }
     }
@@ -513,6 +634,11 @@ fn url_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// App `uid` ended (appres.rs): its net_* lobby and unpolled HTTP answers go.
+pub fn app_ended(uid: u32, f: &mut crate::appres::Freed) {
+    imp::app_ended(uid, f);
 }
 
 /// `(status, body)` of a GET -- the console's `curl`.
@@ -589,8 +715,342 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
             mk_str(&imp::post_async(&s(0), &s(1), &ct))
         },
         b"http_get_async" => mk_str(&imp::get_async(&s(0))),
+        b"http_cache_clear" => {
+            imp::cache_clear();
+            UNIT
+        },
+        b"http_user_agent" => mk_str(crate::lingsock::HORIZON_UA),
+        b"http_nav_async" => mk_str(&imp::nav_async(&s(0))),
         b"http_job_poll" => mk_str(&imp::job_poll(&s(0))),
         b"url_decode" => mk_str(&url_decode(&s(0))),
+        b"capsrv_start" => mk_str(&capsrv::start(&s(0))),
+        b"capsrv_poll" => mk_str(&capsrv::poll()),
+        b"capsrv_hits" => num(capsrv::hits() as f64),
+        b"capsrv_stop" => {
+            capsrv::stop();
+            UNIT
+        },
         _ => return None,
     })
+}
+
+// -- capsrv: a one-page LAN web server for a captcha handed to the phone --------
+//
+// Horizon cannot run hCaptcha (iframes, canvas, its proof-of-work scripts), so a
+// sign-in that asks for one shows a QR code instead: the phone opens this page
+// on the local network, a person solves the real hCaptcha there, and the page
+// POSTs the answer back here. `capsrv_poll` hands that answer to the app once.
+// Every request path must carry the random nonce, so nothing else on the
+// network can read the page or plant an answer by guessing the port.
+pub mod capsrv {
+    use crate::arch::timer;
+    use crate::drivers::netstack as ns;
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    pub const PORT: u16 = 8642;
+    const MAX_REQ: usize = 64 * 1024;
+    const CONN_TTL_US: u64 = 15_000_000;
+
+    /// A phone's connection. Nothing here ever waits on the network: capsrv_poll runs on the
+    /// desktop's own core every frame, and a reply that waited for the peer (a phone that went
+    /// to sleep, a LAN scanner that never ACKs) froze the whole screen for 7-8 s each time.
+    /// The answer goes out as fast as the connection takes it, a little per frame, then FIN.
+    struct Conn {
+        h: usize,
+        buf: Vec<u8>,
+        since: u64,
+        /// the reply, once the request is in, and how much of it has gone out
+        out: Option<Vec<u8>>,
+        sent: usize,
+        /// when our FIN went (the socket is freed once it is acknowledged, or soon after)
+        fin_at: Option<u64>,
+    }
+
+    static mut ON: bool = false;
+    static mut PAGE: String = String::new();
+    static mut NONCE: String = String::new();
+    static mut ANSWER: Option<String> = None;
+    static mut HITS: u32 = 0;
+    static mut CONNS: Vec<Conn> = Vec::new();
+    /// the URL `start` answered, and the last answer (for `capsrv test status`)
+    static mut URL: String = String::new();
+    static mut LAST_ANSWER: String = String::new();
+    /// requests served, by kind (for `capsrv test status` and the serial log)
+    static mut SERVED: u32 = 0;
+
+    fn ip_text(ip: [u8; 4]) -> String {
+        format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
+    }
+
+    /// Start (or restart) serving `page`; answers the URL the phone should open
+    /// (with a fresh nonce), or "" when there is no network address yet.
+    /// The page may contain `{ANSWER_PATH}`, replaced by where to POST the answer.
+    pub fn start(page: &str) -> String {
+        stop();
+        let ip = ns::self_ip();
+        if ip == [0, 0, 0, 0] {
+            return String::new();
+        }
+        let mut r = [0u8; 12];
+        if !crate::crypto::random_bytes(&mut r) {
+            let t = timer::now_us().to_le_bytes();
+            r[..8].copy_from_slice(&t);
+        }
+        let mut nonce = String::new();
+        for b in r {
+            nonce.push_str(&format!("{:02x}", b));
+        }
+        let page = page.replace("{ANSWER_PATH}", &format!("/{}/answer", nonce));
+        unsafe {
+            *(&raw mut PAGE) = page;
+            *(&raw mut NONCE) = nonce.clone();
+            *(&raw mut ANSWER) = None;
+            HITS = 0;
+            ON = true;
+        }
+        // open the listener now so the phone's first try connects (this task's: the listener
+        // must outlive the job that happened to start it -- see `adopt`)
+        if let Some(h) = ns::tcp_listen_accept(PORT, 1) {
+            adopt(h);
+        }
+        let url = format!("http://{}:{}/{}", ip_text(ip), PORT, nonce);
+        unsafe {
+            *(&raw mut URL) = url.clone();
+            *(&raw mut LAST_ANSWER) = String::new();
+            SERVED = 0;
+        }
+        crate::console_write(format!("capsrv: serving the captcha page at {url}
+").as_bytes());
+        url
+    }
+
+    /// An accepted connection belongs to nobody's task: the green thread whose pump happened to
+    /// take the SYN (a page fetch) must not free it when its app quits.
+    fn adopt(h: usize) {
+        ns::adopt_socket(h, None);
+        unsafe { (*(&raw mut CONNS)).push(Conn::new(h)) };
+    }
+
+    pub fn stop() {
+        unsafe {
+            if !ON {
+                return;
+            }
+            ON = false;
+            for c in (*(&raw mut CONNS)).drain(..) {
+                ns::tcp_free_h(c.h);
+            }
+            *(&raw mut PAGE) = String::new();
+            *(&raw mut NONCE) = String::new();
+            *(&raw mut URL) = String::new();
+        }
+        ns::tcp_unlisten(PORT);
+    }
+
+    /// How many times the page itself was fetched (the UI says "opened on the phone").
+    pub fn hits() -> u32 {
+        unsafe { HITS }
+    }
+
+    fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+        hay.windows(needle.len()).position(|w| w == needle)
+    }
+
+    impl Conn {
+        fn new(h: usize) -> Conn {
+            Conn { h, buf: Vec::new(), since: timer::now_us(), out: None, sent: 0, fin_at: None }
+        }
+    }
+
+    /// The HTTP answer as bytes (sent later, without waiting, by `poll`).
+    fn reply(status: &str, ctype: &str, body: &[u8]) -> Vec<u8> {
+        let head = format!(
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+            status,
+            ctype,
+            body.len()
+        );
+        let mut all = Vec::with_capacity(head.len() + body.len());
+        all.extend_from_slice(head.as_bytes());
+        all.extend_from_slice(body);
+        all
+    }
+
+    /// A whole request in `buf` -> the answer to send; None while more bytes are due.
+    fn handle(buf: &[u8]) -> Option<Vec<u8>> {
+        let Some(end) = find(buf, b"\r\n\r\n") else {
+            return if buf.len() >= MAX_REQ { Some(reply("413 Payload Too Large", "text/plain", b"too big")) } else { None };
+        };
+        let head = core::str::from_utf8(&buf[..end]).unwrap_or("");
+        let mut clen = 0usize;
+        for line in head.split("\r\n").skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    clen = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let body_at = end + 4;
+        if buf.len() < body_at + clen && buf.len() < MAX_REQ {
+            return None;
+        }
+        let body = &buf[body_at..(body_at + clen).min(buf.len())];
+        let first = head.split("\r\n").next().unwrap_or("");
+        let mut parts = first.split(' ');
+        let method = parts.next().unwrap_or("");
+        let path = parts.next().unwrap_or("");
+        let nonce = unsafe { (*(&raw const NONCE)).clone() };
+        let page_path = format!("/{}", nonce);
+        let answer_path = format!("/{}/answer", nonce);
+        Some(if nonce.is_empty() {
+            reply("404 Not Found", "text/plain", b"gone")
+        } else if method == "GET" && path == page_path {
+            unsafe { HITS += 1 };
+            crate::console_write(b"capsrv: page fetched
+");
+            let page = unsafe { (*(&raw const PAGE)).clone() };
+            reply("200 OK", "text/html; charset=utf-8", page.as_bytes())
+        } else if method == "POST" && path == answer_path && !body.is_empty() {
+            let tok = String::from(core::str::from_utf8(body).unwrap_or("").trim());
+            if tok.is_empty() || tok.len() > 32 * 1024 {
+                reply("400 Bad Request", "text/plain", b"empty answer")
+            } else {
+                crate::console_write(format!("capsrv: answer received ({} bytes)
+", tok.len()).as_bytes());
+                unsafe {
+                    *(&raw mut LAST_ANSWER) = tok.clone();
+                    *(&raw mut ANSWER) = Some(tok);
+                }
+                reply("200 OK", "text/plain", b"ok")
+            }
+        } else {
+            reply("404 Not Found", "text/plain", b"not here")
+        })
+    }
+
+    /// The app's poll: serves what has arrived (`tick`), then answers the solved captcha once, else "".
+    pub fn poll() -> String {
+        tick();
+        unsafe { (*(&raw mut ANSWER)).take() }.unwrap_or_default()
+    }
+
+    /// Serve what has arrived; never waits. The desktop calls this every frame (lingapp's
+    /// present), so the page is served whatever the app is doing -- Horizon waiting on its own
+    /// fetch of this very page (it used to poll only from its frame loop, which does not run
+    /// while a navigation waits: Horizon could never load its own captcha URL), parked behind
+    /// another window, or between frames. The app's `poll` only picks the answer up.
+    pub fn tick() {
+        if !unsafe { ON } {
+            return;
+        }
+        // another task is mid-way through an exclusive network transaction: next frame
+        if ns::net_busy_for_me() {
+            return;
+        }
+        // new phones (at most a few per frame)
+        for _ in 0..4 {
+            match ns::tcp_listen_accept(PORT, 1) {
+                Some(h) => adopt(h),
+                None => break,
+            }
+        }
+        let now = timer::now_us();
+        let mut done: Vec<usize> = Vec::new();
+        let conns = unsafe { &mut *(&raw mut CONNS) };
+        for (i, c) in conns.iter_mut().enumerate() {
+            let too_old = now.saturating_sub(c.since) > CONN_TTL_US;
+            if let Some(t) = c.fin_at {
+                // our FIN is out: free once everything is acknowledged (or 3 s on)
+                if ns::tcp_unacked_h(c.h) == 0 || ns::tcp_closed_h(c.h) || now.saturating_sub(t) > 3_000_000 || too_old {
+                    ns::tcp_free_h(c.h);
+                    done.push(i);
+                }
+                continue;
+            }
+            if c.out.is_none() {
+                let mut tmp = [0u8; 2048];
+                loop {
+                    let n = ns::tcp_read_h(c.h, &mut tmp, 1);
+                    if n == 0 {
+                        break;
+                    }
+                    c.buf.extend_from_slice(&tmp[..n]);
+                    if c.buf.len() >= MAX_REQ {
+                        break;
+                    }
+                }
+                c.out = handle(&c.buf);
+                if c.out.is_some() {
+                    unsafe { SERVED += 1 };
+                }
+            }
+            if let Some(out) = c.out.as_ref() {
+                // as much as the connection takes right now -- never a wait
+                while c.sent < out.len() {
+                    let n = (out.len() - c.sent).min(1400);
+                    if !ns::tcp_writable_h(c.h, n) || !ns::tcp_write_h(c.h, &out[c.sent..c.sent + n]) {
+                        break;
+                    }
+                    c.sent += n;
+                }
+                if c.sent >= out.len() {
+                    ns::tcp_fin_h(c.h);
+                    c.fin_at = Some(now);
+                    continue;
+                }
+            }
+            if ns::tcp_closed_h(c.h) || too_old {
+                ns::tcp_free_h(c.h);
+                done.push(i);
+            }
+        }
+        for i in done.into_iter().rev() {
+            conns.remove(i);
+        }
+    }
+
+    /// SSH `capsrv test start|status|stop`: serve a small test page (no Discord, no app) so the
+    /// server can be checked from another machine: GET the URL, POST an answer to `<url>/answer`.
+    pub fn command(arg: &str) -> String {
+        let w: Vec<&str> = arg.split_whitespace().collect();
+        let sub = if w.first() == Some(&"test") { w.get(1).copied().unwrap_or("") } else { w.first().copied().unwrap_or("") };
+        match sub {
+            "start" => {
+                let page = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>capsrv test</title></head><body><h1>LingOS capsrv test page</h1><p id=\"s\">POST an answer to {ANSWER_PATH}</p></body></html>";
+                let url = start(page);
+                if url.is_empty() {
+                    String::from("capsrv: no network address yet
+")
+                } else {
+                    format!("capsrv: serving at {url}
+  answer: POST {url}/answer
+  (the desktop serves it every frame)
+")
+                }
+            },
+            "stop" => {
+                stop();
+                String::from("capsrv: stopped
+")
+            },
+            "" | "status" => unsafe {
+                format!(
+                    "capsrv: {} url={} listening={} hits={} served={} conns={} answer_pending={} last_answer={:?}
+",
+                    if ON { "on" } else { "off" },
+                    &*(&raw const URL),
+                    ns::tcp_listening(PORT),
+                    HITS,
+                    SERVED,
+                    (*(&raw const CONNS)).len(),
+                    (*(&raw const ANSWER)).is_some(),
+                    &*(&raw const LAST_ANSWER)
+                )
+            },
+            _ => String::from("usage: capsrv test start | capsrv status | capsrv stop
+"),
+        }
+    }
 }

@@ -38,6 +38,10 @@ pub mod crypto;
 pub mod codec;
 // TLS 1.3 client (HTTPS) built on crypto + netstack.
 pub mod tls;
+// X.509 chain / host name / CertificateVerify checks for tls.rs's verified handshakes.
+pub mod x509;
+// `claude`: Claude in the LingOS shell (SSH + Terminal), over verified TLS.
+pub mod claude;
 pub mod ed25519;
 pub mod hash;
 // Horizon's first-party cookie jar and the shared credential store (both sealed through the keyring).
@@ -76,6 +80,8 @@ pub mod setup;
 // semantics, module globals, the `st_*` store, maths, and the `ling_builtin`
 // by-name dispatcher — what lets a full app like LingStationX link in-kernel.
 pub mod lingrt;
+/// Horizon's CSS selector matching (`css_sel_*`, ling-cssmatch), reached through lingrt's store builtins.
+pub mod cssmatch;
 /// Records (`form`) and `ok`/`bad` results for compiled Ling.
 pub mod lingrec;
 /// Green threads (coroutines) for Ling isolates and Rust workers.
@@ -90,6 +96,8 @@ pub mod p2prt;
 pub mod walletrt;
 /// Boot services, sign-in apps started in the background, the idle lock.
 pub mod startup;
+/// LingCal + LingScheduler: calendar reminders, `.lcron` automations, keyring secrets, SSH client.
+pub mod lingsched;
 /// Isolates and channels (`thread_spawn`, `chan_*`) on coroutines.
 pub mod iso;
 /// The SQL engine behind `db_*` (SQLite's semantics for the statements apps use).
@@ -99,18 +107,44 @@ pub mod dbrt;
 // App builtins for compiled programs (window, px_* drawing, fonts, input, files)
 // and the read-only files `ling build` bakes into the image ([includes]).
 pub mod lingapp;
+/// The per-app resource ledger: what an app made goes when it ends.
+pub mod appres;
+#[cfg(target_arch = "x86_64")]
+pub mod a11y;
+// Report a problem: os_report_* for apps/lingreport
+pub mod errreport;
 // Live counters (net/disk bytes, task switches, RAM total) for the system monitor.
 pub mod kstats;
 // Host-runtime builtins lingapp lacked (grad_rect, font_text_px, read_file_bytes,
 // list_dir, named pad buttons, audio_tone, emu_* = none) -- Ling Arcade on LingOS.
 pub mod hostcompat;
+/// Microphone, MIDI bars, knots and line-drawn widgets for games (Crypto Donuts, Karaoke Hero).
+pub mod gamedsp;
+#[cfg(target_arch = "x86_64")]
+pub mod emuhost;
+pub mod gamekit;
 pub mod appfs;
 // Files for programs: lingfs in front of appfs, per-program data roots.
 pub mod vfs;
+/// Files pastes as a background job (lingapp::present drives it).
+pub mod copyjob;
+/// Files' Properties, the per-drive Trash, the disk tools; the "Burn all trash" animation + sounds.
+pub mod fsx;
+pub mod fsx_burn;
+pub mod hitch;
 pub mod keyring;
+// Drive encryption: the system drive and data drives, unlocked by sign-in.
+#[cfg(target_arch = "x86_64")]
+pub mod diskcrypt;
 pub mod vault;
 // Networking builtins for programs (net_*, http_*) over the netstack.
 pub mod netapi;
+/// LingSockets: TLS WebSockets, requests with headers, JSON documents for apps (Horizon).
+pub mod lingsock;
+/// Horizon's chat media: inline sound players, file uploads, colour emoji (hx_*).
+pub mod hxmedia;
+/// Spotify for Horizon in the kernel (the PC's ling-spotify helper): access point, zeroconf, Web API, player.
+pub mod lingspot;
 // Host builtins larger programs need (animation drivers, string helpers, localized names).
 pub mod compat;
 pub mod wifi;
@@ -637,7 +671,7 @@ fn run_setup_wizard() {
 /// Built-in apps: compiled `.ling` programs linked into this kernel image
 /// (`kernel_app` in the project's Ling.toml), launched from the console by name.
 pub(crate) type AppEntry = unsafe extern "C" fn() -> u64;
-static mut APPS: [Option<(&'static str, AppEntry)>; 24] = [None; 24];
+static mut APPS: [Option<(&'static str, AppEntry)>; 48] = [None; 48];
 
 /// Register a built-in app (listed by `apps`, started by typing its name).
 pub fn register_app(name: &'static str, entry: AppEntry) {
@@ -666,7 +700,7 @@ pub fn run_first_app() {
 /// Names of the built-in apps, in registration order.
 pub(crate) fn app_names() -> alloc::vec::Vec<&'static str> {
     let apps = unsafe { &*(&raw const APPS) };
-    apps.iter().flatten().map(|(n, _)| *n).collect()
+    apps.iter().flatten().map(|(n, _)| *n).filter(|n| appfs::has_app(n)).collect()
 }
 
 /// Desktop → Console: the text console full-screen until `exit`.
@@ -1037,7 +1071,7 @@ pub(crate) fn rpi_shell_exec(line: &[u8]) {
         console_write(b"nvme: x86-64 only\n");
     } else if s == b"gpu" || s.starts_with(b"gpu ") {
         #[cfg(target_arch = "x86_64")]
-        console_write(crate::drivers::nvgpu::command("").as_bytes());
+        console_write(crate::drivers::nvgpu::command(core::str::from_utf8(&s[3..]).unwrap_or("")).as_bytes());
         #[cfg(not(target_arch = "x86_64"))]
         console_write(b"gpu: the Pi's VideoCore is driven through the firmware mailbox
 ");
@@ -1987,6 +2021,8 @@ pub unsafe extern "C" fn ling_kernel_fs_mount() -> u64 {
     // Best-effort: an empty/full-root failure here shouldn't fail the mount
     // itself — `dev`/`bin` just won't show up in `ls` this boot.
     let _ = lingfs::seed_defaults();
+    // an encrypted, still locked system drive: the sign-in files onto the RAM volume
+    crate::diskcrypt::after_boot_mount();
     // A FAT-formatted second disk becomes media/disk1.
     fs::media::probe_x86();
     1
@@ -2367,6 +2403,8 @@ pub unsafe extern "C" fn ling_kernel_wm_draw_cursor(mx: u64, my: u64) -> u64 {
     if crate::drivers::screenshot::pending() {
         return 0;
     }
+    // the input method's pre-edit, candidates and switch hint (the native Terminal's frames)
+    crate::lingapp::ime_draw_fb();
     let fill = cursor::fill_color(timer::now_ms());
     for dy in 0..cursor::H {
         for dx in 0..cursor::W {
@@ -2438,7 +2476,13 @@ pub unsafe extern "C" fn ling_kernel_wm_step(mx: u64, my: u64, buttons: u64) -> 
         LAST_PTR = (mx, my, buttons);
         crate::startup::touch();
     }
-    wm::step(mx as i64, my as i64, buttons as u8);
+    // the input method's candidate box takes its own clicks (its grip moves it, a row is picked)
+    let mut took = alloc::string::String::new();
+    let held = crate::lingapp::ime_pointer(mx as f64, my as f64, buttons as u8, &mut took);
+    if !took.is_empty() {
+        wm::ime_text(&took);
+    }
+    wm::step(mx as i64, my as i64, if held { 0 } else { buttons as u8 });
     0
 }
 
@@ -2647,7 +2691,7 @@ pub unsafe extern "C" fn ling_kernel_wm_lock_due() -> u64 {
 #[cfg(target_arch = "x86_64")]
 unsafe fn twofa_prompt(user: &str) -> bool {
     if !crate::fs::twofa::enabled(user) {
-        return true;
+        return seckey_prompt(user);
     }
     let (fw, fh) = (framebuffer::width() as u32, framebuffer::height() as u32);
     let cw = (ui_scale::len(460) as u32).min(fw);
@@ -2662,7 +2706,7 @@ unsafe fn twofa_prompt(user: &str) -> bool {
         font8x8::draw_str(cx + 24, cy + 60, b"(or a recovery code)", dim, bg);
         if attempt > 0 {
             font8x8::draw_str(cx + 24, cy + 132, b"That code did not match. Try the newest one.", err, bg);
-        } else if !crate::clock::is_set() {
+        } else if !crate::clock::from_network() {
             font8x8::draw_str(cx + 24, cy + 132, b"Clock not set from the network: codes may be off.", err, bg);
         }
         font8x8::draw_str(cx + 24, cy + 96, b"code:", fg, bg);
@@ -2688,10 +2732,71 @@ unsafe fn twofa_prompt(user: &str) -> bool {
             framebuffer::present();
         }
         if crate::fs::twofa::check(user, core::str::from_utf8(&buf[..len]).unwrap_or("")) {
-            return true;
+            return seckey_prompt(user);
         }
     }
     false
+}
+
+/// After the password (and code): an account with a security key touches it
+/// here, on a card the kernel draws, or types one of its recovery codes.
+/// Esc gives up. True when the account has no key or the key / code was good.
+#[cfg(target_arch = "x86_64")]
+unsafe fn seckey_prompt(user: &str) -> bool {
+    use crate::fs::seckey::{self, Step};
+    if !seckey::enabled(user) || !seckey::auth_begin(user) {
+        return !seckey::enabled(user);
+    }
+    let (fw, fh) = (framebuffer::width() as u32, framebuffer::height() as u32);
+    let cw = (ui_scale::len(480) as u32).min(fw);
+    let ch = (ui_scale::len(180) as u32).min(fh);
+    let (cx, cy) = ((fw - cw) / 2, (fh - ch) / 2);
+    let (bg, fg, dim, err) = (theme::color(1), theme::color(3), theme::color(4), theme::color(5));
+    let mut buf = [0u8; 24];
+    let mut len = 0usize;
+    let mut status: &[u8] = b"";
+    let mut is_err = false;
+    loop {
+        framebuffer::back_fill_rounded_rect(cx, cy, cw, ch, 12, theme::color(2));
+        framebuffer::back_fill_rounded_rect(cx + 1, cy + 1, cw - 2, ch - 2, 11, bg);
+        font8x8::draw_str(cx + 24, cy + 20, b"Security key", theme::color(10), bg);
+        font8x8::draw_str(cx + 24, cy + 44, status, if is_err { err } else { fg }, bg);
+        font8x8::draw_str(cx + 24, cy + 76, b"Lost the key? Type a recovery code, then Enter.", dim, bg);
+        font8x8::draw_str(cx + 24, cy + 100, b"code:", fg, bg);
+        font8x8::draw_str(cx + 80, cy + 100, &buf[..len], fg, bg);
+        font8x8::draw_str(cx + 24, cy + 140, b"Esc: cancel   Enter: try the key again", dim, bg);
+        framebuffer::present();
+        match seckey::poll() {
+            Step::Done => return true,
+            Step::PlugIn => (status, is_err) = (b"Plug in your security key.", false),
+            Step::Touch => (status, is_err) = (b"Touch your security key now.", false),
+            Step::Failed(why) => (status, is_err) = (why.as_bytes(), true),
+        }
+        let c = keyboard::poll_char();
+        if c == 0 {
+            continue;
+        }
+        if c == 0x03 || c == 0x1B {
+            seckey::cancel();
+            return false;
+        } else if c == 0x0A || c == 0x0D {
+            if len > 0 {
+                if seckey::use_recovery(user, core::str::from_utf8(&buf[..len]).unwrap_or("")) {
+                    seckey::cancel();
+                    return true;
+                }
+                (status, is_err) = (b"That recovery code did not match.", true);
+                len = 0;
+            }
+            seckey::auth_begin(user);
+        } else if c == 0x08 {
+            len = len.saturating_sub(1);
+        } else if len < buf.len() && (0x20..0x7F).contains(&c) {
+            buf[len] = c;
+            len += 1;
+        }
+        framebuffer::back_fill_rect(cx + 80, cy + 100, 24 * 8, 16, bg);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -4214,7 +4319,7 @@ fn console_2fa(arg: &str) {
                 say("In your authenticator app choose 'enter a setup key' (Settings > Sign-in shows a QR code):");
                 say(&alloc::format!("  account: LingOS {user}   key: {spaced}   (time-based, 6 digits)"));
                 say("Then: 2fa confirm <the 6-digit code the app shows>");
-                if !crate::clock::is_set() {
+                if !crate::clock::from_network() {
                     say("The clock is not set from the network: connect first, codes are time-based.");
                 }
             },

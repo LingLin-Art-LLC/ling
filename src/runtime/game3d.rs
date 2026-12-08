@@ -1510,6 +1510,7 @@ impl Interpreter {
             //   n particles in random directions (a firework shell), speeds 0.55..1 x speed,
             //   lives 0.6..1 x life, inheriting (vx, vy, vz)
             "pfx_burst" => {
+                std::hint::black_box(PFX_FEATURES);
                 let n = num(args, 3, 16.0).clamp(0.0, 2000.0) as usize;
                 let (sp, life) = (f(args, 4, 5.0), f(args, 5, 1.0));
                 let base = [f(args, 12, 0.0), f(args, 13, 0.0), f(args, 14, 0.0)];
@@ -2514,3 +2515,8 @@ fn emissive_rgb(c: u32) -> u32 {
     let k = |v: u32| (v * 255 / m).min(255);
     (k(r) << 16) | (k(g) << 8) | k(b)
 }
+
+/// Launchers (play.ps1, the Rust launcher) look for builtin names as raw text in the engine binary, but a short
+/// match-arm string compiles to integer compares and never appears as text, so the probed names are spelled out here
+/// (referenced by pfx_burst so the linker keeps it).
+static PFX_FEATURES: &str = "ling-feature: pfx_burst pfx_emit";

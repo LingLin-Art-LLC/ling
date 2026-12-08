@@ -141,13 +141,96 @@ fn ease(kind: &str, t: f32) -> f32 {
     }
 }
 
-/// The background track: (path, volume, every path loaded so far -> sample id).
-static mut BGM: (alloc::string::String, f32, alloc::vec::Vec<(alloc::string::String, usize)>) =
-    (alloc::string::String::new(), 0.5, alloc::vec::Vec::new());
+/// The active background track and its sample. Closing it releases its decoded PCM.
+static mut BGM: (alloc::string::String, Option<usize>) = (alloc::string::String::new(), None);
 /// Loaded images by path (`image_load`), `0xAARRGGBB`.
 static mut IMAGES: alloc::vec::Vec<(alloc::string::String, crate::drivers::image::Image)> = alloc::vec::Vec::new();
 /// The ui_* theme: primary, accent, track, warn, text, bg (r, g, b each).
 static mut THEME: [f64; 18] = [76.0, 110.0, 200.0, 214.0, 52.0, 64.0, 40.0, 44.0, 60.0, 240.0, 72.0, 80.0, 234.0, 244.0, 255.0, 16.0, 18.0, 28.0];
+
+/// The live ui_* theme, for widgets drawn elsewhere (lingapp's check box).
+pub fn theme() -> [f64; 18] {
+    unsafe { *(&raw const THEME) }
+}
+
+/// Images made at run time (web pictures, resized / tinted copies, video
+/// frames: `drivers/netmedia.rs`) are keyed with this marker; only they are
+/// really freed by `image_free` -- `image_load`ed files stay cached by path.
+const RUNTIME_KEY: &str = "<runtime>";
+const FREE_KEY: &str = "<free>";
+
+/// Which app made each picture (appres.rs): they go when it ends.
+static mut IMAGE_OWNERS: crate::appres::Owners = crate::appres::Owners::new();
+
+fn image_owners() -> &'static mut crate::appres::Owners {
+    unsafe { &mut *(&raw mut IMAGE_OWNERS) }
+}
+
+/// Store a picture made at run time; its id for `image_draw` / `image_width`.
+/// A slot freed earlier is reused.
+pub fn image_push(img: crate::drivers::image::Image) -> f64 {
+    let imgs = unsafe { &mut *(&raw mut IMAGES) };
+    let who = crate::appres::owner();
+    if let Some(i) = imgs.iter().position(|(p, _)| p.as_str() == FREE_KEY) {
+        imgs[i] = (alloc::string::String::from(RUNTIME_KEY), img);
+        image_owners().set(i, who);
+        return i as f64;
+    }
+    imgs.push((alloc::string::String::from(RUNTIME_KEY), img));
+    image_owners().set(imgs.len() - 1, who);
+    (imgs.len() - 1) as f64
+}
+
+/// App `uid` ended (appres.rs): its pictures go (loaded files leave the path
+/// cache, so a relaunch reads them again), and the background-music / blip
+/// caches forget the samples sfx just freed (`sounds`, ascending) -- else the
+/// next `audio_bgm` of the same path would "play" a silent id.
+pub fn app_ended(uid: u32, sounds: &[usize], f: &mut crate::appres::Freed) {
+    let imgs = unsafe { &mut *(&raw mut IMAGES) };
+    for i in image_owners().take(uid) {
+        if let Some(slot) = imgs.get_mut(i) {
+            f.bytes += (slot.1.px.capacity() * 4) as u64;
+            *slot = (alloc::string::String::from(FREE_KEY), crate::drivers::image::Image { w: 0, h: 0, px: alloc::vec::Vec::new() });
+            f.images += 1;
+        }
+    }
+    let gone = |id: &usize| sounds.binary_search(id).is_ok();
+    let bgm = unsafe { &mut *(&raw mut BGM) };
+    if bgm.1.as_ref().is_some_and(gone) {
+        bgm.0.clear();
+        bgm.1 = None;
+    }
+    let blips = unsafe { &mut *(&raw mut BLIPS) };
+    blips.retain(|(_, id)| !gone(id));
+}
+
+/// Replace a run-time picture in place (a video's current frame keeps its
+/// id); the picture comes back when `id` is not one.
+pub fn image_set(id: f64, img: crate::drivers::image::Image) -> Result<(), crate::drivers::image::Image> {
+    let imgs = unsafe { &mut *(&raw mut IMAGES) };
+    match imgs.get_mut(id as usize) {
+        Some(slot) if id >= 0.0 && slot.0.as_str() == RUNTIME_KEY => {
+            slot.1 = img;
+            Ok(())
+        },
+        _ => Err(img),
+    }
+}
+
+/// A stored picture by id (any kind).
+pub fn image_get(id: f64) -> Option<&'static crate::drivers::image::Image> {
+    image(id)
+}
+
+/// Free a run-time picture (its pixels go, the id may be handed out again).
+pub fn image_release(id: f64) {
+    let imgs = unsafe { &mut *(&raw mut IMAGES) };
+    if let Some(slot) = imgs.get_mut(id as usize) {
+        if id >= 0.0 && slot.0.as_str() == RUNTIME_KEY {
+            *slot = (alloc::string::String::from(FREE_KEY), crate::drivers::image::Image { w: 0, h: 0, px: alloc::vec::Vec::new() });
+        }
+    }
+}
 
 fn image(id: f64) -> Option<&'static crate::drivers::image::Image> {
     if id < 0.0 {
@@ -236,8 +319,14 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
         },
         b"crypto_hash" => mk_str(&hex(&ling_crypto::geo::holo_hash(s(0).as_bytes()))),
         b"display_info" => {
-            let (w, h) = crate::drivers::framebuffer::mode_dims();
-            list_from(vec![num(w as f64), num(h as f64), num(60.0), num(96.0), num(32.0)])
+            // the refresh the kernel paces frames to (the monitor's EDID rate, else 60) and its DPI
+            use crate::drivers::framebuffer as fb;
+            let (w, h) = fb::mode_dims();
+            let bpp = match fb::depth() {
+                0 => 32,
+                d => d,
+            };
+            list_from(vec![num(w as f64), num(h as f64), num(fb::present_hz().max(1) as f64), num(fb::dpi() as f64), num(bpp as f64)])
         },
         // background music from a WAV (or Ogg/FLAC) path, looped; the same path
         // again keeps it playing, a new one replaces it (host `audio_bgm(path, vol)`)
@@ -247,16 +336,19 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
             let cur = unsafe { &mut *(&raw mut BGM) };
             if cur.0 != path || !crate::drivers::sfx::music_playing() {
                 crate::drivers::sfx::stop_music();
-                let id = match cur.2.iter().find(|(p, _)| *p == path) {
-                    Some(&(_, id)) => Some(id),
-                    None => crate::vfs::read(&path).and_then(|d| crate::drivers::sfx::load_wav(&d)).inspect(|&id| cur.2.push((path.clone(), id))),
-                };
-                if let Some(id) = id {
-                    let _ = crate::drivers::sfx::play(id, 1.0, 0.0, true, 1.0, true);
+                if let Some(id) = cur.1.take() {
+                    crate::drivers::sfx::release(id);
+                }
+                if !path.is_empty() {
+                    cur.1 = crate::drivers::musicstream::open(&path)
+                        .or_else(|| crate::drivers::sfx::load_file(&path))
+                        .map(crate::drivers::sfx::own);
+                    if let Some(id) = cur.1 {
+                        let _ = crate::drivers::sfx::play(id, 1.0, 0.0, true, 1.0, true);
+                    }
                 }
                 cur.0 = path;
             }
-            cur.1 = vol;
             crate::drivers::sfx::set_music_volume(vol);
             UNIT
         },
@@ -266,7 +358,11 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
         },
         b"audio_bgm_stop" => {
             crate::drivers::sfx::stop_music();
-            unsafe { (*(&raw mut BGM)).0.clear() };
+            let cur = unsafe { &mut *(&raw mut BGM) };
+            if let Some(id) = cur.1.take() {
+                crate::drivers::sfx::release(id);
+            }
+            cur.0.clear();
             UNIT
         },
         // a synthesized UI blip (freq, dur, wave name, amp); one sample per distinct sound
@@ -284,7 +380,7 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
             let id = match cache.iter().find(|(k, _)| *k == key) {
                 Some(&(_, id)) => id,
                 None => {
-                    let id = crate::drivers::sfx::synth(freq, amp, dur, wave);
+                    let id = crate::drivers::sfx::own(crate::drivers::sfx::synth(freq, amp, dur, wave));
                     if cache.len() < 256 {
                         cache.push((key, id));
                     }
@@ -309,6 +405,8 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
             let img = crate::vfs::read(&path).and_then(|d| {
                 if path.to_ascii_lowercase().ends_with(".bmp") {
                     crate::drivers::image::decode_bmp_rgba(&d)
+                } else if d.starts_with(&[0xFF, 0xD8]) {
+                    crate::drivers::image::decode_jpeg(&d, 4096)
                 } else {
                     crate::drivers::image::decode_png_rgba(&d)
                 }
@@ -316,6 +414,7 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
             match img {
                 Some(im) => {
                     imgs.push((path, im));
+                    image_owners().set(imgs.len() - 1, crate::appres::owner());
                     num((imgs.len() - 1) as f64)
                 },
                 None => num(-1.0),
@@ -419,7 +518,28 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
             }
             UNIT
         },
-        b"image_free" => UNIT,
+        b"image_free" => {
+            image_release(n(0, -1.0));
+            UNIT
+        },
+        // image_new(w, h): a transparent picture to paint pixel by pixel
+        b"image_new" => {
+            let (w, h) = (n(0, 1.0).clamp(1.0, 8192.0) as u32, n(1, 1.0).clamp(1.0, 8192.0) as u32);
+            num(image_push(crate::drivers::image::Image { w, h, px: alloc::vec![0; (w * h) as usize] }))
+        },
+        // image_set_pixel(id, x, y, r, g, b [, a]): one pixel of a run-time picture
+        b"image_set_pixel" => {
+            let id = n(0, -1.0);
+            let imgs = unsafe { &mut *(&raw mut IMAGES) };
+            if let Some((key, img)) = imgs.get_mut(id as usize) {
+                let (x, y) = (n(1, -1.0), n(2, -1.0));
+                if id >= 0.0 && key.as_str() == RUNTIME_KEY && x >= 0.0 && y >= 0.0 && (x as u32) < img.w && (y as u32) < img.h {
+                    let ch = |i: usize, d: f64| n(i, d).clamp(0.0, 255.0) as u32;
+                    img.px[(y as u32 * img.w + x as u32) as usize] = (ch(6, 255.0) << 24) | (ch(3, 0.0) << 16) | (ch(4, 0.0) << 8) | ch(5, 0.0);
+                }
+            }
+            UNIT
+        },
         // ── the ui_* theme the game's own widgets read back ──
         b"ui_theme" => {
             let th = unsafe { &mut *(&raw mut THEME) };

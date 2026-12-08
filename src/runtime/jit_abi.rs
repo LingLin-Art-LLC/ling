@@ -70,6 +70,150 @@ fn decode_ptr(val: u64) -> *const u8 {
     (val & PTR_MASK) as *const u8
 }
 
+/// Borrow an encoded string's text without decoding (decode_value clones it); None for
+/// anything that isn't a string.
+#[inline]
+unsafe fn enc_str<'a>(val: u64) -> Option<&'a str> {
+    if is_number(val) || tag_kind(val) != TAG_KIND_STRING {
+        return None;
+    }
+    let ptr = decode_ptr(val);
+    if ptr.is_null() {
+        Some("")
+    } else {
+        Some(unsafe { (*(ptr as *const String)).as_str() })
+    }
+}
+
+#[inline]
+fn enc_num(val: u64) -> Option<f64> {
+    is_number(val).then(|| f64::from_bits(val))
+}
+
+/// The builtins compiled code calls most -- the `st_*` store and string probes; Horizon's
+/// style and layout code makes millions of them a page -- answered straight from the encoded
+/// arguments: no name-table walk, no `Value` decode (which clones every string argument), no
+/// key formatted into a fresh `String`. Anything unusual (a non-string key, an isolate's
+/// capability guard, a user function of the same name, the profiler on) goes on to the full
+/// dispatch, so the answers stay exactly `call_named`'s.
+#[inline]
+unsafe fn fast_builtin(interp: &mut Interpreter, name: &str, a: &[u64]) -> Option<u64> {
+    let b = name.as_bytes();
+    if b.len() < 6 || !(b.starts_with(b"st_") || b.starts_with(b"str_") || name == "substr") {
+        return None;
+    }
+    if interp.caps.is_some() || super::ling_profile_enabled() || interp.functions.contains_key(name) {
+        return None;
+    }
+    let s = |i: usize| a.get(i).and_then(|&v| unsafe { enc_str(v) });
+    let n = |i: usize| a.get(i).and_then(|&v| enc_num(v));
+    let num = |x: f64| encode_value(&Value::Number(x));
+    let boolean = |x: bool| if x { TAG_TRUE } else { TAG_FALSE };
+    Some(match name {
+        "st_get" | "st_has" => {
+            let found = interp.gstore.get(s(0)?);
+            if name == "st_has" {
+                num(found.is_some() as i32 as f64)
+            } else {
+                match found {
+                    Some(v) => encode_value(v),
+                    // the default is the caller's value: hand back a copy of our own
+                    None => match a.get(1) {
+                        Some(&d) => encode_value(&decode_value(d)),
+                        None => num(0.0),
+                    },
+                }
+            }
+        },
+        "st_lget" => {
+            let i = n(1)? as usize;
+            match interp.gstore.get(s(0)?) {
+                Some(Value::List(l)) => l.get(i).map(encode_value).unwrap_or_else(|| num(0.0)),
+                _ => num(0.0),
+            }
+        },
+        "st_llen" => num(match interp.gstore.get(s(0)?) {
+            Some(Value::List(l)) => l.len() as f64,
+            _ => 0.0,
+        }),
+        "st_set" => {
+            let k = s(0)?;
+            let v = a.get(1).map(|&v| decode_value(v)).unwrap_or(Value::Unit);
+            match interp.gstore.get_mut(k) {
+                Some(slot) => *slot = v,
+                None => {
+                    interp.gstore.insert(k.to_string(), v);
+                },
+            }
+            TAG_UNIT
+        },
+        "st_lset" | "st_lpush" => {
+            let k = s(0)?;
+            let (i, v) = if name == "st_lset" {
+                let i = n(1)?.max(0.0) as usize;
+                if i >= (1 << 22) {
+                    return Some(TAG_UNIT);
+                }
+                (i, a.get(2).map(|&v| decode_value(v)).unwrap_or(Value::Unit))
+            } else {
+                (0, a.get(1).map(|&v| decode_value(v)).unwrap_or(Value::Unit))
+            };
+            if !interp.gstore.contains_key(k) {
+                interp.gstore.insert(k.to_string(), Value::List(Rc::new(Vec::new())));
+            }
+            if let Some(Value::List(l)) = interp.gstore.get_mut(k) {
+                let l = Rc::make_mut(l);
+                if name == "st_lset" {
+                    while l.len() <= i {
+                        l.push(Value::Number(0.0));
+                    }
+                    l[i] = v;
+                } else {
+                    l.push(v);
+                }
+            }
+            TAG_UNIT
+        },
+        "st_attr" => encode_owned(Value::Str(ling_cssmatch::attr_of(s(0)?, s(1)?).to_string())),
+        "str_find" => {
+            let (h, needle) = (s(0)?, s(1)?);
+            // a char index (not a byte index), as substr counts
+            num(h.find(needle).map(|bi| h[..bi].chars().count() as f64).unwrap_or(-1.0))
+        },
+        "str_len" => num(s(0)?.chars().count() as f64),
+        "str_starts_with" => boolean(s(0)?.starts_with(s(1)?)),
+        "str_ends_with" => boolean(s(0)?.ends_with(s(1)?)),
+        "str_lower" => {
+            let t = s(0)?;
+            encode_owned(Value::Str(if t.is_ascii() { t.to_ascii_lowercase() } else { t.to_lowercase() }))
+        },
+        "str_slice" | "substr" => {
+            let t = s(0)?;
+            let start = n(1)? as usize;
+            let len = if a.len() >= 3 { n(2)? as usize } else { usize::MAX };
+            // plain ASCII up to the end of the slice: characters are bytes
+            let end = start.saturating_add(len).min(t.len());
+            if t.as_bytes()[..end].is_ascii() {
+                return Some(encode_owned(Value::Str(t[start.min(end)..end].to_string())));
+            }
+            // chars [start, start + len) without collecting the whole string into a Vec<char>
+            let mut it = t.char_indices().map(|(i, _)| i).chain(core::iter::once(t.len()));
+            let from = match it.nth(start) {
+                Some(f) => f,
+                None => return Some(encode_value(&Value::Str(String::new()))),
+            };
+            let to = if len == 0 {
+                from
+            } else {
+                // `it` now stands just past `from`; the end is len - 1 boundaries further
+                it.nth(len - 1).unwrap_or(t.len())
+            };
+            encode_owned(Value::Str(t[from..to.max(from)].to_string()))
+        },
+        _ => return None,
+    })
+}
+
 /// Convert an encoded u64 value to a `Value`.
 pub fn decode_value(val: u64) -> Value {
     if is_number(val) {
@@ -130,6 +274,17 @@ pub fn decode_value(val: u64) -> Value {
     }
 }
 
+/// `encode_value` for a value the caller gives away: text is moved, not copied.
+pub fn encode_owned(val: Value) -> u64 {
+    match val {
+        Value::Str(s) => {
+            let ptr = Box::into_raw(Box::new(s)) as u64;
+            TAG_PATTERN | TAG_KIND_STRING | (ptr & PTR_MASK)
+        },
+        v => encode_value(&v),
+    }
+}
+
 /// Convert a `Value` to an encoded u64.
 pub fn encode_value(val: &Value) -> u64 {
     match val {
@@ -185,9 +340,12 @@ pub unsafe extern "C" fn ling_builtin(
         // a global read (MIR's `__ling_global("NAME")`, every use of a top-level `bind` in a function): straight from the
         // globals, not through the whole builtin dispatch
         if name == "__ling_global" && args_slice.len() == 1 {
-            if let Value::Str(g) = decode_value(args_slice[0]) {
-                return interp.global_seed.get(g.as_str()).map(encode_value).unwrap_or(TAG_UNIT);
+            if let Some(g) = enc_str(args_slice[0]) {
+                return interp.global_seed.get(g).map(encode_value).unwrap_or(TAG_UNIT);
             }
+        }
+        if let Some(v) = fast_builtin(interp, name, args_slice) {
+            return v;
         }
         let mut args: Vec<Value> = args_slice.iter().map(|&a| decode_value(a)).collect();
         // match patterns MIR compiles (`ok(v)`, `bad(e)`, `Circle(r)`): (value, "c" constructor / "v" variant, name, arity / index)
@@ -227,7 +385,7 @@ pub unsafe extern "C" fn ling_builtin(
         }
         let env = rustc_hash::FxHashMap::default();
         match interp.call_named(name, args, &env) {
-            Ok(val) => encode_value(&val),
+            Ok(val) => encode_owned(val),
             Err(_) => TAG_UNIT,
         }
     })
@@ -237,6 +395,13 @@ pub unsafe extern "C" fn ling_builtin(
 
 #[no_mangle]
 pub unsafe extern "C" fn ling_add(a: u64, b: u64) -> u64 {
+    // string + string (every built key, every concatenation): one allocation, no decoded copies
+    if let (Some(x), Some(y)) = (enc_str(a), enc_str(b)) {
+        let mut out = String::with_capacity(x.len() + y.len());
+        out.push_str(x);
+        out.push_str(y);
+        return encode_owned(Value::Str(out));
+    }
     with_interp(|interp| {
         let av = decode_value(a);
         let bv = decode_value(b);
@@ -314,6 +479,9 @@ pub unsafe extern "C" fn ling_neg(a: u64, _b: u64) -> u64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn ling_eq(a: u64, b: u64) -> u64 {
+    if let (Some(x), Some(y)) = (enc_str(a), enc_str(b)) {
+        return if x == y { TAG_TRUE } else { TAG_FALSE };
+    }
     let av = decode_value(a);
     let bv = decode_value(b);
     if super::values_equal(&av, &bv) {
@@ -325,6 +493,9 @@ pub unsafe extern "C" fn ling_eq(a: u64, b: u64) -> u64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn ling_ne(a: u64, b: u64) -> u64 {
+    if let (Some(x), Some(y)) = (enc_str(a), enc_str(b)) {
+        return if x == y { TAG_FALSE } else { TAG_TRUE };
+    }
     let av = decode_value(a);
     let bv = decode_value(b);
     if super::values_equal(&av, &bv) {
@@ -539,12 +710,17 @@ pub unsafe extern "C" fn ling_panic(msg: u64) {
 #[no_mangle]
 pub unsafe extern "C" fn ling_str_new(ptr: *const u8, len: usize) -> u64 {
     let s = std::str::from_utf8(std::slice::from_raw_parts(ptr, len)).unwrap_or("");
-    let string_val = Value::Str(s.to_string());
-    encode_value(&string_val)
+    encode_owned(Value::Str(s.to_string()))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn ling_str_len(val: u64) -> u64 {
+    if let Some(s) = enc_str(val) {
+        return (if s.is_ascii() { s.len() } else { s.chars().count() } as f64).to_bits();
+    }
+    if !is_number(val) && tag_kind(val) == TAG_KIND_LIST {
+        return ling_list_len(val);
+    }
     let v = decode_value(val);
     match &v {
         Value::Str(s) => (s.chars().count() as f64).to_bits(),

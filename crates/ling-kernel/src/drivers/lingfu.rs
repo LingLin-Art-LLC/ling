@@ -1558,6 +1558,12 @@ pub fn sync() -> usize {
             } else {
                 let here = entries().iter().filter(|(_, _, d)| fits_here(d)).count();
                 printf(alloc::format!("lingfu: catalog synced -- {here} of {n} packages are for {}\n", machine().1));
+                // apps installed before icons were saved (or by `--all`) get theirs now
+                if !local {
+                    for app in installed_apps() {
+                        fetch_avatar(&app);
+                    }
+                }
             }
             n
         },
@@ -1623,7 +1629,18 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 /// from the synced catalog, HTTP-GET it, land the blob in lingfs, unpack
 /// via the existing `.lpkg` path. Returns true on a completed install.
 pub fn install(name: &str) -> bool {
+    // before (a half-unpacked package is never remembered as "not an app") and after
     apps_changed();
+    let ok = install_inner(name);
+    apps_changed();
+    // the start menus' picture for it, when the package brings none of its own
+    if ok && name != "--all" {
+        fetch_avatar(name);
+    }
+    ok
+}
+
+fn install_inner(name: &str) -> bool {
     // `lingfu install --all` (every front end funnels through here): install
     // every catalog package that fits; true when none failed.
     if name == "--all" {
@@ -1750,27 +1767,249 @@ pub fn is_app(name: &str) -> bool {
 }
 
 /// Installed packages that are runnable, by name (for the start menus).
-/// `installed_apps`' answer and when it was made (ms): the desktop asks every
-/// few frames, and listing the root + reading each package's manifest took
-/// ~150 ms -- a visible stutter each time. `install` clears it.
-static mut APPS_CACHE: Option<(u64, Vec<alloc::string::String>)> = None;
-const APPS_CACHE_MS: u64 = 5_000;
+/// `installed_apps`' answer: the desktop asks once a second, and listing the
+/// root reads the disk (measured 20 ms - 1.3 s on QEMU's IDE; the manifests
+/// cost more) on the frame -- a visible stutter each time it was redone. It is
+/// kept until something changes a `pkg-*` folder: `install` here, or a write /
+/// mkdir / delete / rename of one through vfs (`vfs::note_change`).
+static mut APPS_CACHE: Option<Vec<alloc::string::String>> = None;
 
 pub fn installed_apps() -> Vec<alloc::string::String> {
-    let now = crate::arch::timer::now_ms();
-    if let Some((t, v)) = unsafe { (*&raw const APPS_CACHE).as_ref() } {
-        if now.wrapping_sub(*t) < APPS_CACHE_MS {
-            return v.clone();
-        }
+    if let Some(v) = unsafe { (*&raw const APPS_CACHE).as_ref() } {
+        return v.clone();
     }
     let out = installed_apps_scan();
-    unsafe { *&raw mut APPS_CACHE = Some((now, out.clone())) };
+    unsafe { *&raw mut APPS_CACHE = Some(out.clone()) };
     out
 }
 
 /// Forget the cached app list (a package was installed or removed).
 pub fn apps_changed() {
-    unsafe { *&raw mut APPS_CACHE = None };
+    unsafe {
+        *&raw mut APPS_CACHE = None;
+        *&raw mut META_CACHE = None;
+    }
+}
+
+// ── Start-menu facts for installed apps ─────────────────────────────────────
+// Both desktops file an installed package under one of their own menu
+// categories, with an icon, instead of a catch-all "Installed" list. The
+// manifest (`pkg-<name>/Ling.toml`, [spirit] or [package]) may say so itself:
+//   category = "Games"            (a menu name, or a freedesktop one: AudioVideo, Network, Game, Utility, ...)
+//   icon = "assets/icon.png"      (PNG / SVG / BMP, relative to the package)
+// Without them the category is guessed from the name, manifest keywords and
+// description (and the catalog's), and the icon is the first of icon.png /
+// icon.svg / assets/icon.* / logo.* -- else the registry's avatar for the
+// package, saved beside it at install (or at the next sync) as `.lingfu-icon.png`.
+
+/// The menus' categories, in the order a guess prefers them on a tie.
+pub const MENU_CATS: [&str; 8] = ["Games", "Finance", "Sound & Video", "Graphics", "Internet", "Development", "System", "Accessories"];
+
+/// Words that point at each of MENU_CATS (lowercase, whole words).
+const CAT_WORDS: [&[&str]; 8] = [
+    &["game", "games", "gaming", "arcade", "puzzle", "rpg", "mmo", "mmorpg", "shooter", "platformer", "racing", "flight", "adventure", "roguelike", "chess", "cards", "multiplayer"],
+    &["finance", "financial", "wallet", "cryptocurrency", "crypto", "coin", "money", "bank", "banking", "budget", "miner", "mining", "ledger", "blockchain"],
+    &["audio", "music", "sound", "video", "media", "player", "daw", "synth", "synthesizer", "midi", "karaoke", "podcast", "radio", "movie", "movies", "audiovideo", "recorder", "mixer", "streaming"],
+    &["graphics", "image", "images", "paint", "painting", "draw", "drawing", "art", "photo", "photos", "3d", "render", "renderer", "svg", "pixel", "anime", "diffusion", "modeler", "modelling", "modeling", "sprite", "animation"],
+    &["web", "browser", "internet", "network", "chat", "messenger", "messaging", "email", "mail", "http", "social", "irc", "p2p", "ftp", "download", "downloader", "rss", "online"],
+    &["development", "dev", "programming", "compiler", "ide", "code", "coder", "coding", "debugger", "language", "sdk", "lsp", "repl", "interpreter", "toolchain", "vcs", "git"],
+    &["system", "monitor", "admin", "administration", "disk", "backup", "terminal", "shell", "settings", "os", "driver", "drivers", "benchmark", "sysinfo", "process"],
+    &["accessories", "accessory", "utility", "utilities", "office", "notes", "calculator", "clock", "calendar", "text", "editor", "productivity", "todo", "timer"],
+];
+
+/// Freedesktop / common category names, to a menu category.
+fn cat_alias(v: &str) -> Option<&'static str> {
+    Some(match v {
+        "game" | "games" => "Games",
+        "audiovideo" | "audio" | "video" | "sound & video" | "sound and video" | "multimedia" | "music" => "Sound & Video",
+        "network" | "internet" | "web" => "Internet",
+        "development" | "programming" | "dev" => "Development",
+        "graphics" => "Graphics",
+        "system" | "settings" => "System",
+        "finance" => "Finance",
+        "office" | "utility" | "accessories" | "education" | "science" => "Accessories",
+        _ => return None,
+    })
+}
+
+/// (category, icon path) per installed app; cleared with APPS_CACHE (any
+/// `pkg-*` write, so saving an avatar refreshes it too).
+static mut META_CACHE: Option<alloc::collections::BTreeMap<alloc::string::String, (alloc::string::String, alloc::string::String)>> = None;
+
+/// The menu category and icon (a vfs path, "" for none) of installed app `name`.
+pub fn app_meta(name: &str) -> (alloc::string::String, alloc::string::String) {
+    let cache = unsafe { &mut *&raw mut META_CACHE };
+    if let Some(m) = cache.as_ref().and_then(|c| c.get(name)) {
+        return m.clone();
+    }
+    let m = app_meta_scan(name);
+    cache.get_or_insert_with(alloc::collections::BTreeMap::new).insert(alloc::string::String::from(name), m.clone());
+    m
+}
+
+/// A manifest value: `key = "text"` (or `"key" = ...`) -> text, `key = ["a", "b"]` -> "a b".
+fn toml_value(toml: &str, key: &str) -> Option<alloc::string::String> {
+    for line in toml.lines() {
+        let l = line.trim();
+        let Some(rest) = l.strip_prefix(key).or_else(|| l.strip_prefix('"').and_then(|q| q.strip_prefix(key)).and_then(|r| r.strip_prefix('"'))) else { continue };
+        let Some(v) = rest.trim_start().strip_prefix('=') else { continue };
+        let v = v.split(" #").next().unwrap_or("").trim();
+        let mut out = alloc::string::String::new();
+        for part in v.trim_matches(|c| c == '[' || c == ']').split(',') {
+            let p = part.trim().trim_matches('"').trim_matches('\'');
+            if !p.is_empty() {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(p);
+            }
+        }
+        return Some(out);
+    }
+    None
+}
+
+/// Score `text`'s words against CAT_WORDS (weight `w` each) into `score`.
+fn score_words(text: &str, w: u32, score: &mut [u32; 8]) {
+    let low = text.to_ascii_lowercase();
+    for word in low.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if word.is_empty() {
+            continue;
+        }
+        for (i, words) in CAT_WORDS.iter().enumerate() {
+            if words.contains(&word) {
+                score[i] += w;
+            }
+        }
+    }
+}
+
+fn best(s: &[u32; 8]) -> Option<&'static str> {
+    let mut bi = 0;
+    for i in 1..8 {
+        if s[i] > s[bi] {
+            bi = i;
+        }
+    }
+    if s[bi] > 0 { Some(MENU_CATS[bi]) } else { None }
+}
+
+/// The manifest file names lingfu and the registry accept (fu.ling-lang.org publish.ling).
+const MANIFESTS: [&str; 5] = ["ลิงฟู.toml", "灵符.toml", "Ling.toml", "霊符.toml", "영부.toml"];
+/// The icon keys and conventional icon paths the registry looks for, in its order.
+const ICON_KEYS: [&str; 5] = ["icon", "图标", "ไอคอน", "アイコン", "아이콘"];
+const ICON_PATHS: [&str; 10] =
+    ["images/icon.svg", "images/icon.png", "icon.svg", "icon.png", "assets/icon.svg", "assets/icon.png", "logo.svg", "logo.png", "assets/logo.svg", "assets/logo.png"];
+/// Category keys (the same languages).
+const CAT_KEYS: [&str; 7] = ["category", "categories", "分类", "หมวดหมู่", "カテゴリ", "카테고리", "분류"];
+
+fn read_manifest(name: &str) -> alloc::string::String {
+    for m in MANIFESTS {
+        if let Some(b) = crate::vfs::read(&alloc::format!("pkg-{name}/{m}")) {
+            return alloc::string::String::from_utf8_lossy(&b).into_owned();
+        }
+    }
+    alloc::string::String::new()
+}
+
+fn app_meta_scan(name: &str) -> (alloc::string::String, alloc::string::String) {
+    use alloc::string::String;
+    let toml = read_manifest(name);
+    let get = |k: &str| toml_value(&toml, k).unwrap_or_default();
+
+    // the category: the manifest's own, else the best word match
+    let mut cat: Option<&'static str> = None;
+    for key in CAT_KEYS {
+        let v = get(key);
+        if v.is_empty() {
+            continue;
+        }
+        for one in core::iter::once(v.as_str()).chain(v.split(' ')) {
+            let one = one.trim().to_ascii_lowercase();
+            cat = MENU_CATS.iter().copied().find(|c| c.eq_ignore_ascii_case(&one)).or_else(|| cat_alias(&one));
+            if cat.is_some() {
+                break;
+            }
+        }
+        if cat.is_none() {
+            let mut s = [0u32; 8];
+            score_words(&v, 1, &mut s);
+            cat = best(&s);
+        }
+        if cat.is_some() {
+            break;
+        }
+    }
+    if cat.is_none() {
+        let mut s = [0u32; 8];
+        score_words(&name.replace('-', " "), 3, &mut s);
+        score_words(&get("keywords"), 3, &mut s);
+        score_words(&get("description"), 1, &mut s);
+        if synced() {
+            if let Some((_, _, d)) = entries().into_iter().find(|(n, _, _)| n == name) {
+                score_words(&d, 1, &mut s);
+            }
+        }
+        cat = best(&s);
+    }
+    let icon = own_icon(name, &toml).or_else(|| saved_avatar(name)).unwrap_or_default();
+    (String::from(cat.unwrap_or("Accessories")), icon)
+}
+
+/// Where the registry's avatar for a package is kept, inside its folder
+/// (`.png` or `.svg`, as the registry served it).
+const AVATAR: &str = ".lingfu-icon";
+
+fn saved_avatar(name: &str) -> Option<alloc::string::String> {
+    ["png", "svg"].iter().map(|e| alloc::format!("pkg-{name}/{AVATAR}.{e}")).find(|p| crate::vfs::exists(p))
+}
+
+/// The package's own icon file (manifest icon key, else a conventional path).
+fn own_icon(name: &str, toml: &str) -> Option<alloc::string::String> {
+    let dir = alloc::format!("pkg-{name}");
+    let named = ICON_KEYS
+        .iter()
+        .filter_map(|k| toml_value(toml, k))
+        .filter(|v| !v.is_empty() && !v.contains("..") && !v.starts_with('/'))
+        .map(|v| alloc::format!("{dir}/{}", v.trim_start_matches("./")));
+    named.chain(ICON_PATHS.iter().map(|c| alloc::format!("{dir}/{c}"))).find(|p| crate::vfs::exists(p))
+}
+
+/// Packages whose avatar was already asked for this boot (one try each).
+static mut AVATAR_TRIED: Option<alloc::collections::BTreeSet<alloc::string::String>> = None;
+
+/// Save the registry's avatar for installed package `name` as its menu icon,
+/// unless it carries its own or already has one. Official registry only.
+pub fn fetch_avatar(name: &str) {
+    if repo_override().is_some() || !is_installed(name) {
+        return;
+    }
+    if saved_avatar(name).is_some() || own_icon(name, &read_manifest(name)).is_some() {
+        return;
+    }
+    let tried = unsafe { (&mut *&raw mut AVATAR_TRIED).get_or_insert_with(alloc::collections::BTreeSet::new) };
+    if !tried.insert(alloc::string::String::from(name)) {
+        return;
+    }
+    // the registry's order (models/avatars.ling): an uploaded picture, then the
+    // one made from the manifest's icon at publish; most packages have neither
+    let mut buf = alloc::vec![0u8; 256 * 1024];
+    for (remote, ext) in [("png", "png"), ("svg", "svg"), ("auto.png", "png")] {
+        let Some(n) = fetch_official(&alloc::format!("/avatars/pkg-{name}.{remote}"), &mut buf) else { continue };
+        let body = &buf[..n];
+        // (an error page is neither: a PNG signature, or SVG that isn't an HTML page)
+        let ok = if ext == "png" {
+            body.starts_with(b"\x89PNG")
+        } else {
+            crate::drivers::image::looks_svg(body) && !body.windows(5).take(512).any(|w| w.eq_ignore_ascii_case(b"<html"))
+        };
+        if n > 8 && ok {
+            if crate::vfs::write(&alloc::format!("pkg-{name}/{AVATAR}.{ext}"), body) {
+                printf(alloc::format!("lingfu: saved the menu icon for {name}\n"));
+            }
+            return;
+        }
+    }
 }
 
 fn installed_apps_scan() -> Vec<alloc::string::String> {

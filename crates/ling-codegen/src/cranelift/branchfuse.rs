@@ -29,7 +29,7 @@
 //! silently emitting a read of a skipped definition.
 
 use super::numtype::NumberTypes;
-use super::translate::{i64_as_f64, translate_op, translate_op_int, truthy_of, TransCtx};
+use super::translate::{translate_op, translate_op_f64, translate_op_int, truthy_of, TransCtx};
 use cranelift::codegen::ir::BlockArg;
 use cranelift::prelude::*;
 use cranelift_frontend::FunctionBuilder;
@@ -394,6 +394,35 @@ fn resolve_operand_depth(
     }
 }
 
+/// Branch on a fused condition tree: to `then` when it holds, else to `els`.
+/// `&&`/`||` jump straight to the target once decided, with no joined flag to
+/// re-test.
+pub(crate) fn emit_branch(
+    node: &CondNode,
+    then: Block,
+    els: Block,
+    builder: &mut FunctionBuilder,
+    ctx: &TransCtx,
+) {
+    match node {
+        CondNode::And(l, r) | CondNode::Or(l, r) => {
+            let rhs = builder.create_block();
+            if matches!(node, CondNode::And(..)) {
+                emit_branch(l, rhs, els, builder, ctx);
+            } else {
+                emit_branch(l, then, rhs, builder, ctx);
+            }
+            builder.switch_to_block(rhs);
+            builder.seal_block(rhs);
+            emit_branch(r, then, els, builder, ctx);
+        },
+        _ => {
+            let c = emit_condition(node, builder, ctx);
+            builder.ins().brif(c, then, &[], els, &[]);
+        },
+    }
+}
+
 /// Emit a fused condition tree, returning an `i1` suitable for `brif`.
 /// Comparisons run natively (no boxed bool, no select); `&&`/`||` keep real
 /// short-circuit control flow; leaves fall back to the ordinary truthiness
@@ -411,10 +440,8 @@ pub(crate) fn emit_condition(
                 builder.ins().icmp(cc, a, b)
             },
             CmpKind::Float(cc) => {
-                let av = translate_op(lhs, builder, ctx);
-                let bv = translate_op(rhs, builder, ctx);
-                let a = i64_as_f64(builder, av);
-                let b = i64_as_f64(builder, bv);
+                let a = translate_op_f64(lhs, builder, ctx);
+                let b = translate_op_f64(rhs, builder, ctx);
                 builder.ins().fcmp(cc, a, b)
             },
         },

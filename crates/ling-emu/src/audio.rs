@@ -237,6 +237,10 @@ pub fn push_stereo_32k(samples: &[(i16, i16)]) {
 fn ensure_thread() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
+        // LING_EMU_SILENT: automated runs keep audio pacing but make no sound
+        if std::env::var_os("LING_EMU_SILENT").is_some() {
+            set_volume(0.0);
+        }
         let ring = ring().clone();
         std::thread::spawn(move || {
             use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};

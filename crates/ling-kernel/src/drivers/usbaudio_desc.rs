@@ -173,9 +173,15 @@ fn rd24(d: &[u8], o: usize) -> u32 {
     d[o] as u32 | (d[o + 1] as u32) << 8 | (d[o + 2] as u32) << 16
 }
 
-/// Walk a full configuration descriptor and pick the best playback stream.
-/// `Err` says why nothing usable was found (shown in the boot log).
-pub fn parse_config(cfg: &[u8]) -> Result<StreamPlan, &'static str> {
+/// Everything a configuration descriptor says about audio.
+struct Walk {
+    ents: Vec<Entity>,
+    alts: Vec<AltInfo>,
+    ac_ifaces: Vec<(u8, bool)>,
+    saw_audio: bool,
+}
+
+fn walk(cfg: &[u8]) -> Walk {
     let mut ents: Vec<Entity> = Vec::new();
     let mut alts: Vec<AltInfo> = Vec::new();
     let mut ac_ifaces: Vec<(u8, bool)> = Vec::new();
@@ -250,6 +256,13 @@ pub fn parse_config(cfg: &[u8]) -> Result<StreamPlan, &'static str> {
         }
         off += len;
     }
+    Walk { ents, alts, ac_ifaces, saw_audio }
+}
+
+/// Walk a full configuration descriptor and pick the best playback stream.
+/// `Err` says why nothing usable was found (shown in the boot log).
+pub fn parse_config(cfg: &[u8]) -> Result<StreamPlan, &'static str> {
+    let Walk { ents, alts, ac_ifaces, saw_audio } = walk(cfg);
     if !saw_audio {
         return Err("no audio interface");
     }
@@ -465,6 +478,153 @@ fn sink_type(ents: &[Entity], ac: u8, terminal: u8) -> u16 {
         }
     }
     0
+}
+
+/// A recording stream: an AudioStreaming alternate setting whose data
+/// endpoint is isochronous IN (the 26c: interface 2 alt 1, EP 0x82, 2 ch of
+/// 24 bits in 4-byte subslots, from mic/line inputs 1 and 2).
+#[derive(Clone, Copy, Debug)]
+pub struct CapturePlan {
+    pub uac: u8,
+    pub ac_iface: u8,
+    pub iface: u8,
+    pub alt: u8,
+    pub channels: u8,
+    pub subslot: u8,
+    pub bits: u8,
+    pub data_ep: IsoEndpoint,
+    /// UAC1: the endpoint has a sampling-frequency control.
+    pub ep_freq_control: bool,
+    /// 48 kHz is listed (UAC1) / left to the clock (UAC2).
+    pub rate_ok: bool,
+    /// UAC2: the stream terminal's clock source (0 = unknown).
+    pub clock_id: u8,
+    pub clock_controls: u8,
+    /// The input terminal type feeding the stream (0x0201 microphone, 0x0603 line...).
+    pub source_type: u16,
+}
+
+impl CapturePlan {
+    pub fn frame_bytes(&self) -> u32 {
+        self.channels as u32 * self.subslot as u32
+    }
+}
+
+/// The best recording stream of a configuration (48 kHz, then 2 channels,
+/// then resolution), None when the device cannot record.
+pub fn parse_capture(cfg: &[u8]) -> Option<CapturePlan> {
+    let Walk { ents, alts, ac_ifaces, .. } = walk(cfg);
+    let mut best: Option<(i32, CapturePlan)> = None;
+    for a in &alts {
+        // an OUT endpoint means this is a playback alt (its IN one is feedback)
+        if a.eps.iter().any(|e| e.attrs & 3 == 1 && !e.is_in()) {
+            continue;
+        }
+        let Some(data) = a.eps.iter().find(|e| e.attrs & 3 == 1 && e.is_in() && e.usage() != 1).copied() else {
+            continue;
+        };
+        if a.format_type != 1 || !a.pcm || !(1..=4).contains(&a.subslot) || a.channels == 0 {
+            continue;
+        }
+        let ac_iface = ac_ifaces.iter().find(|x| x.1 == a.uac2).or(ac_ifaces.first()).map(|x| x.0).unwrap_or(0);
+        let mut sp = StreamPlan {
+            uac: if a.uac2 { 2 } else { 1 },
+            ac_iface,
+            iface: a.iface,
+            alt: a.alt,
+            channels: a.channels,
+            subslot: a.subslot,
+            bits: if a.bits == 0 { a.subslot * 8 } else { a.bits },
+            data_ep: data,
+            fb_ep: None,
+            ep_freq_control: false,
+            rates: a.rates.clone(),
+            rate_min: a.rate_min,
+            rate_max: a.rate_max,
+            clock_id: 0,
+            clock_controls: 0,
+            clock_selector: None,
+            terminal: a.terminal,
+            sink_type: 0,
+            candidates: 0,
+        };
+        // UAC2 rates live on the clock (GET_RANGE, the driver's business)
+        let rate_ok = a.uac2 || sp.rate_listed(48_000);
+        if a.uac2 {
+            resolve_clock(&ents, ac_iface, a.terminal, &mut sp);
+        }
+        let plan = CapturePlan {
+            uac: sp.uac,
+            ac_iface,
+            iface: a.iface,
+            alt: a.alt,
+            channels: sp.channels,
+            subslot: sp.subslot,
+            bits: sp.bits,
+            data_ep: data,
+            ep_freq_control: !a.uac2 && a.ep_cs_attrs & 1 != 0,
+            rate_ok,
+            clock_id: sp.clock_id,
+            clock_controls: sp.clock_controls,
+            source_type: source_type(&ents, ac_iface, a.terminal),
+        };
+        let mut score = if rate_ok { 10_000 } else { 0 };
+        score += match plan.channels {
+            2 => 1000,
+            c if c > 2 => 800,
+            _ => 600,
+        };
+        score += plan.bits as i32;
+        if best.as_ref().is_none_or(|(s, _)| score > *s) {
+            best = Some((score, plan));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// The input terminal at the far end of a capture stream's chain: the
+/// stream's terminal is a USB-streaming output terminal; walk its sources.
+fn source_type(ents: &[Entity], ac: u8, terminal: u8) -> u16 {
+    let Some(ot) = find(ents, ac, terminal) else { return 0 };
+    let mut id = ot.source;
+    for _ in 0..16 {
+        match find(ents, ac, id) {
+            Some(e) if e.subtype == AC_INPUT_TERMINAL => return e.term_type,
+            Some(e) if e.source != 0 => id = e.source,
+            _ => break,
+        }
+    }
+    0
+}
+
+/// Decode `bytes` of captured frames (`channels` x `subslot`-byte slots,
+/// little-endian, MSB-justified) into stereo f32 (-1..1) appended to `out`:
+/// channels 1/2 as left/right, a mono stream on both. Returns frames decoded.
+pub fn capture_to_f32(bytes: &[u8], channels: usize, subslot: usize, out: &mut Vec<f32>) -> usize {
+    let fb = channels * subslot;
+    if fb == 0 || !(1..=4).contains(&subslot) {
+        return 0;
+    }
+    let scale = 1.0 / (1u64 << (subslot * 8 - 1)) as f32;
+    let sh = 32 - subslot as u32 * 8;
+    let sample = |o: usize| -> f32 {
+        let mut v: u32 = 0;
+        for k in 0..subslot {
+            v |= (bytes[o + k] as u32) << (8 * k);
+        }
+        // sign-extend from subslot*8 bits
+        (((v << sh) as i32) >> sh) as f32 * scale
+    };
+    let frames = bytes.len() / fb;
+    out.reserve(frames * 2);
+    for f in 0..frames {
+        let o = f * fb;
+        let l = sample(o);
+        let r = if channels > 1 { sample(o + subslot) } else { l };
+        out.push(l);
+        out.push(r);
+    }
+    frames
 }
 
 pub fn terminal_name(t: u16) -> &'static str {
@@ -756,6 +916,44 @@ mod tests {
         assert_eq!(p.sink_type, 0x0301);
         assert_eq!(p.candidates, 1);
         assert_eq!(p.frame_bytes(), 16);
+    }
+
+    #[test]
+    fn studio26c_capture() {
+        let c = parse_capture(&studio26c()).unwrap();
+        assert_eq!(c.uac, 2);
+        assert_eq!((c.iface, c.alt), (2, 1));
+        assert_eq!((c.channels, c.subslot, c.bits), (2, 4, 24));
+        assert_eq!(c.data_ep.addr, 0x82);
+        assert!(c.data_ep.is_in());
+        assert_eq!(c.data_ep.mps(), 200);
+        assert_eq!(c.data_ep.interval, 1);
+        assert_eq!(c.clock_id, 41);
+        assert_eq!(c.source_type, 0x0201); // microphone
+        assert_eq!(c.frame_bytes(), 8);
+        // the playback choice is unchanged
+        assert_eq!(parse_config(&studio26c()).unwrap().iface, 1);
+    }
+
+    #[test]
+    fn qemu_no_capture() {
+        assert!(parse_capture(&qemu_usb_audio()).is_none());
+    }
+
+    #[test]
+    fn capture_decode() {
+        // 2 ch x 4-byte subslots, 24 bits MSB-justified: +0.5 / -0.25, then -1 / ~+1
+        let b = [0u8, 0, 0, 0x40, 0, 0, 0, 0xE0, 0, 0, 0, 0x80, 0, 0, 0xFF, 0x7F];
+        let mut v = Vec::new();
+        assert_eq!(capture_to_f32(&b, 2, 4, &mut v), 2);
+        assert_eq!(v[0], 0.5);
+        assert_eq!(v[1], -0.25);
+        assert_eq!(v[2], -1.0);
+        assert!(v[3] > 0.99);
+        // mono 16-bit goes to both sides
+        let mut m = Vec::new();
+        capture_to_f32(&[0x00, 0x40], 1, 2, &mut m);
+        assert_eq!(m, alloc::vec![0.5, 0.5]);
     }
 
     #[test]

@@ -111,6 +111,31 @@ pub fn set_twofa_required(on: bool) -> bool {
 /// 6-digit code right after it ("hunter2123456", for scripts and clients with no prompt); with the
 /// setting off the password alone is enough.
 fn password_login(uname: &str, secret: &str) -> bool {
+    let ok = timed_check(|| password_login_inner(uname, secret));
+    // an SSH sign-in unlocks the encrypted drives like the desktop's does
+    #[cfg(target_arch = "x86_64")]
+    if ok {
+        crate::diskcrypt::unlock_with_password(uname, secret);
+    }
+    ok
+}
+
+/// A password check (an Argon2id hash, ~0.3 s, on another core), logged with how many frames the
+/// screen drew meanwhile -- it should keep drawing, not freeze for the check.
+fn timed_check(f: impl FnOnce() -> bool) -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    let (t0, f0) = (crate::arch::timer::now_us(), crate::lingapp::PRESENTED_FRAMES.load(Relaxed));
+    let ok = f();
+    let (dt, df) = (crate::arch::timer::now_us().saturating_sub(t0), crate::lingapp::PRESENTED_FRAMES.load(Relaxed).saturating_sub(f0));
+    log(alloc::format!("sshd: password checked in {} ms; the screen drew {} frames meanwhile\n", dt / 1000, df).as_bytes());
+    ok
+}
+
+fn password_login_inner(uname: &str, secret: &str) -> bool {
+    if crate::fs::seckey::enabled(uname) {
+        // the key is at the machine: only password + code (verify_login) will do
+        return twofa_required() && users::verify_login(uname, secret);
+    }
     if twofa_required() {
         users::verify_login(uname, secret)
     } else {
@@ -150,15 +175,52 @@ fn kbdint_ask(sess: &mut Session, name: &str, instruction: &str, prompt: &str) -
     }
 }
 
+/// A keyboard-interactive round with no prompts: the client just shows `name` + `instruction`
+/// (OpenSSH prints them) and answers with an empty response.
+fn kbdint_note(sess: &mut Session, name: &str, instruction: &str) {
+    let mut m = Vec::new();
+    m.push(MSG_USERAUTH_INFO_REQUEST);
+    put_string(&mut m, name.as_bytes());
+    put_string(&mut m, instruction.as_bytes());
+    put_string(&mut m, b"");
+    put_u32(&mut m, 0);
+    if !sess.send(&m) {
+        return;
+    }
+    while let Some(msg) = sess.recv() {
+        match msg.first().copied() {
+            Some(MSG_IGNORE) | Some(MSG_DEBUG) => {},
+            _ => return,
+        }
+    }
+}
+
 /// keyboard-interactive login: the password, then -- for an account with two-factor sign-in on, when
 /// the setting asks for it -- "Verification code:". The code is asked for whether or not the password
 /// was right, so a wrong password can't be told apart from a wrong code.
 fn kbdint_login(sess: &mut Session, uname: &str) -> bool {
     let Some(pw) = kbdint_ask(sess, "", "", "Password: ") else { return false };
-    let pw_ok = !pw.is_empty() && users::verify(uname, &pw);
+    let pw_ok = !pw.is_empty() && timed_check(|| users::verify(uname, &pw));
     let needs_code = twofa_required() && crate::fs::twofa::enabled(uname);
+    // A security key cannot be touched over SSH: such an account comes in only
+    // with its authenticator code as the second factor.
+    if crate::fs::seckey::enabled(uname) && !needs_code {
+        log(b"sshd: refused -- the account signs in with a security key (turn on two-factor codes for SSH)\n");
+        // say so on the connecting side instead of a bare "Permission denied"
+        kbdint_note(
+            sess,
+            "Security key account",
+            "This account signs in with a USB security key. Log in with a security key on YOUR computer instead (ssh-keygen -t ed25519-sk, or -t ecdsa-sk), then allow it once at the LingOS PC with a touch of this account's key. Or, on the LingOS PC, open Settings > Sign-in and turn on two-factor codes: SSH then asks for the password, then the 6-digit code.",
+        );
+        return false;
+    }
     if !needs_code {
         // no second factor to ask for (none set up, or the setting is off): the password decides
+        // (an SSH sign-in unlocks the encrypted drives like the desktop's does)
+        #[cfg(target_arch = "x86_64")]
+        if pw_ok {
+            crate::diskcrypt::unlock_with_password(uname, &pw);
+        }
         return pw_ok;
     }
     let wait = crate::fs::twofa::locked_for_ms(uname);
@@ -169,7 +231,200 @@ fn kbdint_login(sess: &mut Session, uname: &str) -> bool {
         return false;
     };
     let code_ok = crate::fs::twofa::check(uname, code.trim());
+    if pw_ok && !code_ok {
+        // The password was right, so whoever this is knows it: say why the code was refused
+        // instead of a bare "Password:" again (a right code can fail on a wrong clock, a lockout,
+        // or a code used once already).
+        let left = crate::fs::twofa::locked_for_ms(uname);
+        let why = if left > 0 {
+            alloc::format!("Too many wrong codes: every code, even a right one, is refused for another {} s. Wait, then use the newest code.", left.div_ceil(1000))
+        } else if crate::fs::twofa::last_was_replay() {
+            String::from("That code was used already (each code works once). Wait for the next one.")
+        } else {
+            let clock = alloc::format!(
+                "LingOS's clock reads {} UTC ({}).",
+                crate::clock::now_utc_string(),
+                if crate::clock::from_network() { "from a time server" } else { "the PC's own clock -- no time server answered" }
+            );
+            match crate::fs::twofa::diagnose(uname, code.trim()) {
+                Some(off) => {
+                    let (m, dir) = (off.unsigned_abs() / 60, if off > 0 { "ahead of" } else { "behind" });
+                    alloc::format!("The code is from the right authenticator entry, but its time is about {m} min {dir} LingOS's clock. {clock} Set the clock on the device that runs the authenticator app to automatic time, or fix this PC's clock.")
+                },
+                None => alloc::format!("The code is not from this account's key at any time in the last or next day: the authenticator entry is from an older 2FA setup (every setup makes a new key). Try your other LingOS entries, or turn 2FA off and set it up again. {clock}"),
+            }
+        };
+        log(alloc::format!("sshd: two-factor code refused for {uname}: {why}\n").as_bytes());
+        kbdint_note(sess, "Two-factor code refused", &why);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if pw_ok && code_ok {
+        crate::diskcrypt::unlock_with_password(uname, &pw);
+    }
     pw_ok && code_ok
+}
+
+// ── publickey with a security key on the client (RFC 4252 §7, PROTOCOL.u2f) ──
+
+/// SSH_MSG_USERAUTH_BANNER: OpenSSH prints it on the connecting side.
+fn banner(sess: &mut Session, text: &str) {
+    let mut m = Vec::new();
+    m.push(MSG_USERAUTH_BANNER);
+    put_string(&mut m, text.as_bytes());
+    put_string(&mut m, b"");
+    sess.send(&m);
+}
+
+/// Who is connecting, for the approval box.
+struct Peer {
+    ip: String,
+    version: String,
+}
+
+enum PkResult {
+    /// USERAUTH_SUCCESS was sent.
+    Success,
+    /// PK_OK was sent: the client signs next.
+    PkOk,
+    /// Answer with USERAUTH_FAILURE.
+    Failure,
+}
+
+/// The person at the LingOS PC decides about a key that is not approved yet.
+/// Polls the request while the desktop keeps drawing (this is the sshd task;
+/// `yield_now` hands the CPU back between looks). Some(request id) = allowed.
+fn wait_approval(sess: &mut Session, uname: &str, peer: &Peer, kind: ling_fido::ssh::Kind, blob: &[u8]) -> Option<u32> {
+    use crate::fs::sshkeys::{self, ReqState};
+    let id = match sshkeys::request(uname, &peer.ip, kind, blob, &peer.version) {
+        Ok(id) => id,
+        Err(why) => {
+            log(b"sshd: approval not asked: ");
+            log(why.as_bytes());
+            log(b"\n");
+            banner(sess, &alloc::format!("{why}\n"));
+            return None;
+        },
+    };
+    banner(
+        sess,
+        &alloc::format!(
+            "This security key ({} {}) is new to {uname}@LingOS.\nWaiting for approval on the LingOS PC: touch your security key there. ({} s)\n",
+            kind.short(),
+            ling_fido::ssh::fingerprint(blob),
+            sshkeys::APPROVE_TIMEOUT_MS / 1000
+        ),
+    );
+    loop {
+        match sshkeys::state(id) {
+            ReqState::Waiting => {},
+            ReqState::Approved => {
+                banner(sess, "Approved at the LingOS PC.\n");
+                return Some(id);
+            },
+            ReqState::Denied => {
+                banner(sess, "Denied at the LingOS PC.\n");
+                sshkeys::cancel(id);
+                return None;
+            },
+            ReqState::TimedOut => {
+                banner(sess, "Nobody approved it at the LingOS PC in time.\n");
+                sshkeys::cancel(id);
+                return None;
+            },
+            ReqState::Gone => return None,
+        }
+        if !netstack::tcp_established_h(sess.handle) {
+            log(b"sshd: the client left while its key waited for approval\n");
+            sshkeys::cancel(id);
+            return None;
+        }
+        crate::proc::sched::yield_now();
+    }
+}
+
+/// A `publickey` USERAUTH_REQUEST (`msg[p..]` starts at its boolean). Only
+/// OpenSSH security keys (`sk-ssh-ed25519@openssh.com`,
+/// `sk-ecdsa-sha2-nistp256@openssh.com`), only for accounts with a security
+/// key here (`sshkeys::gate`), and a key not seen before is first allowed at
+/// the desktop with a touch of that account's key. `approved` carries an
+/// approval given on this connection's query until the client's signature
+/// proves it holds the key; only then is the key stored.
+fn publickey_login(sess: &mut Session, msg: &[u8], mut p: usize, user: &[u8], sid: &[u8; 32], peer: &Peer, approved: &mut Option<(Vec<u8>, u32)>) -> PkResult {
+    use crate::fs::sshkeys;
+    use ling_fido::ssh as sk;
+    let uname = core::str::from_utf8(user).unwrap_or("");
+    let Some(&has_sig) = msg.get(p) else { return PkResult::Failure };
+    p += 1;
+    let (Some(alg), Some(blob)) = (get_string(msg, &mut p), get_string(msg, &mut p)) else { return PkResult::Failure };
+    let Some(kind) = sk::Kind::from_alg(alg) else {
+        // plain key files (ssh-ed25519, RSA...) are not taken: no touch proves a person is there
+        log(b"sshd: publickey: ");
+        log(alg);
+        log(b" is not a security key -- not accepted\n");
+        return PkResult::Failure;
+    };
+    if sk::parse_public_key(blob).map(|k| k.kind) != Some(kind) {
+        log(b"sshd: publickey: malformed security-key public key\n");
+        return PkResult::Failure;
+    }
+    if !sshkeys::gate(uname) {
+        log(b"sshd: publickey refused -- the account has no security key here to approve SSH keys with\n");
+        return PkResult::Failure;
+    }
+    let known = sshkeys::is_approved(uname, blob);
+    let approved_here = approved.as_ref().is_some_and(|(b, _)| b == blob);
+    if has_sig == 0 {
+        // the query: "would this key do?"
+        if !known && !approved_here {
+            let Some(id) = wait_approval(sess, uname, peer, kind, blob) else { return PkResult::Failure };
+            *approved = Some((blob.to_vec(), id));
+        }
+        let mut r = Vec::new();
+        r.push(MSG_USERAUTH_PK_OK);
+        put_string(&mut r, alg);
+        put_string(&mut r, blob);
+        sess.send(&r);
+        // the client's own key now waits for its owner's touch
+        sess.patient = true;
+        return PkResult::PkOk;
+    }
+    let Some(sig) = get_string(msg, &mut p) else { return PkResult::Failure };
+    sess.patient = false;
+    let data = sk::signed_data(sid, user, alg, blob);
+    let s = match sk::verify(blob, &data, sig) {
+        Ok(s) => s,
+        Err(e) => {
+            log(b"sshd: publickey signature refused: ");
+            log(e.words().as_bytes());
+            log(b"\n");
+            return PkResult::Failure;
+        },
+    };
+    let uv = if s.user_verified() { " + fingerprint/PIN" } else { "" };
+    if known {
+        if let Err(why) = sshkeys::record_use(uname, blob, s.counter, s.user_verified()) {
+            banner(sess, &alloc::format!("{why}\n"));
+            return PkResult::Failure;
+        }
+    } else {
+        // signed without asking first: the signature is already proven, ask now
+        let id = match approved.as_ref() {
+            Some((b, id)) if b == blob => *id,
+            _ => match wait_approval(sess, uname, peer, kind, blob) {
+                Some(id) => id,
+                None => return PkResult::Failure,
+            },
+        };
+        *approved = None;
+        if !sshkeys::commit(id, uname, blob, s.counter, s.user_verified()) {
+            log(b"sshd: the approval was gone or could not be stored\n");
+            return PkResult::Failure;
+        }
+    }
+    sess.authed = true;
+    sess.send(&[MSG_USERAUTH_SUCCESS]);
+    log(alloc::format!("sshd: security-key auth OK for {uname} ({} {}, touch{uv})\n", kind.short(), sk::fingerprint(blob)).as_bytes());
+    PkResult::Success
 }
 
 // SSH message numbers (RFC 4253/4252/4254).
@@ -186,6 +441,9 @@ const MSG_KEX_ECDH_REPLY: u8 = 31;
 const MSG_USERAUTH_REQUEST: u8 = 50;
 const MSG_USERAUTH_FAILURE: u8 = 51;
 const MSG_USERAUTH_SUCCESS: u8 = 52;
+const MSG_USERAUTH_BANNER: u8 = 53;
+/// publickey: "this key would do, sign with it" (shares 60 with INFO_REQUEST)
+const MSG_USERAUTH_PK_OK: u8 = 60;
 const MSG_USERAUTH_INFO_REQUEST: u8 = 60;
 const MSG_USERAUTH_INFO_RESPONSE: u8 = 61;
 const MSG_GLOBAL_REQUEST: u8 = 80;
@@ -328,11 +586,60 @@ struct Session {
     k_s2c: [u8; 64],   // server->client key (main[0..32] || header[32..64])
     k_c2s: [u8; 64],   // client->server key
     authed: bool,      // signed in: idle is fine, the session lasts while TCP does
+    patient: bool,     // waiting on a touch at the client's own security key: allow a longer quiet spell
     peer_window: u64,  // bytes the client still accepts on our channel
     deferred: Vec<Vec<u8>>, // messages read while waiting for window space
+    /// An interactive program (`claude`) holding the session, and our channel to stream its output on.
+    tty: Option<crate::drivers::sshline::TtyRef>,
+    tty_chan: u32,
+    /// The interactive program has ended: `recv` returned None for that, not for a lost client.
+    tty_ended: bool,
 }
 
 impl Session {
+    /// Send what the interactive program wrote (as much as the client's window takes now --
+    /// never waiting: this runs inside `ensure`, so it must not read the socket itself).
+    fn tty_flush(&mut self) {
+        let Some(t) = self.tty.clone() else { return };
+        let data: Vec<u8> = {
+            let mut tb = t.borrow_mut();
+            if tb.output.is_empty() {
+                return;
+            }
+            let room = self.peer_window.min(16 * 1024) as usize;
+            if room == 0 {
+                return;
+            }
+            // '\n' -> "\r\n" for the client's pty; stop at `room` bytes of converted text
+            let mut out = Vec::new();
+            let mut used = 0usize;
+            for &b in tb.output.iter() {
+                let need = if b == b'\n' { 2 } else { 1 };
+                if out.len() + need > room {
+                    break;
+                }
+                if b == b'\n' {
+                    out.push(b'\r');
+                }
+                out.push(b);
+                used += 1;
+            }
+            tb.output.drain(..used);
+            out
+        };
+        let mut off = 0;
+        while off < data.len() {
+            let end = (off + 1024).min(data.len());
+            self.peer_window -= (end - off) as u64;
+            let mut r = Vec::new();
+            r.push(MSG_CHANNEL_DATA);
+            put_u32(&mut r, self.tty_chan);
+            put_string(&mut r, &data[off..end]);
+            self.send(&r);
+            off = end;
+        }
+    }
+
     fn new(handle: usize) -> Session {
         Session {
             handle,
@@ -344,8 +651,12 @@ impl Session {
             k_s2c: [0; 64],
             k_c2s: [0; 64],
             authed: false,
+            patient: false,
             peer_window: 1 << 20,
             deferred: Vec::new(),
+            tty: None,
+            tty_chan: 0,
+            tty_ended: false,
         }
     }
 
@@ -355,7 +666,21 @@ impl Session {
         let mut idle = 0;
         while self.rx.len() < n {
             let mut tmp = [0u8; 4096];
-            let got = netstack::tcp_read_h(self.handle, &mut tmp, 2_000_000);
+            // an interactive program (claude) streams output while the user is quiet: look
+            // for it every 20 ms instead of sleeping 2 s on the socket
+            let wait = if self.tty.is_some() { 20_000 } else { 2_000_000 };
+            let got = netstack::tcp_read_h(self.handle, &mut tmp, wait);
+            if self.tty.is_some() {
+                self.tty_flush();
+                // the program finished and all its output went out: back to the shell loop (the
+                // partial packet, if any, stays in rx -- recv starts it again next time)
+                let finished = self.tty.as_ref().is_some_and(|t| { let t = t.borrow(); t.done && t.output.is_empty() });
+                if finished && got == 0 {
+                    self.tty = None;
+                    self.tty_ended = true;
+                    return false;
+                }
+            }
             if got == 0 {
                 if !netstack::tcp_established_h(self.handle) {
                     return false; // the client went away
@@ -364,7 +689,7 @@ impl Session {
                     continue; // a signed-in shell may sit idle as long as it likes
                 }
                 idle += 1;
-                if idle > 8 {
+                if idle > if self.patient { 45 } else { 8 } {
                     return false;
                 }
                 continue;
@@ -683,8 +1008,23 @@ pub fn serve(budget_us: u64) -> Result<(), &'static str> {
     // installer created) -- a passwordless login is not offered.
     let mut username = String::new();
     let mut attempts = 0u32;
+    // publickey: OpenSSH offers every key it has, one after another; those are
+    // counted apart so a few plain keys can't use up the password tries
+    let mut pk_attempts = 0u32;
+    let peer = Peer {
+        ip: netstack::tcp_remote_h(handle).map(|(ip, _)| alloc::format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])).unwrap_or_else(|| String::from("?")),
+        version: String::from_utf8_lossy(&v_c).into_owned(),
+    };
+    // an approval given on a query, until the client's signed request proves the key
+    let mut approved: Option<(Vec<u8>, u32)> = None;
+    let drop_approval = |a: &Option<(Vec<u8>, u32)>| {
+        if let Some((_, id)) = a {
+            crate::fs::sshkeys::cancel(*id);
+        }
+    };
     loop {
         let Some(msg) = sess.recv() else {
+            drop_approval(&approved);
             netstack::tcp_close_h(handle);
             return Err("disconnected during auth");
         };
@@ -703,6 +1043,29 @@ pub fn serve(budget_us: u64) -> Result<(), &'static str> {
                 let _service = get_string(&msg, &mut p);
                 let method = get_string(&msg, &mut p).unwrap_or(b"").to_vec();
                 let uname = core::str::from_utf8(&user).unwrap_or("");
+                if method == b"publickey" {
+                    match publickey_login(&mut sess, &msg, p, &user, &h, &peer, &mut approved) {
+                        PkResult::Success => {
+                            username = uname.to_string();
+                            break;
+                        },
+                        PkResult::PkOk => continue,
+                        PkResult::Failure => {
+                            pk_attempts += 1;
+                            let mut r = Vec::new();
+                            r.push(MSG_USERAUTH_FAILURE);
+                            put_string(&mut r, b"publickey,keyboard-interactive,password");
+                            r.push(0);
+                            sess.send(&r);
+                            if pk_attempts >= 20 {
+                                drop_approval(&approved);
+                                netstack::tcp_close_h(handle);
+                                return Err("too many publickey failures");
+                            }
+                            continue;
+                        },
+                    }
+                }
                 if method == b"keyboard-interactive" {
                     // the password, then the authenticator code: asked as separate prompts, so
                     // ssh / sftp / scp / WinSCP / FileZilla all show a normal "Verification code:" box
@@ -732,10 +1095,11 @@ pub fn serve(budget_us: u64) -> Result<(), &'static str> {
                 attempts += 1;
                 let mut r = Vec::new();
                 r.push(MSG_USERAUTH_FAILURE);
-                put_string(&mut r, b"keyboard-interactive,password");
+                put_string(&mut r, b"publickey,keyboard-interactive,password");
                 r.push(0); // partial success = false
                 sess.send(&r);
                 if attempts >= 6 {
+                    drop_approval(&approved);
                     netstack::tcp_close_h(handle);
                     return Err("too many auth failures");
                 }
@@ -745,12 +1109,14 @@ pub fn serve(budget_us: u64) -> Result<(), &'static str> {
                 sess.send(&[MSG_REQUEST_FAILURE]);
             },
             Some(MSG_DISCONNECT) => {
+                drop_approval(&approved);
                 netstack::tcp_close_h(handle);
                 return Ok(());
             },
             _ => {},
         }
     }
+    drop_approval(&approved);
 
     // 6. Session channel + interactive shell.
     run_channel(&mut sess, &username);
@@ -765,11 +1131,16 @@ fn run_channel(sess: &mut Session, username: &str) {
     let mut peer_chan: u32 = 0;
     let my_chan: u32 = 0;
     let mut have_channel = false;
-    let mut line: Vec<u8> = Vec::new();
     let mut banner_sent = false;
     // Per-session working directory (lingfs path, no leading slash; "" = root).
     // Kept local so an SSH session doesn't move the console shell's CWD.
     let mut cwd = alloc::format!("home/{username}");
+    // the zsh-style line editor (sshline.rs): history from ~/.lsh_history, `cd -` target,
+    // whether the last command worked (the prompt arrow turns red if not)
+    let mut ed = crate::drivers::sshline::Editor::new(crate::drivers::sshline::load_history(username));
+    let mut prev_cwd = cwd.clone();
+    let mut last_ok = true;
+    let mut tail = String::new();
     let mut sftp: Option<crate::drivers::sftp::Sftp> = None;
     // channel data taken since our last window grant
     let mut consumed: u32 = 0;
@@ -780,7 +1151,14 @@ fn run_channel(sess: &mut Session, username: &str) {
         } else {
             match sess.recv() {
                 Some(m) => m,
+                // an interactive program (claude) finished: back to the prompt
+                None if sess.tty_ended => {
+                    sess.tty_ended = false;
+                    tail = show_prompt(sess, peer_chan, username, &cwd, last_ok);
+                    continue;
+                },
                 None => {
+                    crate::drivers::sshline::save_history(username, ed.history());
                     if let Some(s) = sftp.as_mut() {
                         s.finish();
                     }
@@ -827,7 +1205,20 @@ fn run_channel(sess: &mut Session, username: &str) {
                 let rtype = get_string(&msg, &mut p).unwrap_or(b"").to_vec();
                 let want_reply = msg.get(p).copied().unwrap_or(0) != 0;
                 p += 1;
+                let rd32 = |o: usize| -> u32 { if o + 4 <= msg.len() { u32::from_be_bytes([msg[o], msg[o + 1], msg[o + 2], msg[o + 3]]) } else { 0 } };
+                // terminal size: window-change is (cols, rows, ..) right here; pty-req has TERM first
+                if rtype == b"window-change" && rd32(p) > 0 {
+                    ed.cols = rd32(p) as usize;
+                    if let Some(t) = sess.tty.as_ref() {
+                        let mut t = t.borrow_mut();
+                        t.cols = rd32(p) as u16;
+                        t.rows = rd32(p + 4) as u16;
+                    }
+                }
                 let arg = get_string(&msg, &mut p).unwrap_or(b"").to_vec();
+                if rtype == b"pty-req" && rd32(p) > 0 {
+                    ed.cols = rd32(p) as usize;
+                }
                 let ok = match rtype.as_slice() {
                     b"shell" | b"exec" | b"pty-req" | b"env" | b"window-change" => have_channel,
                     b"subsystem" => have_channel && arg == b"sftp" && sftp.is_none(),
@@ -845,15 +1236,24 @@ fn run_channel(sess: &mut Session, username: &str) {
                 match rtype.as_slice() {
                     b"shell" if !banner_sent => {
                         banner_sent = true;
-                        channel_write(sess, peer_chan, b"\r\n  LingOS SSH -- welcome, ");
-                        channel_write(sess, peer_chan, username.as_bytes());
-                        channel_write(sess, peer_chan, b"\r\n  type 'help' for commands\r\n");
+                        use crate::drivers::ansi;
+                        let welcome = alloc::format!(
+                            "\r\n  {}  {}welcome, {}{}{}\r\n  {}type 'help' for commands -- Tab completes, Up/Down history, a && b, cd -{}\r\n",
+                            ansi::gradient("LingOS SSH"),
+                            ansi::DIM,
+                            ansi::fg(ansi::GREEN),
+                            username,
+                            ansi::RESET,
+                            ansi::DIM,
+                            ansi::RESET
+                        );
+                        channel_write(sess, peer_chan, welcome.as_bytes());
                         // the message of the day (motd set <file> / motd clear)
                         if let Some(m) = crate::motd::get() {
                             channel_write(sess, peer_chan, b"\r\n");
                             channel_write_text(sess, peer_chan, &m);
                         }
-                        send_prompt(sess, peer_chan, &cwd);
+                        tail = show_prompt(sess, peer_chan, username, &cwd, true);
                     },
                     b"exec" => {
                         // `ssh host command`: run it, report, close
@@ -898,33 +1298,97 @@ fn run_channel(sess: &mut Session, username: &str) {
                     }
                     continue;
                 }
-                for &b in &data {
-                    if b == b'\r' || b == b'\n' {
-                        channel_write(sess, peer_chan, b"\r\n");
-                        let cmd = core::str::from_utf8(&line).unwrap_or("").trim().to_string();
-                        line.clear();
-                        if run_cmd(sess, peer_chan, &cmd, username, &mut cwd) {
+                // an interactive program (claude) has the session: its input, raw
+                if let Some(t) = sess.tty.as_ref() {
+                    t.borrow_mut().input.extend_from_slice(&data);
+                    continue;
+                }
+                use crate::drivers::sshline::Key;
+                let mut i = 0;
+                while i < data.len() {
+                    let b = data[i];
+                    i += 1;
+                    match ed.key(b) {
+                        Key::None => {},
+                        Key::Redraw => {
+                            let r = ed.render(&tail);
+                            channel_write(sess, peer_chan, &r);
+                        },
+                        Key::Echo(c) => {
+                            let mut u = [0u8; 4];
+                            channel_write(sess, peer_chan, c.encode_utf8(&mut u).as_bytes());
+                        },
+                        Key::Bell => channel_write(sess, peer_chan, b"\x07"),
+                        Key::Line(l) => {
+                            channel_write(sess, peer_chan, b"\r\n");
+                            match run_line(sess, peer_chan, &l, username, &mut cwd, &mut prev_cwd, ed.history(), ed.cols) {
+                                LineEnd::Logout => {
+                                    crate::drivers::sshline::save_history(username, ed.history());
+                                    close_channel(sess, peer_chan);
+                                    return;
+                                },
+                                LineEnd::Program => {
+                                    // the program owns the session now; the rest of this packet is its input
+                                    if let Some(t) = sess.tty.as_ref() {
+                                        t.borrow_mut().input.extend_from_slice(&data[i..]);
+                                    }
+                                    break;
+                                },
+                                LineEnd::Done(ok) => {
+                                    last_ok = ok;
+                                    crate::drivers::sshline::save_history(username, ed.history());
+                                    tail = show_prompt(sess, peer_chan, username, &cwd, last_ok);
+                                },
+                            }
+                        },
+                        Key::Interrupt => {
+                            channel_write(sess, peer_chan, b"^C\r\n");
+                            tail = show_prompt(sess, peer_chan, username, &cwd, last_ok);
+                        },
+                        Key::Eof => {
+                            channel_write(sess, peer_chan, b"logout\r\n");
+                            crate::drivers::sshline::save_history(username, ed.history());
                             close_channel(sess, peer_chan);
                             return;
-                        }
-                        send_prompt(sess, peer_chan, &cwd);
-                    } else if b == 0x7f || b == 0x08 {
-                        if line.pop().is_some() {
-                            channel_write(sess, peer_chan, b"\x08 \x08");
-                        }
-                    } else if b == 0x03 {
-                        // Ctrl+C: drop the line
-                        line.clear();
-                        channel_write(sess, peer_chan, b"^C\r\n");
-                        send_prompt(sess, peer_chan, &cwd);
-                    } else if b == 0x04 && line.is_empty() {
-                        // Ctrl+D on an empty line: log out
-                        channel_write(sess, peer_chan, b"logout\r\n");
-                        close_channel(sess, peer_chan);
-                        return;
-                    } else if (0x20..0x7f).contains(&b) {
-                        line.push(b);
-                        channel_write(sess, peer_chan, &[b]); // echo
+                        },
+                        Key::Clear => {
+                            channel_write(sess, peer_chan, b"\x1b[2J\x1b[H");
+                            tail = show_prompt(sess, peer_chan, username, &cwd, last_ok);
+                            let r = ed.render(&tail);
+                            channel_write(sess, peer_chan, &r);
+                        },
+                        Key::Tab => {
+                            let (start, word) = ed.word_before();
+                            let (done, list) = crate::drivers::sshline::complete(&word, ed.in_command_word(), &cwd, username);
+                            if let Some(w) = done {
+                                ed.replace_word(start, &w);
+                            } else if list.is_empty() {
+                                channel_write(sess, peer_chan, b"\x07");
+                            } else {
+                                // the candidates in columns, then the prompt and line again
+                                use crate::drivers::ansi;
+                                let wmax = list.iter().map(|s| ansi::width(s)).max().unwrap_or(1) + 2;
+                                let per = (ed.cols.max(20) / wmax).max(1);
+                                let mut s = String::from("\r\n");
+                                for (k, c) in list.iter().take(200).enumerate() {
+                                    let col = if c.ends_with('/') { ansi::BLUE } else { ansi::ROYGBIV[k % 6] };
+                                    s.push_str(&ansi::paint(col, c));
+                                    for _ in ansi::width(c)..wmax {
+                                        s.push(' ');
+                                    }
+                                    if (k + 1) % per == 0 {
+                                        s.push_str("\r\n");
+                                    }
+                                }
+                                if list.len() > 200 {
+                                    s.push_str(&alloc::format!("\r\n... and {} more", list.len() - 200));
+                                }
+                                channel_write(sess, peer_chan, s.as_bytes());
+                                tail = show_prompt(sess, peer_chan, username, &cwd, last_ok);
+                            }
+                            let r = ed.render(&tail);
+                            channel_write(sess, peer_chan, &r);
+                        },
                     }
                 }
             },
@@ -1034,11 +1498,91 @@ fn channel_write_text(sess: &mut Session, chan: u32, data: &[u8]) {
     channel_write(sess, chan, &out);
 }
 
-fn send_prompt(sess: &mut Session, chan: u32, cwd: &str) {
-    let mut p = String::from("lingos:/");
-    p.push_str(cwd);
-    p.push_str("$ ");
+/// The zsh-style two-line prompt (sshline::prompt); returns its last line, which the
+/// editor redraws with the input.
+fn show_prompt(sess: &mut Session, chan: u32, user: &str, cwd: &str, ok: bool) -> String {
+    let (head, tail) = crate::drivers::sshline::prompt(user, cwd, ok);
+    let mut p = head;
+    p.push_str("\r\n");
+    p.push_str(&tail);
     channel_write(sess, chan, p.as_bytes());
+    tail
+}
+
+/// Whether the last `run_cmd` worked (LingOS commands have no exit status: see
+/// sshline::looks_failed). For `&&` and the prompt's red arrow.
+static mut LAST_OK: bool = true;
+
+enum LineEnd {
+    /// Ran; the last piece worked or not.
+    Done(bool),
+    Logout,
+    /// An interactive program (claude) took the session over.
+    Program,
+}
+
+/// One input line: `a ; b && c` pieces, `cd -`, `history`, `clear`, interactive programs,
+/// everything else through `run_cmd`.
+fn run_line(sess: &mut Session, chan: u32, line: &str, user: &str, cwd: &mut String, prev: &mut String, hist: &[String], cols: usize) -> LineEnd {
+    use crate::drivers::sshline;
+    let mut ok = true;
+    for (piece, need_ok) in sshline::split_chain(line) {
+        if need_ok && !ok {
+            continue; // `a && b` with a failed: b does not run (a `; c` after it still does)
+        }
+        let (name, arg) = match piece.find(' ') {
+            Some(i) => (&piece[..i], piece[i + 1..].trim()),
+            None => (piece.as_str(), ""),
+        };
+        if name == "cd" && arg == "-" {
+            let target = prev.clone();
+            if target.is_empty() || crate::vfs::is_dir(&target) {
+                *prev = core::mem::replace(cwd, target);
+                channel_write_text(sess, chan, alloc::format!("/{cwd}\n").as_bytes());
+                ok = true;
+            } else {
+                channel_write_text(sess, chan, b"cd: -: no previous directory\n");
+                ok = false;
+            }
+            continue;
+        }
+        if name == "history" {
+            let mut s = String::new();
+            let start = hist.len().saturating_sub(50);
+            for (k, h) in hist.iter().enumerate().skip(start) {
+                s.push_str(&alloc::format!("{}{:>5}{}  {h}\n", crate::drivers::ansi::DIM, k + 1, crate::drivers::ansi::RESET));
+            }
+            channel_write_text(sess, chan, s.as_bytes());
+            ok = true;
+            continue;
+        }
+        if name == "clear" {
+            channel_write(sess, chan, b"\x1b[2J\x1b[H");
+            ok = true;
+            continue;
+        }
+        if let Some(start) = sshline::program(name) {
+            let tty = alloc::rc::Rc::new(core::cell::RefCell::new(sshline::Tty { input: Vec::new(), output: Vec::new(), done: false, cols: cols as u16, rows: 24 }));
+            sess.tty = Some(tty.clone());
+            sess.tty_chan = chan;
+            if start(arg, user, cwd, tty) {
+                return LineEnd::Program;
+            }
+            sess.tty = None;
+            channel_write_text(sess, chan, alloc::format!("{name}: could not start\n").as_bytes());
+            ok = false;
+            continue;
+        }
+        let before = cwd.clone();
+        if run_cmd(sess, chan, &piece, user, cwd) {
+            return LineEnd::Logout;
+        }
+        ok = unsafe { LAST_OK };
+        if name == "cd" && *cwd != before {
+            *prev = before;
+        }
+    }
+    LineEnd::Done(ok)
 }
 
 /// Join a path argument against the session CWD into a lingfs path (no leading
@@ -1073,8 +1617,10 @@ fn run_cmd(sess: &mut Session, chan: u32, cmd: &str, username: &str, cwd: &mut S
         Some(i) => (&cmd[..i], cmd[i + 1..].trim()),
         None => (cmd, ""),
     };
+    unsafe { LAST_OK = true };
     // files, machine info, desktop control, motd (sshcmds.rs); the rest below and the Pi console
     if let Some(out) = crate::drivers::sshcmds::run(name, arg, username, cwd) {
+        unsafe { LAST_OK = !crate::drivers::sshline::looks_failed(name, &out) };
         channel_write_text(sess, chan, out.as_bytes());
         return false;
     }
@@ -1270,6 +1816,7 @@ fn run_cmd(sess: &mut Session, chan: u32, cmd: &str, username: &str, cwd: &mut S
             }
             #[allow(unreachable_code)]
             {
+                unsafe { LAST_OK = false };
                 let mut s = String::from(name);
                 s.push_str(": command not found (try 'help')\r\n");
                 channel_write(sess, chan, s.as_bytes());
@@ -1324,6 +1871,8 @@ extern "C" fn sshd_task() {
 /// enabled (`services::ssh_enabled`), after the NIC is up and the scheduler's
 /// main task exists.
 pub fn start() {
+    // interactive shell programs (sshline::register): `claude`
+    crate::claude::register();
     unsafe {
         SSHD_ENABLED = true;
         if SSHD_STARTED {
@@ -1334,7 +1883,9 @@ pub fn start() {
     // calling ourselves started: a full table used to leave `enabled()` true
     // (Settings said "running", the boot log said "listening") with no task
     // behind it, so port 22 stayed shut.
-    if crate::proc::sched::spawn(sshd_task as *const () as usize as u64) == u64::MAX {
+    let slot = crate::proc::sched::spawn(sshd_task as *const () as usize as u64);
+    crate::proc::sched::set_name(slot, "(SSH server)");
+    if slot == u64::MAX {
         crate::console_write(b"sshd: no free task slot -- SSH server NOT started\n");
         return;
     }

@@ -72,7 +72,7 @@ fn bar(loc: &Location, idx: u8) -> (u64, u64, u8) {
 }
 
 /// The PCI Express capability: (current gen, width), (max gen, width).
-fn pcie_link(loc: &Location) -> Option<((u8, u8), (u8, u8))> {
+pub fn pcie_link(loc: &Location) -> Option<((u8, u8), (u8, u8))> {
     if (loc.read32(0x04) >> 16) & 0x10 == 0 {
         return None; // no capability list
     }
@@ -118,7 +118,7 @@ pub fn chip_name(chipset: u32) -> &'static str {
     }
 }
 
-fn arch_name(chipset: u32) -> &'static str {
+pub fn arch_name(chipset: u32) -> &'static str {
     match chipset & 0x1F0 {
         0x160 => "Turing",
         0x170 => "Ampere",
@@ -203,8 +203,110 @@ fn mib(n: u64) -> String {
     }
 }
 
-/// The `gpu` command (console / SSH).
-pub fn command(_arg: &str) -> String {
+/// PROM: the VBIOS as the card shows it through BAR0 (1 MiB window), as nouveau's shadowrom.c.
+const NV_PROM: u64 = 0x0030_0000;
+/// The PCI config space mirror in BAR0; bit 0 of +0x50 switches the ROM shadow (nouveau
+/// nvkm_pci_rom_shadow): off while PROM is read, back on afterwards.
+const NV_PCI_ROM_SHADOW: u64 = 0x0008_8050;
+
+/// Read the VBIOS through PROM: images until the last one (at most 1 MiB). Touches one register
+/// (the ROM shadow bit), restored after.
+pub fn read_vbios(g: &Gpu) -> Result<Vec<u8>, String> {
+    if g.boot0 == 0 || g.boot0 == 0xFFFF_FFFF {
+        return Err(String::from("the card's registers are not readable"));
+    }
+    let b = g.bar0;
+    unsafe {
+        let shadow = mmio32(b, NV_PCI_ROM_SHADOW);
+        core::ptr::write_volatile((b + NV_PCI_ROM_SHADOW) as *mut u32, shadow & !1);
+        // the whole 1 MiB window (~0.3 s): reading "as far as the image chain goes" stopped at the
+        // end of the second image on the user's GA104, before the 0xE0 image that holds FWSEC
+        let mut rom = Vec::with_capacity(1 << 20);
+        while rom.len() < 1 << 20 {
+            let v = mmio32(b, NV_PROM + rom.len() as u64);
+            rom.extend_from_slice(&v.to_le_bytes());
+        }
+        // trim the tail past the image chain (the window repeats or reads as filler there)
+        let mut end = 0usize;
+        let mut at = 0usize;
+        while let Some((e, last)) = image_end(&rom, at) {
+            end = e;
+            if last || e <= at {
+                break;
+            }
+            at = e;
+        }
+        if end > 0 && end < rom.len() {
+            rom.truncate(end);
+        }
+        core::ptr::write_volatile((b + NV_PCI_ROM_SHADOW) as *mut u32, shadow);
+        if rom.get(0..2) != Some(&[0x55, 0xAA]) {
+            return Err(format!("PROM does not start with 55 AA (got {:02x?}): the ROM is not readable this way", &rom[..8.min(rom.len())]));
+        }
+        Ok(rom)
+    }
+}
+
+/// (end offset, last) of the image at `at` -- enough of the chain to know how much to read.
+fn image_end(rom: &[u8], at: usize) -> Option<(usize, bool)> {
+    let v = crate::drivers::nvvbios::Vbios::parse(rom.get(at..)?).ok()?;
+    let mut end = at;
+    let mut last = false;
+    for im in &v.images {
+        end = at + (im.base + im.size) as usize;
+        last = im.last;
+    }
+    Some((end, last))
+}
+
+/// `gpu vbios`: read the VBIOS, keep a copy on the data drive, report what the driver needs from it.
+fn vbios_command() -> String {
+    let Some(g) = probe().first() else { return String::from("gpu: no NVIDIA GPU\n") };
+    let rom = match read_vbios(g) {
+        Ok(r) => r,
+        Err(e) => return format!("gpu vbios: {e}\n"),
+    };
+    let mut s = String::new();
+    // LINGDATA is media/lingdata on the PC (fs/media.rs); media/data on older layouts
+    match ["media/lingdata", "media/data"].into_iter().find(|d| crate::vfs::exists(d)) {
+        Some(d) => {
+            let path = format!("{d}/nvidia/vbios-10de-{:04x}.rom", g.device_id);
+            let _ = crate::vfs::mkdir(&format!("{d}/nvidia"));
+            s.push_str(&format!("saved a copy to {path}: {}\n", if crate::vfs::write(&path, &rom) { "ok" } else { "FAILED" }));
+        },
+        None => s.push_str("no data drive (media/lingdata) to keep a copy of the ROM on\n"),
+    }
+    match crate::drivers::nvvbios::Vbios::parse(&rom) {
+        Ok(v) => s.push_str(&v.report()),
+        Err(e) => s.push_str(&format!("gpu vbios: {e}\n")),
+    }
+    s
+}
+
+/// The `gpu` command (console / SSH): `gpu` identifies the card, `gpu vbios` reads its VBIOS,
+/// `gpu fwsec plan|run [yes]` is stage 2 (drivers/nvfwsec.rs), `gpu gsp status|plan|run [yes]|static`
+/// is stage 3 (drivers/nvgsp.rs), `gpu gsp fbfix status|plan|run yes` gives the screen back after
+/// GSP-RM takes BAR1 (drivers/nvbar1.rs), `gpu compute status|plan|run yes` is stage 4
+/// (drivers/nvcompute.rs: RM objects, channel, AMPERE_COMPUTE_B, a first CUDA kernel); `gpu selftest`, `gpu rt [status|up|
+/// pages 2m|4k]` and `gpu auto [on|boot|off]` are the compute runtime (drivers/nvcu.rs).
+pub fn command(arg: &str) -> String {
+    if arg.trim() == "vbios" {
+        return vbios_command();
+    }
+    if let Some(rest) = arg.trim().strip_prefix("fwsec") {
+        return crate::drivers::nvfwsec::command(rest);
+    }
+    if let Some(rest) = arg.trim().strip_prefix("gsp") {
+        return crate::drivers::nvgsp::command(rest);
+    }
+    if let Some(rest) = arg.trim().strip_prefix("compute") {
+        return crate::drivers::nvcompute::command(rest);
+    }
+    // the compute runtime (drivers/nvcu.rs): gpu selftest, gpu rt ..., gpu auto ...
+    let first = arg.split_whitespace().next().unwrap_or("");
+    if matches!(first, "selftest" | "rt" | "auto") {
+        return crate::drivers::nvcu::command(arg);
+    }
     let gpus = probe();
     if gpus.is_empty() {
         return String::from("gpu: no NVIDIA GPU on the PCI bus (QEMU and VirtualBox have none: this needs the real machine)\n");

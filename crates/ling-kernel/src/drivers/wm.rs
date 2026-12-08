@@ -120,6 +120,9 @@ struct Window {
     sy: f64,
     sw: u32,
     sh: u32,
+    // Half / quarter aero-snap: `sx/sy/sw/sh` hold the floating geometry
+    // too, so dragging the window off the edge restores its old size.
+    snapped: bool,
 }
 
 const EMPTY_WINDOW: Window = Window {
@@ -144,6 +147,7 @@ const EMPTY_WINDOW: Window = Window {
     sy: 0.0,
     sw: 0,
     sh: 0,
+    snapped: false,
 };
 
 static mut WINDOWS: [Window; MAX_WINDOWS] = [EMPTY_WINDOW; MAX_WINDOWS];
@@ -156,6 +160,10 @@ static mut FRAME_NO: u32 = 0;
 static mut DRAG_WIN: i32 = -1;
 static mut GRAB_DX: f64 = 0.0;
 static mut GRAB_DY: f64 = 0.0;
+/// Where the titlebar drag began (a maximized / snapped window restores its
+/// floating size only once the pointer has really moved from here).
+static mut DRAG_X0: f64 = 0.0;
+static mut DRAG_Y0: f64 = 0.0;
 // Edge-resize drag: which window, which edge(s), and the geometry+cursor
 // captured at press so the resize is computed as a delta from the grab point.
 static mut RESIZE_WIN: i32 = -1;
@@ -1642,6 +1650,11 @@ fn z_raise(idx: usize) {
 }
 
 pub fn open(kind: u8) {
+    // the windows the shared desktop replaced (Settings, Files, the tracker, Gallery, the old
+    // browsers ...) stay shut: only the Terminal is still this window manager's
+    if kind != KIND_TERM {
+        return;
+    }
     if let Some(idx) = find_kind(kind) {
         windows()[idx].minimized = false;
         z_raise(idx);
@@ -1683,6 +1696,7 @@ pub fn open(kind: u8) {
         sy: 0.0,
         sw: 0,
         sh: 0,
+        snapped: false,
     };
     z_raise(idx);
     // The package manager syncs its catalog when it first appears (bounded
@@ -1779,6 +1793,27 @@ fn hit_maximize(w: &Window, mx: i64, my: i64) -> bool {
     mx >= bx && mx < x + dw as i64 - 2 * TITLEBAR_H as i64 && my >= y && my < y + TITLEBAR_H as i64
 }
 
+/// The Terminal's text-size buttons at the left of its title bar: "-" then
+/// "+", each a TITLEBAR_H-sized square (the same hit size as the traffic
+/// lights). `Some(-1)` / `Some(1)` for the button under the pointer.
+fn hit_zoom(w: &Window, mx: i64, my: i64) -> Option<i32> {
+    if w.kind != KIND_TERM || w.closing {
+        return None;
+    }
+    let (x, y, _, _) = deformed_rect(w);
+    let tb = TITLEBAR_H as i64;
+    if my < y || my >= y + tb || mx < x + 4 {
+        return None;
+    }
+    if mx < x + 4 + tb {
+        return Some(-1);
+    }
+    if mx < x + 4 + 2 * tb {
+        return Some(1);
+    }
+    None
+}
+
 // Resize edge bitmask.
 const RESIZE_LEFT: u8 = 1;
 const RESIZE_RIGHT: u8 = 2;
@@ -1832,11 +1867,16 @@ fn toggle_maximize(idx: usize) {
         w.tx = w.sx;
         w.ty = w.sy;
         w.maximized = false;
+        w.snapped = false;
     } else {
-        w.sx = w.px;
-        w.sy = w.py;
-        w.sw = w.w;
-        w.sh = w.h;
+        // a half-snapped window already holds its floating geometry
+        if !w.snapped {
+            w.sx = w.px;
+            w.sy = w.py;
+            w.sw = w.w;
+            w.sh = w.h;
+        }
+        w.snapped = false;
         w.px = 0.0;
         w.py = top as f64;
         w.tx = 0.0;
@@ -1908,6 +1948,15 @@ fn snap_target(mx: i64, my: i64) -> Option<((f64, f64, u32, u32), bool)> {
 /// reflows on a live resolution change; half/quarter snaps stay put).
 fn snap_apply(idx: usize, rect: (f64, f64, u32, u32), full: bool) {
     let w = &mut windows()[idx];
+    // remember the floating geometry (once: snapping a snapped window keeps
+    // the size it had before the first snap) for the drag-away restore
+    if !w.maximized && !w.snapped {
+        w.sx = w.px;
+        w.sy = w.py;
+        w.sw = w.w;
+        w.sh = w.h;
+    }
+    w.snapped = !full;
     w.px = rect.0;
     w.py = rect.1;
     w.tx = rect.0;
@@ -1943,7 +1992,6 @@ fn dock_hit(mx: i64, my: i64) -> i32 {
 /// before reading any slot getter.
 static mut SETTINGS_LOADED: bool = false;
 static mut SEED_DONE: bool = false;
-static mut BOOT_MUSIC_STARTED: bool = false;
 
 /// Read lingfs `/dns` (two dotted-quad lines: primary, secondary) and
 /// apply it, so DNS is configurable without a rebuild. Absent/garbled =
@@ -2013,13 +2061,11 @@ pub fn step(mx: i64, my: i64, buttons: u8) {
         if !SEED_DONE {
             SEED_DONE = media::seed_pelipo();
         }
-        // Start the Seraph startup loop once, as the desktop comes up (the mixer
-        // + AC97 pump are live by the first frame). Loops as background music
-        // until the Media player takes over the PCM channel.
-        if !BOOT_MUSIC_STARTED {
-            BOOT_MUSIC_STARTED = true;
-            media::play_boot_loop();
-        }
+        // (No startup music here. This used to start the looping Seraph clip on
+        // the first wm::step -- back when the native WM WAS the desktop. Now
+        // the shared Ling desktop owns the screen and wm::step only runs while
+        // the Terminal window is open, so the "boot" loop started the first
+        // time the Terminal opened and kept looping after it closed.)
         // Service a pending package-manager sync here (not on the open path):
         // the pkg window's "syncing…" frame was presented last frame, so the
         // blocking fetch now runs with real on-screen feedback, and the mouse
@@ -2147,20 +2193,18 @@ pub fn step(mx: i64, my: i64, buttons: u8) {
                             RES_PY0 = windows()[idx].py;
                             RES_W0 = windows()[idx].w;
                             RES_H0 = windows()[idx].h;
+                        } else if let Some(d) = hit_zoom(&windows()[idx], mx, my) {
+                            // the Terminal's text-size buttons (title bar, left)
+                            terminal::zoom_step(d);
                         } else if hit_titlebar(&windows()[idx], mx, my) {
-                            // Dragging a maximized window un-maximizes it and
-                            // re-anchors the restored window under the cursor.
-                            if windows()[idx].maximized {
-                                toggle_maximize(idx);
-                                let neww = windows()[idx].w as f64;
-                                windows()[idx].px = (mx as f64 - neww / 2.0).max(0.0);
-                                windows()[idx].py = TITLEBAR_MARGIN_TOP as f64 + 3.0;
-                                windows()[idx].tx = windows()[idx].px;
-                                windows()[idx].ty = windows()[idx].py;
-                            }
+                            // Dragging a maximized or snapped window restores
+                            // its floating size once the pointer moves (see
+                            // the drag tracking below); a click just focuses.
                             DRAG_WIN = idx as i32;
                             GRAB_DX = mx as f64 - windows()[idx].px;
                             GRAB_DY = my as f64 - windows()[idx].py;
+                            DRAG_X0 = mx as f64;
+                            DRAG_Y0 = my as f64;
                         } else {
                             // Click in the content area -- let the app
                             // handle it (Settings Apply/OK buttons today).
@@ -2221,11 +2265,29 @@ pub fn step(mx: i64, my: i64, buttons: u8) {
             wref.scale_w = 1.0;
             wref.scale_h = 1.0;
             wref.maximized = false; // a manual resize un-docks
+            wref.snapped = false;
         }
 
         // Titlebar move tracking + live snap preview.
-        if DRAG_WIN >= 0 {
+        if DRAG_WIN >= 0 && left {
             let idx = DRAG_WIN as usize;
+            // Pulling a maximized / snapped window off its spot: back to its
+            // floating size, re-anchored so the same fraction of the title
+            // bar stays under the pointer.
+            let wnd = &mut windows()[idx];
+            if (wnd.maximized || wnd.snapped) && wnd.sw > 0 && ((mx as f64 - DRAG_X0).abs() + (my as f64 - DRAG_Y0).abs()) > 6.0 {
+                let frac = (GRAB_DX / (wnd.w.max(1) as f64)).clamp(0.0, 1.0);
+                wnd.w = wnd.sw;
+                wnd.h = wnd.sh;
+                wnd.maximized = false;
+                wnd.snapped = false;
+                GRAB_DX = (frac * wnd.w as f64).max(8.0).min(wnd.w as f64 - 8.0);
+                GRAB_DY = GRAB_DY.min(TITLEBAR_H as f64 - 2.0);
+                wnd.px = mx as f64 - GRAB_DX;
+                wnd.py = my as f64 - GRAB_DY;
+                wnd.vx = 0.0;
+                wnd.vy = 0.0;
+            }
             let w = windows()[idx].w as f64;
             // Clamp so the titlebar always stays reachable: below the top
             // bar, at least 60px of window on-screen horizontally, and the
@@ -2390,6 +2452,15 @@ pub fn key(k: u8) {
         }
         return;
     }
+    // F11: the focused window fills the work area (again: back to its size).
+    if k == crate::drivers::keyboard::F11_KEY {
+        unsafe {
+            if !MENU_OPEN && Z_LEN > 0 {
+                toggle_maximize(Z[Z_LEN - 1]);
+            }
+        }
+        return;
+    }
     // While open, the menu captures navigation keys ahead of everything else.
     if unsafe { MENU_OPEN } {
         match k {
@@ -2416,34 +2487,63 @@ pub fn key(k: u8) {
     // Typing in any script (drivers/ime.rs): Ctrl+Space picks the input mode; printable keys go
     // through it, finished non-ASCII text reaches the window through `key_text`.
     use crate::drivers::ime;
-    if k == crate::drivers::keyboard::CTRL_SPACE {
+    if k == crate::drivers::keyboard::CTRL_SPACE || k == crate::drivers::keyboard::IME_SUPER_SPACE || k == crate::drivers::keyboard::IME_CTRL_SHIFT {
         let mut done = alloc::string::String::new();
-        ime::cycle(&mut done);
+        let sc = match k {
+            crate::drivers::keyboard::CTRL_SPACE => ime::Shortcut::CtrlSpace,
+            crate::drivers::keyboard::IME_SUPER_SPACE => ime::Shortcut::SuperSpace,
+            _ => ime::Shortcut::CtrlShift,
+        };
+        ime::shortcut(sc, &mut done);
         deliver_text(&done);
         return;
     }
-    if ime::active() || !ime::preedit().is_empty() {
-        match k {
-            0x20..=0x7E => {
-                let mut done = alloc::string::String::new();
-                ime::feed(k as char, &mut done);
+    // plain typing unless the native Terminal's command line has the caret (not its password prompts)
+    ime::begin_native();
+    use crate::drivers::keyboard as kb;
+    let ik = match k {
+        0x20..=0x7E => Some(ime::Key::Char(k as char)),
+        0x08 | 0x7F => Some(ime::Key::Backspace),
+        10 | 13 => Some(ime::Key::Enter),
+        0x1B => Some(ime::Key::Escape),
+        9 => Some(ime::Key::Tab),
+        kb::UP_ARROW => Some(ime::Key::Up),
+        kb::DOWN_ARROW => Some(ime::Key::Down),
+        kb::LEFT_ARROW => Some(ime::Key::Left),
+        kb::RIGHT_ARROW => Some(ime::Key::Right),
+        kb::PGUP_KEY => Some(ime::Key::PageUp),
+        kb::PGDN_KEY => Some(ime::Key::PageDown),
+        kb::F5_KEY..=kb::F10_KEY => Some(ime::Key::F(5 + (k - kb::F5_KEY))),
+        kb::F12_KEY => Some(ime::Key::F(12)),
+        _ => None,
+    };
+    if let Some(ik) = ik {
+        let mut done = alloc::string::String::new();
+        if let ime::Key::F(n) = ik {
+            if ime::shortcut(ime::Shortcut::FKey(n), &mut done) {
+                deliver_text(&done);
+                return;
+            }
+        }
+        match ime::key(ik, &mut done) {
+            ime::Took::Composed => {
                 deliver_text(&done);
                 return;
             },
-            0x08 => {
-                if ime::backspace() {
-                    return;
-                }
-            },
-            _ => {
-                // Enter, Tab, Esc, arrows: what is being composed is finished first
-                let mut done = alloc::string::String::new();
-                ime::flush(&mut done);
+            ime::Took::Text => {
                 deliver_text(&done);
+                return;
             },
+            // not the input method's: anything it finished goes first, then the key
+            ime::Took::Pass => deliver_text(&done),
         }
     }
     dispatch_key(k);
+}
+
+/// A candidate the input method's box was clicked on: to the focused window, as typed text.
+pub fn ime_text(s: &str) {
+    deliver_text(s);
 }
 
 /// Text from the input method: ASCII as keys (so shortcuts and line editing behave), the rest
@@ -3049,7 +3149,7 @@ fn files_key(k: u8) {
 }
 
 /// Mouse in the Files window: click selects a row, double-click (or a click
-/// on the selected row within 450ms) opens it; the path header goes up.
+/// on the selected row within the double-click time) opens it; the path header goes up.
 fn files_click(wx: i64, wy: i64, dw: u32, mx: i64, my: i64) -> bool {
     let x = (wx.max(0) as u32) + 16;
     let y = (wy.max(0) as u32) + TITLEBAR_H + 14;
@@ -3072,7 +3172,7 @@ fn files_click(wx: i64, wy: i64, dw: u32, mx: i64, my: i64) -> bool {
             let ry = y + 22 + vis as u32 * 24;
             if pt_in(mx, my, (x, ry.saturating_sub(5), row_w, 20)) {
                 let now = crate::arch::timer::now_ms();
-                let double = FM_CLICK.1 == i && now.saturating_sub(FM_CLICK.0) < 450;
+                let double = FM_CLICK.1 == i && now.saturating_sub(FM_CLICK.0) < crate::drivers::hiddigi::DBL_CLICK_MS;
                 FM_CURSOR = i;
                 FM_CLICK = (now, i);
                 if double {
@@ -3695,7 +3795,9 @@ fn draw_content_inner(slot: usize) {
         return;
     }
     if w.kind == KIND_TERM {
-        terminal::draw(x, y, dw.saturating_sub(24), dh.saturating_sub(TITLEBAR_H + 20));
+        // the Terminal paints its whole body (tab strip, screen, status strip)
+        // edge to edge inside the 1px border, LingStationX-panel style
+        terminal::draw((wx.max(0) as u32) + 1, (wy.max(0) as u32) + TITLEBAR_H, dw.saturating_sub(2), dh.saturating_sub(TITLEBAR_H + 1), 10);
         return;
     }
     if w.kind == KIND_MEDIA {
@@ -4298,6 +4400,13 @@ pub fn draw_window(slot: usize) {
     } else {
         theme::color(theme::SLOT_TITLEBAR_IDLE)
     };
+    // The Terminal wears its own colours (LingStationX panel chrome): title
+    // bar = its strip panel, border = its key colour when focused.
+    let tchrome = if w.kind == KIND_TERM { Some(terminal::chrome()) } else { None };
+    let (border, body, title_bg) = match &tchrome {
+        Some(c) => (if focused { c.accent } else { c.line }, c.back, if focused { c.panel } else { c.back }),
+        None => (border, body, title_bg),
+    };
 
     // Per-scanline shear: a parallelogram lean around the vertical center,
     // amplitude `bend`. `xoff(dy)` in pixels.
@@ -4358,27 +4467,79 @@ pub fn draw_window(slot: usize) {
 
     // Titlebar text + traffic lights (fade out as it dissolves).
     if dissolve < 0.55 {
-        let tx = (x0 + 12 + shear(6)).max(0) as u32;
+        let mut tx = (x0 + 12 + shear(6)).max(0) as u32;
+        if w.kind == KIND_TERM {
+            // text size: "-" / "+" chips at the left end of the title bar
+            let tbi = tb as i64;
+            let z = terminal::zoom();
+            for (k, glyph) in [b'-', b'+'].iter().enumerate() {
+                let bx = x0 + 4 + k as i64 * tbi + 3 + shear(tb / 2);
+                if bx < 0 {
+                    continue;
+                }
+                let at_end = (k == 0 && z <= 1) || (k == 1 && z >= 3);
+                // square outlined chips (LingCoder's A- / A+ buttons)
+                let c = tchrome.as_ref().unwrap();
+                let (cs, cy) = (tb - 10, (y0 + 5).max(0) as u32);
+                if !at_end {
+                    terminal::outline(bx as u32, cy, cs, cs, if focused { c.dim } else { c.line });
+                }
+                let gc = if at_end || !focused { c.line } else { c.text };
+                font8x8::draw_char_scaled(bx as u32 + cs / 2 - 4, cy + cs / 2 - 4, *glyph, gc, title_bg, 1);
+            }
+            tx = (x0 + 4 + 2 * tbi + 8 + shear(6)).max(0) as u32;
+        }
         let title = kind_title(w.kind);
         let ttext = if focused {
             theme::color(theme::SLOT_TITLEBAR_TEXT)
         } else {
             theme::color(theme::SLOT_DIM)
         };
-        font_unicode::draw_utf8_str(tx, (y0 + 8).max(0) as u32, locale::tr(title).as_bytes(), ttext, title_bg, locale::render_daemon());
+        let ttr = locale::tr(title);
+        match &tchrome {
+            // the Terminal's title in the design system's tile lettering
+            Some(c) if ttr.is_ascii() && !locale::render_daemon() => {
+                terminal::tile_word(tx, (y0 + 6).max(0) as u32, 16, ttr.as_bytes(), if focused { c.accent } else { c.line });
+            },
+            _ => {
+                font_unicode::draw_utf8_str(tx, (y0 + 8).max(0) as u32, ttr.as_bytes(), ttext, title_bg, locale::render_daemon());
+            },
+        }
         // maximize (green) + minimize (amber) + close (red) at the right end.
         let cyb = (y0 + tb as i64 / 2).max(0) as u32;
         let close_x = x0 + dw as i64 - tb as i64 / 2 + shear(tb / 2);
         let min_x = x0 + dw as i64 - tb as i64 - tb as i64 / 2 + shear(tb / 2);
         let max_x = x0 + dw as i64 - 2 * tb as i64 - tb as i64 / 2 + shear(tb / 2);
-        if max_x >= 0 {
-            framebuffer::back_fill_circle(max_x as u32, cyb, 6, 0x5AC06A);
-        }
-        if min_x >= 0 {
-            framebuffer::back_fill_circle(min_x as u32, cyb, 6, 0xE0A44A);
-        }
-        if close_x >= 0 {
-            framebuffer::back_fill_circle(close_x as u32, cyb, 6, 0xE0605A);
+        if let Some(c) = &tchrome {
+            // the Terminal: square outlined buttons with their glyphs
+            for (bx, col, kind) in [(max_x, 0x5AC06Au32, 0u8), (min_x, 0xE0A44A, 1), (close_x, 0xE0605A, 2)] {
+                if bx < 7 {
+                    continue;
+                }
+                let (sx, sy) = (bx as u32 - 7, cyb.saturating_sub(7));
+                let col = if focused { col } else { c.line };
+                terminal::outline(sx, sy, 14, 14, col);
+                match kind {
+                    0 => terminal::outline(sx + 4, sy + 4, 6, 6, col),
+                    1 => framebuffer::back_fill_rect(sx + 4, sy + 9, 6, 1, col),
+                    _ => {
+                        for i in 0..6 {
+                            framebuffer::back_fill_rect(sx + 4 + i, sy + 4 + i, 1, 1, col);
+                            framebuffer::back_fill_rect(sx + 9 - i, sy + 4 + i, 1, 1, col);
+                        }
+                    },
+                }
+            }
+        } else {
+            if max_x >= 0 {
+                framebuffer::back_fill_circle(max_x as u32, cyb, 6, 0x5AC06A);
+            }
+            if min_x >= 0 {
+                framebuffer::back_fill_circle(min_x as u32, cyb, 6, 0xE0A44A);
+            }
+            if close_x >= 0 {
+                framebuffer::back_fill_circle(close_x as u32, cyb, 6, 0xE0605A);
+            }
         }
     }
 

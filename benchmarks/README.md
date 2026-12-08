@@ -27,6 +27,9 @@ same inputs, same checksum) so the only variable is the language/runtime:
 
 ## Run it
 
+On Windows, `run.bat` runs all three suites with the newest `ling.exe` and
+regenerates every SVG (`run.bat 3` for a quick pass). Or one at a time:
+
 ```sh
 # from this directory (needs: ling built, python, rustc, gcc, g++, go)
 python run_benchmarks.py            # 3 runs each (best wins)
@@ -94,10 +97,19 @@ using Panda3D's `/=`, which C++ implements as reciprocal-multiply.
   see `crates/ling-codegen/`), not the tree-walking interpreter (`ling run
   --interp`, kept as the semantic reference/fallback in `src/runtime/`), which
   is far slower and not what this suite measures.
-- On the JIT, Ling is ~1.7× slower than C and ~34× faster than CPython
-  (geometric mean) — competitive with Go and within reach of Rust/C++ on most
-  workloads.
-- The gap to C/Rust is **smallest** on heavy-`sin` work (`fm_synth`), where
-  everyone is bottlenecked on `libm` — and even shows mingw's `sin()` making
-  C/C++ slower than Rust/Go here. The gap is **largest** on `fib`, where
-  function-call overhead dominates and native inlining wins.
+- On the JIT (run of 2026-12-07, ling 2030.1.54), the six core workloads come
+  out level with Rust and ~1.2x ahead of C/C++ by geometric mean,
+  and ~70x ahead of CPython. The C/C++ average leans on `fm_synth`; see the
+  `sin()` note below. Without that row Ling is ~1.1x behind C/C++.
+- **Ahead of both C++ and Rust:** `loop_sum`, `crypto_feistel`,
+  `crypto_lcg_stream`. The JIT proves the range of every integer, so `% constant`
+  needs fewer instructions than in a compiler that must allow for any `i64`.
+  `primes` beats C++ and ties Rust; `leibniz` ties both.
+- **Behind:** `fib` (calls: 1.5x Rust, 2.5x C++), `mandelbrot` (~1.15x),
+  `crypto_modexp` (1.6x Rust, though ahead of C++).
+- **The audio rows say little about C++.** They are mostly `sin()`, and mingw's
+  is about 5x slower than the Windows one Rust and Ling call. Compare those rows
+  with Rust, which is level or ahead.
+- Integers only use machine integers when proven to stay exact, so results match
+  the interpreter (`tests/fixtures/native_numbers.ling`). Earlier JITs wrapped at
+  64 bits: `30!` in a loop printed a negative number.

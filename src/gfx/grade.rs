@@ -41,9 +41,11 @@ fn cycle_slot() -> &'static Mutex<CycleState> {
     static S: OnceLock<Mutex<CycleState>> = OnceLock::new();
     S.get_or_init(|| Mutex::new(CycleState { cycle: Cycle { amount: 0.0, period: [61.0, 37.0, 23.0] }, built_at: -99.0, base_ptr: 0, lut: None }))
 }
+// seconds since the first call; runtime::now_secs is wasm-safe (std's Instant panics there)
 fn clock() -> f32 {
-    static T0: OnceLock<std::time::Instant> = OnceLock::new();
-    T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f32()
+    static T0: OnceLock<f64> = OnceLock::new();
+    let now = crate::runtime::now_secs();
+    (now - *T0.get_or_init(|| now)) as f32
 }
 /// `set_color_cycle(degrees, shadow_s, mid_s, high_s)`: 0 degrees turns it off.
 pub fn set_cycle(degrees: f32, periods: [f32; 3]) {
@@ -85,12 +87,12 @@ fn cycled(base: Arc<Vec<u32>>) -> Arc<Vec<u32>> {
         let wm = 1.0 - ws - wh;
         hue_rotate(c, ang[0] * ws + ang[1] * wm + ang[2] * wh)
     };
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     let out: Vec<u32> = {
         use rayon::prelude::*;
         base.par_iter().map(|&c| f(c)).collect()
     };
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     let out: Vec<u32> = base.iter().map(|&c| f(c)).collect();
     let out = Arc::new(out);
     st.lut = Some(out.clone());
@@ -283,7 +285,7 @@ fn grade_px(lut: &[u32], p: u32) -> u32 {
 /// Grade the frame in place (no-op while grading is off).
 pub fn apply(buf: &mut [u32]) {
     let Some(lut) = current() else { return };
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     {
         use rayon::prelude::*;
         buf.par_chunks_mut(8192).for_each(|c| {
@@ -292,7 +294,7 @@ pub fn apply(buf: &mut [u32]) {
             }
         });
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     for p in buf.iter_mut() {
         *p = grade_px(&lut, *p);
     }

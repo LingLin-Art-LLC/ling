@@ -65,6 +65,14 @@ impl Default for Camera3D {
 }
 
 impl Camera3D {
+    /// Same view?
+    pub fn same(&self, o: &Self) -> bool {
+        let k = |c: &Self| {
+            [c.cry, c.sry, c.crx, c.srx, c.cx, c.cy, c.focal, c.zdist, c.tx, c.ty, c.tz, c.crz, c.srz, c.hyp_r, c.hyp_s, c.hx, c.hy, c.hz]
+        };
+        k(self) == k(o)
+    }
+
     /// The hyperbolic warp of a world point (identity when off).
     #[inline]
     pub fn hyper(&self, wx: f32, wy: f32, wz: f32) -> (f32, f32, f32) {

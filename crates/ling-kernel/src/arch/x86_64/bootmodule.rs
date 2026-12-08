@@ -71,3 +71,36 @@ pub fn first_module() -> Option<(u32, u32)> {
         None
     }
 }
+
+/// Every boot module: its name (the module's command line) and its bytes. `KERNEL.ELF` and
+/// `LOADER.EFI` are what an install copies; `<NAME>.PAK` are the apps' files. Allocates nothing
+/// (it runs before the heap exists).
+pub fn each_module(mut f: impl FnMut(&'static str, &'static [u8])) {
+    unsafe {
+        let info_ptr = ptr::read_volatile(&raw const mb2_info_ptr);
+        if info_ptr == 0 {
+            return;
+        }
+        let total_size = ptr::read_unaligned(info_ptr as *const u32);
+        let mut offset: u32 = 8;
+        while offset + 8 <= total_size {
+            let tag_type = ptr::read_unaligned((info_ptr + offset) as *const u32);
+            let tag_size = ptr::read_unaligned((info_ptr + offset + 4) as *const u32);
+            if tag_type == 0 || tag_size < 8 {
+                break;
+            }
+            if tag_type == 3 && tag_size > 16 {
+                let base = info_ptr + offset;
+                let (start, end) = (ptr::read_unaligned((base + 8) as *const u32), ptr::read_unaligned((base + 12) as *const u32));
+                let s = core::slice::from_raw_parts((base + 16) as *const u8, (tag_size - 16) as usize);
+                let n = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+                if end > start {
+                    if let Ok(name) = core::str::from_utf8(&s[..n]) {
+                        f(name, core::slice::from_raw_parts(start as *const u8, (end - start) as usize));
+                    }
+                }
+            }
+            offset += (tag_size + 7) & !7;
+        }
+    }
+}

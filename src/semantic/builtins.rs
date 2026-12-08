@@ -1,5 +1,5 @@
 pub fn is_builtin(name: &str) -> bool {
-    if name.starts_with("daw_") || name.starts_with("fs_") || name.starts_with("dlg_") || name.starts_with("st_") || name.starts_with("px_") || name.starts_with("body_") || name.starts_with("video_") {
+    if name.starts_with("daw_") || name.starts_with("fs_") || name.starts_with("dlg_") || name.starts_with("st_") || name.starts_with("px_") || name.starts_with("body_") || name.starts_with("video_") || name.starts_with("cookie_jar_") || name.starts_with("lingjs_") || name == "http_fetch" || name == "http_last_url" || name == "http_last_header" {
         return true;
     }
     match name {
@@ -366,11 +366,15 @@ pub fn is_builtin(name: &str) -> bool {
         "ตั้งสถานะ" => true,
         "รับสถานะ" => true,
         "txm_load" => true,
+        "txm_group_tex" => true,
         "txm_tex" => true,
         "txm_groups" => true,
         "txm_draw" => true,
         "txm_quad" => true,
         "txm_tri" => true,
+        "txm_set_new" => true,
+        "txm_set_model" => true,
+        "txm_set_draw" => true,
         "텍스처메시로드" => true,
         "加载纹理网格" => true,
         "テクスチャメッシュ読込" => true,
@@ -431,6 +435,7 @@ pub fn is_builtin(name: &str) -> bool {
         "set_color_grade_mix" => true,
         "set_color_cycle" => true,
         "region_save" => true,
+        "ui_window_fade" => true,
         "region_restore" => true,
         "txm_ground_add" => true,
         "txm_ground_y" => true,
@@ -672,6 +677,9 @@ pub fn is_builtin(name: &str) -> bool {
         "rctrl" => true,
         "read_file" => true,
         "audio_glide" => true,
+        "audio_hrtf" => true,
+        "audio_chime" => true,
+        "audio_drone" => true,
         "chr" => true,
         "str_contains" => true,
         "emu_available" => true,
@@ -859,6 +867,7 @@ pub fn is_builtin(name: &str) -> bool {
         "str" => true,
         "str_ends_with" => true,
         "str_find" => true,
+        "css_sel_compile" | "css_sel_match" | "css_sel_bucket" | "css_sel_reset" | "css_sel_invalidate" => true,
         "str_len" => true,
         "str_lower" => true,
         "str_repeat" => true,

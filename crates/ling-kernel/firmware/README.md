@@ -30,3 +30,21 @@ iwlwifi loads on that machine. It is Intel's redistributable binary,
 licensed under `LICENCE.iwlwifi_firmware` (copied here from linux-firmware's
 `LICENSES/`): redistribution of the unmodified binary is allowed with that
 notice; no reverse engineering. It is not part of the Ling sources.
+
+## Intel Bluetooth (AX201's Bluetooth half, USB 8087:0026, x86-64)
+
+`ibt-19-0-4.sfi` (801 412 bytes, SHA-256
+2e6a2027b9eeb3aa94255f10752bb828077739104b8be6769c7500322edddfd6) and
+`ibt-19-0-4.ddc` (9 bytes, SHA-256
+fe272982577efdc289cfe3e8bedafca607c0b7d6c9df1aab1880e22ef930d077) are the
+unmodified files from linux-firmware (`intel/`, fetched 2026-11-24 from the
+gitlab.com/kernel-firmware/linux-firmware mirror). Linux's btintel loads them
+for Intel hw variant 0x13 (19) -- the AX201 -- under this name and under the
+WHENCE aliases ibt-19-0-0/0-1/0-3/16-4/32-0/32-1/32-4/240-1/240-4. They are
+embedded by `src/drivers/bluetooth.rs` (include_bytes!) and only sent to the
+controller after their SHA-256 matches the pin in `ling-bt/src/btintel.rs`
+(`PINS`, which also lists the other legacy-bootloader files: ibt-11/12/17/18/20,
+read from `firmware/intel/` on storage when present). Intel's redistributable
+binary, licensed under `LICENCE.ibt_firmware` (copied from linux-firmware's
+`LICENSES/`): redistribution of the unmodified binary is allowed with that
+notice; no reverse engineering. Not part of the Ling sources.

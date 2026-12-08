@@ -2,6 +2,7 @@
 
 pub mod bytecode;
 pub mod wasm;
+pub mod wasmjit;
 
 pub mod cranelift;
 

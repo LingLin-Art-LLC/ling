@@ -96,6 +96,15 @@ pub fn locate(path: &str) -> Option<String> {
 /// command line. Returns the runtime error, if one stopped it.
 pub fn run_program(prog: &ir::MirProgram, args: &[&str], root: &str) -> Option<String> {
     let owned: Vec<String> = args.iter().map(|a| String::from(*a)).collect();
+    // The folder as a real path, resolved in the caller's scope: a program
+    // found as `Programs/App/src/start.ling` from the home folder must keep its
+    // files under `home/<user>/Programs/...`, not at the top of lingfs.
+    let root = if root.is_empty() { String::new() } else { crate::vfs::resolve(root) };
+    run_resolved(prog, &owned, &root)
+}
+
+/// [`run_program`] with its folder already a real path.
+fn run_resolved(prog: &ir::MirProgram, owned: &[String], root: &str) -> Option<String> {
     let mut err = None;
     crate::lingapp::with_own_window(|| {
         // The program's relative file paths live beside it (`vfs`).
@@ -103,15 +112,13 @@ pub fn run_program(prog: &ir::MirProgram, args: &[&str], root: &str) -> Option<S
             crate::vfs::set_root(root);
         }
         crate::lingrt::run_isolated_with(|| {
-            crate::lingrt::set_args(&owned);
-            // The interpreter's environments hold values the collector cannot
-            // see: no collection until it is done.
-            crate::lingrt::gc_block(true);
+            crate::lingrt::set_args(owned);
+            // The interpreter reports its frames and constants as collector
+            // roots (interp.rs), so the program collects at each present().
             let mut it = interp::Interp::new(prog);
             it.run();
             err = it.error.take();
             drop(it);
-            crate::lingrt::gc_block(false);
             0
         });
     });
@@ -119,10 +126,17 @@ pub fn run_program(prog: &ir::MirProgram, args: &[&str], root: &str) -> Option<S
 }
 
 /// `ling run <path> [args]`: read, compile and run a program (see [`locate`]).
+/// It runs on a stack of its own like a bundled app, so Alt+Tab and the title
+/// bar's Minimize park it; running it again while it is parked goes back to it.
+/// `Ok` when it ended well or was parked.
 pub fn run_file(path: &str, args: &[&str]) -> Result<(), String> {
     let Some(found) = locate(path) else {
         return Err(format!("ling run: cannot find '{path}'"));
     };
+    let app = format!("ling:{}", crate::vfs::resolve(&found));
+    if crate::lingapp::resume_script(&app) {
+        return Ok(());
+    }
     let Some(src) = modules::read_source(&found) else {
         return Err(format!("ling run: cannot read '{found}'"));
     };
@@ -130,7 +144,16 @@ pub fn run_file(path: &str, args: &[&str]) -> Result<(), String> {
     let mut argv: Vec<&str> = Vec::with_capacity(args.len() + 1);
     argv.push(&found);
     argv.extend_from_slice(args);
-    match run_program(&prog, &argv, modules::parent(&found)) {
+    if !crate::lingapp::can_run_script() {
+        return match run_program(&prog, &argv, modules::parent(&found)) {
+            None => Ok(()),
+            Some(e) => Err(format!("ling run: {e}")),
+        };
+    }
+    let owned: Vec<String> = argv.iter().map(|a| String::from(*a)).collect();
+    let parent = modules::parent(&found);
+    let root = if parent.is_empty() { String::new() } else { crate::vfs::resolve(parent) };
+    match crate::lingapp::run_script(&app, alloc::boxed::Box::new(move || run_resolved(&prog, &owned, &root))) {
         None => Ok(()),
         Some(e) => Err(format!("ling run: {e}")),
     }

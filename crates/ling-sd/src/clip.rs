@@ -194,6 +194,7 @@ pub fn encode_chunks(clip: &Clip, e: &mut Eng, chunks: &[Chunk], clip_skip: usiz
                 }
             }
         }
+        z.host();
         for t in 0..CTX {
             unsafe { core::ptr::copy_nonoverlapping(z.px(t), out.px(ci * CTX + t), d) };
         }

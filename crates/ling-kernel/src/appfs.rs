@@ -91,3 +91,71 @@ pub fn list(path: &str, mut each: impl FnMut(&str, bool)) {
         }
     }
 }
+
+// ── app packs ──
+
+const MAX_PACKS: usize = 64;
+/// The apps whose pack the boot loader brought.
+static mut PACKS: [&str; MAX_PACKS] = [""; MAX_PACKS];
+static mut PACK_COUNT: usize = 0;
+
+fn word(d: &[u8], at: usize, n: usize) -> Option<usize> {
+    let b = d.get(at..at.checked_add(n)?)?;
+    usize::try_from(b.iter().rev().fold(0u64, |a, b| a << 8 | *b as u64)).ok()
+}
+
+/// The app a pack belongs to.
+pub fn pack_app(d: &[u8]) -> Option<&str> {
+    if d.get(..8)? != b"LINGPAK1" {
+        return None;
+    }
+    core::str::from_utf8(d.get(16..16usize.checked_add(word(d, 12, 4)?)?)?).ok()
+}
+
+/// Register a pack's files (the layout: ling's src/main.rs, `make_pack`). A damaged pack is
+/// refused before anything of it is registered. Returns the app's name.
+pub fn add_pack(d: &'static [u8]) -> Option<&'static str> {
+    if d.get(..8)? != b"LINGPAK1" {
+        return None;
+    }
+    let (files, n) = (word(d, 8, 4)?, word(d, 12, 4)?);
+    let app = core::str::from_utf8(d.get(16..16usize.checked_add(n)?)?).ok()?;
+    for keep in [false, true] {
+        let mut at = 16 + n;
+        for _ in 0..files {
+            let (len, off, size) = (word(d, at, 4)?, word(d, at + 4, 8)?, word(d, at + 12, 8)?);
+            let name = core::str::from_utf8(d.get(at + 20..(at + 20).checked_add(len)?)?).ok()?;
+            let data = d.get(off..off.checked_add(size)?)?;
+            if keep {
+                register(name, data);
+            }
+            at += 20 + len;
+        }
+    }
+    unsafe {
+        if PACK_COUNT < MAX_PACKS {
+            (*(&raw mut PACKS))[PACK_COUNT] = app;
+            PACK_COUNT += 1;
+        }
+    }
+    Some(app)
+}
+
+/// The packs the boot loader put in memory (x86; before the program starts).
+#[cfg(target_arch = "x86_64")]
+pub fn load_packs() {
+    crate::arch::bootmodule::each_module(|name, d| {
+        if name.ends_with(".PAK") {
+            add_pack(d);
+        }
+    });
+}
+
+/// Is this app part of this installation? Without any pack at all (a loader that knows none)
+/// every app is: better an app without its files than an empty desktop.
+pub fn has_app(app: &str) -> bool {
+    let p = unsafe { &(&*(&raw const PACKS))[..PACK_COUNT] };
+    // the wallet's background parts come and go with it
+    let app = if app.starts_with("iso_") { "wallet" } else { app };
+    p.is_empty() || p.contains(&app)
+}

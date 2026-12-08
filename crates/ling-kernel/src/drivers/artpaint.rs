@@ -7,7 +7,8 @@
 //! `art_sc_draw`, thumbnails, colour pickers, the brush preview) draw straight into the app window's back buffer,
 //! clipped by `px_clip`. Files go through `crate::vfs` (the app's relative paths land in its data / Projects
 //! folders), the clock is the kernel timer and the view's row loop and the 2.5D renderer's bands run on the
-//! worker cores (`crate::par`). Not on LingOS: pen tablets (WinTab), Stable Diffusion and ffmpeg video export
+//! worker cores (`crate::par`). Pen tablets come from USB HID digitizers (`drivers::hiddigi`, see
+//! `pen_pump`) instead of WinTab. Not on LingOS: Stable Diffusion and ffmpeg video export
 //! (the engine reports those in `art_error` / the export message).
 
 use alloc::boxed::Box;
@@ -108,6 +109,28 @@ pub fn app_ended(name: &str) {
     }
 }
 
+/// The USB pen's samples since the last frame (every report, not one per frame) into the studio, in the app
+/// window's pixels; strokes then follow the pen with its pressure, tilt and eraser end. Without a pen the
+/// mouse paints with simulated pressure.
+fn pen_pump() -> usize {
+    let pk = crate::drivers::hiddigi::take();
+    if pk.is_empty() {
+        return 0;
+    }
+    let st = studio();
+    st.pen_source("USB pen");
+    let n = pk.len();
+    let mapped: Vec<ling_paint::PenSample> = pk
+        .iter()
+        .map(|s| {
+            let (x, y) = crate::lingapp::screen_to_app(s.sx as f64, s.sy as f64);
+            ling_paint::PenSample { x: x as f32, y: y as f32, p: s.p, tilt: s.tilt, az: s.az, twist: s.twist, eraser: s.eraser, contact: s.contact, buttons: s.buttons }
+        })
+        .collect();
+    st.pen_feed(mapped);
+    n
+}
+
 /// The `art_*` builtins; `None` for any other name.
 pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
     if !name.starts_with(b"art_") {
@@ -115,8 +138,9 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
     }
     let name = core::str::from_utf8(name).ok()?;
     match name {
-        // WinTab pens are a Windows driver API: the mouse with simulated pressure paints instead
-        "art_tablet_open" | "art_pen_pump" => return Some(num(0.0)),
+        // WinTab is a Windows driver API; here a USB pen (drivers::hiddigi) is read instead
+        "art_tablet_open" => return Some(num(if crate::drivers::hiddigi::present() { 1.0 } else { 0.0 })),
+        "art_pen_pump" => return Some(num(pen_pump() as f64)),
         _ => {},
     }
     let vals: Vec<Val> = args.iter().map(|&v| to_val(v)).collect();

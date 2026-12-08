@@ -1309,7 +1309,7 @@ impl GfxState {
             self.distort_buf.resize(w * h, 0);
         }
         let mut src = std::mem::take(&mut self.distort_buf);
-        std::mem::swap(&mut self.buffer, &mut src);
+        std::mem::swap::<Vec<u32>>(&mut self.buffer, &mut src);
         let a = amount;
         // per-row horizontal shift + a vertical cross term
         let mut rdx = vec![0i32; h];

@@ -29,6 +29,11 @@ static mut FB: Option<FbInfo> = None;
 static mut OX: u32 = 0;
 static mut OY: u32 = 0;
 
+/// The largest screen: 2560x1600 on a PC (1440p / 1600p monitors run at
+/// their native mode), 1920x1080 on the Pi (its HDMI output and memory).
+#[cfg(target_arch = "x86_64")]
+const BACKBUFFER_MAX: usize = 2560 * 1600 * 4;
+#[cfg(not(target_arch = "x86_64"))]
 const BACKBUFFER_MAX: usize = 1920 * 1080 * 4;
 static mut BACKBUFFER: [u8; BACKBUFFER_MAX] = [0u8; BACKBUFFER_MAX];
 
@@ -210,6 +215,7 @@ pub fn set_mode(w: u32, h: u32) -> bool {
     if !dispi::present() {
         return false;
     }
+    crate::drivers::cursor_overlay::forget();
     dispi::set(w as u16, h as u16);
     fb.width = w;
     fb.height = h;
@@ -276,6 +282,17 @@ pub fn mode_dims() -> (u32, u32) {
 
 pub fn get() -> Option<FbInfo> {
     unsafe { ptr::read(&raw const FB) }
+}
+
+/// Point the screen at a new CPU address that shows the same pixels (same size and pitch): the
+/// NVIDIA driver remaps the scanout surface at another BAR1 offset once GSP-RM owns BAR1
+/// (drivers/nvbar1.rs). The caller has mapped the new address already.
+pub fn rebase(addr: u64) {
+    unsafe {
+        if let Some(f) = (*(&raw mut FB)).as_mut() {
+            f.addr = addr;
+        }
+    }
 }
 
 pub fn available() -> bool {
@@ -679,6 +696,25 @@ pub fn back_set_pixel(x: u32, y: u32, color: u32) {
     }
 }
 
+/// The back buffer's pixel at (x, y) as 0xRRGGBB (0 off-screen); for blending overlays.
+pub fn back_get_pixel(x: u32, y: u32) -> u32 {
+    let Some(fb) = get() else { return 0 };
+    if x >= fb.width || y >= fb.height {
+        return 0;
+    }
+    let bypp = fb.bpp as u32 / 8;
+    let offset = y as usize * fb.pitch as usize + x as usize * bypp as usize;
+    if offset + bypp as usize > BACKBUFFER_MAX {
+        return 0;
+    }
+    let buf = back_buf();
+    match bypp {
+        4 => u32::from_le_bytes([buf[offset], buf[offset + 1], buf[offset + 2], 0]),
+        3 => buf[offset] as u32 | (buf[offset + 1] as u32) << 8 | (buf[offset + 2] as u32) << 16,
+        _ => 0,
+    }
+}
+
 pub fn back_fill_rect(x: u32, y: u32, w: u32, h: u32, color: u32) {
     let Some(fb) = get() else { return };
     if x >= fb.width || y >= fb.height {
@@ -933,12 +969,110 @@ fn apply_hz_hint() {
 pub fn set_present_hz(hz: u32) {
     unsafe {
         HZ_HINT_DONE = true;
+        HZ_AUTO = false;
         PRESENT_HZ = hz
     };
+}
+
+/// The frame cap follows the monitor (its EDID refresh, else 60 Hz) until a
+/// rate is chosen; Settings' "Auto" puts it back.
+static mut HZ_AUTO: bool = true;
+pub fn set_present_auto() {
+    unsafe {
+        HZ_HINT_DONE = true;
+        HZ_AUTO = true;
+        PRESENT_HZ = match monitor_hz() {
+            0 => 60,
+            h => h,
+        };
+    }
+}
+pub fn present_auto() -> bool {
+    unsafe { HZ_AUTO }
 }
 pub fn present_hz() -> u32 {
     apply_hz_hint();
     unsafe { PRESENT_HZ }
+}
+
+// ── What the monitor says about itself (Settings > Display, `display_info`) ──
+// lingboot reads the EDID base block through the firmware (EFI_EDID_ACTIVE /
+// DISCOVERED) and passes: `edid=WxH@HZ` (preferred timing), `edidmm=WxH`
+// (picture size in mm), `edidmax=HZ` (range-limits top refresh) and
+// `edidname=NAME`. A BIOS / GRUB boot and QEMU's bochs display have none of
+// them: the refresh is then unknown (0) and the frame cap stays at 60 Hz.
+
+/// One `key=value` word of the boot command line.
+fn boot_word(key: &str) -> Option<alloc::string::String> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let line = crate::arch::bootmodule::cmdline().unwrap_or_default();
+        let pre = alloc::format!("{key}=");
+        return line.split_whitespace().find_map(|w| w.strip_prefix(pre.as_str())).map(alloc::string::String::from);
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = key;
+        None
+    }
+}
+
+fn pair(s: &str) -> Option<(u32, u32)> {
+    let (a, b) = s.split_once('x')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
+/// The monitor's own refresh (its preferred timing), 0 when unknown.
+pub fn monitor_hz() -> u32 {
+    edid_summary().and_then(|e| e.split('@').nth(1).and_then(|h| h.parse::<u32>().ok())).filter(|&h| (24..=500).contains(&h)).unwrap_or(0)
+}
+
+/// The monitor's native resolution (EDID preferred timing).
+pub fn monitor_native() -> Option<(u32, u32)> {
+    edid_summary().and_then(|e| e.split('@').next().and_then(pair))
+}
+
+/// The highest refresh the monitor accepts (EDID range limits), 0 when unknown.
+pub fn monitor_max_hz() -> u32 {
+    boot_word("edidmax").and_then(|h| h.parse::<u32>().ok()).filter(|&h| (24..=1000).contains(&h)).unwrap_or(0)
+}
+
+/// The monitor's picture size in mm.
+pub fn monitor_mm() -> Option<(u32, u32)> {
+    boot_word("edidmm").and_then(|s| pair(&s)).filter(|&(w, h)| w > 0 && h > 0)
+}
+
+/// The monitor's name from its EDID ("" when unknown).
+pub fn monitor_name() -> alloc::string::String {
+    boot_word("edidname").map(|n| n.replace('_', " ")).unwrap_or_default()
+}
+
+/// Colour depth of the live mode in bits per pixel.
+pub fn depth() -> u32 {
+    get().map(|f| f.bpp as u32).unwrap_or(0)
+}
+
+/// Dots per inch of the screen at the live mode: from the monitor's size in mm
+/// when the EDID gave it (a mode smaller than the panel is scaled across all
+/// of it, so it is the mode's width over the panel's width), else 96.
+pub fn dpi() -> u32 {
+    let w = width();
+    match monitor_mm() {
+        Some((wmm, _)) if w > 0 => ((w as u64 * 254 + wmm as u64 * 5) / (wmm as u64 * 10)).clamp(48, 600) as u32,
+        _ => 96,
+    }
+}
+
+/// Where the display facts come from: "EDID" (lingboot read the monitor),
+/// "VM" (bochs DISPI: QEMU / VirtualBox), else "firmware".
+pub fn info_source() -> &'static str {
+    if edid_summary().is_some() {
+        "EDID"
+    } else if dispi_capable() {
+        "VM"
+    } else {
+        "firmware"
+    }
 }
 
 /// Exchange a 0xRRGGBB patch with the 32bpp back buffer at its place (twice =
@@ -970,6 +1104,9 @@ fn swap_back_rect(t: &mut crate::drivers::screenshot::Patch) {
 pub fn present() {
     // whoever presents a full frame owns the screen: the boot screen bows out
     crate::drivers::bootscreen::end();
+    // this path draws its own pointer into the back buffer
+    #[cfg(target_arch = "x86_64")]
+    crate::drivers::cursor_overlay::forget();
     #[cfg(target_arch = "x86_64")]
     unsafe {
         let hz = PRESENT_HZ;
@@ -979,11 +1116,24 @@ pub fn present() {
             // Yield to other cooperative tasks until this frame's slot; also
             // guard against a backwards/zero clock so we can't spin forever.
             let mut spins = 0u32;
+            // the wait less what other tasks used of it is the boot core idle (per-core load)
+            let (t0, mut lent) = (crate::arch::timer::now_us(), 0u64);
             while crate::arch::timer::now_us() < next && spins < 100_000 {
+                let ty = crate::arch::timer::now_us();
                 crate::proc::sched::yield_now();
+                lent += crate::arch::smp::yield_cost(ty, crate::arch::timer::now_us());
                 spins += 1;
+                // the desktop's sounds: keep the (short) audio queue fed while waiting
+                crate::drivers::mixer::pump();
+                // nobody else needed the core: halt until close to the slot
+                let left = next.saturating_sub(crate::arch::timer::now_us());
+                if left > 300 {
+                    crate::arch::smp::idle_us(left.min(1000) - 100);
+                }
             }
             LAST_PRESENT_US = crate::arch::timer::now_us();
+            crate::arch::smp::note_idle(LAST_PRESENT_US.saturating_sub(t0).saturating_sub(lent));
+            crate::arch::smp::sample();
         }
     }
     // the native window manager's frames (the x86 Terminal loop) carry the
@@ -999,7 +1149,34 @@ pub fn present() {
         let total = (fb.pitch as usize * fb.height as usize).min(BACKBUFFER_MAX);
         let dst = fb.addr as *mut u8;
         let buf = back_buf();
-        ptr::copy_nonoverlapping(buf.as_ptr(), dst, total);
+        // the full-frame copy to video memory, in row bands over the cores
+        // (x86-64 SMP; one plain copy elsewhere): disjoint rows, plain memory
+        let pitch = (fb.pitch as usize).max(1);
+        let rows = total / pitch;
+        let (chunks, per) = crate::par::row_chunks(rows, 64);
+        let (src_a, dst_a) = (buf.as_ptr() as usize, dst as usize);
+        crate::par::for_each(chunks, &|c: usize| {
+            let (y0, y1) = (c * per, ((c + 1) * per).min(rows));
+            if y1 > y0 {
+                ptr::copy_nonoverlapping((src_a + y0 * pitch) as *const u8, (dst_a + y0 * pitch) as *mut u8, (y1 - y0) * pitch);
+            }
+        });
+        if rows * pitch < total {
+            ptr::copy_nonoverlapping(buf.as_ptr().add(rows * pitch), dst.add(rows * pitch), total - rows * pitch);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if fb.bpp == 32 && crate::drivers::screenrec::active() {
+            let (ox, oy) = (OX as usize, OY as usize);
+            let stride = fb.pitch as usize / 4;
+            // (a byte array: read it as pixels only when it happens to be aligned)
+            let (pre, px, _) = buf[..total].align_to::<u32>();
+            if pre.is_empty() {
+                let start = (oy * stride + ox).min(px.len());
+                crate::drivers::screenrec::frame(&px[start..], stride, width() as usize, height() as usize);
+            } else if let Some((shot, w, h)) = read_screen() {
+                crate::drivers::screenrec::frame(&shot, w, w, h);
+            }
+        }
     }
     // swapping again puts the frame's own pixels back: callers that do not
     // redraw the whole back buffer every frame never keep a stale notice

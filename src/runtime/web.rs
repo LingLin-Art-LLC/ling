@@ -649,7 +649,7 @@ impl AsyncJobs {
         let jobs = self.0.clone();
         let job_id = id.clone();
         async_runtime_handle().spawn(async move {
-            let client = reqwest::Client::new();
+            let client = if super::cookiejar::is_on() { super::cookiejar::client().clone() } else { reqwest::Client::new() };
             let result = client
                 .post(&url)
                 .header(reqwest::header::CONTENT_TYPE, content_type)
@@ -683,7 +683,7 @@ impl AsyncJobs {
         let jobs = self.0.clone();
         let job_id = id.clone();
         async_runtime_handle().spawn(async move {
-            let client = reqwest::Client::new();
+            let client = if super::cookiejar::is_on() { super::cookiejar::client().clone() } else { reqwest::Client::new() };
             let text = match client.get(&url).send().await {
                 Ok(resp) => resp
                     .text()
@@ -942,14 +942,19 @@ pub fn get_blocking(url: &str) -> (u16, String) {
     let handle = async_runtime_handle();
     let url = url.to_string();
     handle.block_on(async move {
-        // a browser-shaped User-Agent: many sites refuse (or strip down) requests without one
-        let client = reqwest::Client::builder()
-            .user_agent(BROWSER_UA)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        match client.get(&url).send().await {
+        if super::cookiejar::is_on() {
+            return match super::cookiejar::get_cached(&url).await {
+                Ok((status, at, h, body)) => {
+                    super::cookiejar::note_response(&at, &h);
+                    (status, super::cookiejar::body_text(body))
+                },
+                Err(_) => (0, String::new()),
+            };
+        }
+        match plain_client().get(&url).send().await {
             Ok(resp) => {
                 let status = resp.status().as_u16();
+                super::cookiejar::note_response(resp.url().as_str(), resp.headers());
                 let body = resp.text().await.unwrap_or_default();
                 (status, body)
             },
@@ -964,14 +969,16 @@ pub fn get_all_blocking(urls: &[String]) -> Vec<String> {
     let handle = async_runtime_handle();
     let urls = urls.to_vec();
     handle.block_on(async move {
-        let client = reqwest::Client::builder()
-            .user_agent(BROWSER_UA)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let jar = super::cookiejar::is_on();
         let jobs = urls.into_iter().map(|u| {
-            let client = client.clone();
             tokio::spawn(async move {
-                match client.get(&u).send().await {
+                if jar {
+                    return match super::cookiejar::get_cached(&u).await {
+                        Ok((st, _, _, body)) if st < 400 => super::cookiejar::body_text(body),
+                        _ => String::new(),
+                    };
+                }
+                match plain_client().get(&u).send().await {
                     Ok(resp) if resp.status().as_u16() < 400 => resp.text().await.unwrap_or_default(),
                     _ => String::new(),
                 }
@@ -985,7 +992,17 @@ pub fn get_all_blocking(urls: &[String]) -> Vec<String> {
     })
 }
 
-const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Horizon/1.0";
+/// One client for every plain fetch, so connections are reused. A browser-shaped
+/// User-Agent: many sites refuse (or strip down) requests without one.
+fn plain_client() -> &'static reqwest::Client {
+    static C: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(super::cookiejar::UA)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
 
 /// Fetches `url` as raw bytes (images, media) with its content type, blocking the calling
 /// thread (callers run it on a worker thread of their own). No cookies and no Referer are
@@ -994,10 +1011,11 @@ pub fn get_bytes_blocking(url: &str, max: usize) -> Result<(Vec<u8>, String), St
     let handle = async_runtime_handle();
     let url = url.to_string();
     handle.block_on(async move {
-        let client = reqwest::Client::builder()
-            .user_agent(BROWSER_UA)
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client = if super::cookiejar::is_on() {
+            super::cookiejar::client().clone()
+        } else {
+            plain_client().clone()
+        };
         let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
         let status = resp.status().as_u16();
         if status >= 400 {

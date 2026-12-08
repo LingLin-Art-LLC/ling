@@ -74,7 +74,7 @@ pub(crate) mod scratch {
 }
 
 pub use camera::Camera3D;
-pub use depth::DepthQueue;
+pub use depth::{gpu_shutdown, DepthQueue};
 pub use light::Light;
 pub use material::LingMaterial;
 pub use toon::ToonConfig;
@@ -83,6 +83,18 @@ pub use toon::ToonConfig;
 /// toon post-process leaves it exact instead of cel-quantising it.
 pub const UNLIT: u32 = 0x0100_0000;
 pub const RGB_MASK: u32 = 0x00FF_FFFF;
+
+/// Blending over a browser GPU layer (gfx/webgl_scene.rs) keeps how see-through the pixel still
+/// is (its top 7 bits); `keep` is the share of what lies below that stays visible. Always 0 natively.
+#[inline(always)]
+pub fn thru(dst: u32, keep: f32) -> u32 {
+    #[cfg(target_arch = "wasm32")]
+    if dst >> 25 != 0 {
+        return (((dst >> 25) as f32 * keep) as u32) << 25;
+    }
+    let _ = (dst, keep);
+    0
+}
 
 /// Tunable mapping for `cast_shadow`: how a blob/contact shadow's size and
 /// opacity change with the caster's height above the surface. Defaults give the
@@ -562,6 +574,62 @@ pub fn wasm_take_resize() -> Option<(usize, usize)> { PENDING_RESIZE.with(|p| p.
 pub fn wasm_ui_detach(on: bool) { UI_DETACH.with(|d| d.set(on)); }
 #[cfg(target_arch = "wasm32")]
 pub fn wasm_ui_detached() -> bool { UI_DETACH.with(|d| d.get()) }
+/// The browser's framebuffer: a `Vec<u32>` that remembers whether anything may have
+/// written to it, so an untouched layer is neither scanned nor uploaded.
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+pub struct PixBuf {
+    pub px: Vec<u32>,
+    pub touched: bool,
+}
+#[cfg(target_arch = "wasm32")]
+impl From<Vec<u32>> for PixBuf {
+    fn from(px: Vec<u32>) -> Self {
+        PixBuf { px, touched: true }
+    }
+}
+#[cfg(target_arch = "wasm32")]
+impl std::ops::Deref for PixBuf {
+    type Target = Vec<u32>;
+    fn deref(&self) -> &Vec<u32> {
+        &self.px
+    }
+}
+#[cfg(target_arch = "wasm32")]
+impl std::ops::DerefMut for PixBuf {
+    fn deref_mut(&mut self) -> &mut Vec<u32> {
+        self.touched = true;
+        &mut self.px
+    }
+}
+/// `webgl_scene::CLEAR`.
+#[cfg(target_arch = "wasm32")]
+pub const THRU_CLEAR: u32 = 0xFE00_0000;
+/// Is this draw target the GPU frame (WebGL up, not inside a UI layer)?
+#[cfg(target_arch = "wasm32")]
+pub fn wasm_gpu_frame(g: &GfxState) -> bool {
+    #[cfg(feature = "gl-web")]
+    return g.ui_layer.is_none() && webgl_scene::ready();
+    #[cfg(not(feature = "gl-web"))]
+    {
+        let _ = g;
+        false
+    }
+}
+#[cfg(target_arch = "wasm32")]
+impl GfxState {
+    /// Draw the 2-D so far and the queued 3-D into the GPU frame.
+    pub fn flush_gpu(&mut self) {
+        let queue = std::mem::take(&mut self.depth_queue);
+        self.depth_queue.set_state(self.blend, self.alpha);
+        raster::set_persp_zd(self.camera.zdist);
+        {
+            #[cfg(feature = "gl-web")]
+            queue.flush_gpu(&mut self.buffer, self.width, self.height, self.depth_test, self.zbuf_needs_clear);
+            self.zbuf_needs_clear = false;
+        }
+    }
+}
 /// ui_end in detached mode: copy the pixels this layer changed into the overlay.
 #[cfg(target_arch = "wasm32")]
 pub fn wasm_ui_overlay_put(off: &[u32], base: &[u32], vw: usize, vh: usize) {
@@ -578,15 +646,41 @@ pub fn wasm_ui_overlay_put(off: &[u32], base: &[u32], vw: usize, vh: usize) {
         o.3 = true;
     });
 }
-/// present: hand the frame's overlay to the page (None when no UI was drawn) and reset it.
+/// present: hand the frame's overlay to the page and reset it. `None` = the layer is
+/// identical to the one posted last frame (post nothing: the page keeps it);
+/// `Some(None)` = no UI was drawn this frame; `Some(Some(rgba))` = a new layer.
 #[cfg(target_arch = "wasm32")]
-pub fn wasm_ui_overlay_take() -> Option<(Vec<u8>, usize, usize)> {
+pub fn wasm_ui_overlay_take() -> Option<Option<(Vec<u8>, usize, usize)>> {
+    thread_local! {
+        static LAST: std::cell::Cell<(u64, usize, usize, bool)> = std::cell::Cell::new((0, 0, 0, false));
+    }
     UI_OVERLAY.with(|o| {
         let mut o = o.borrow_mut();
         if !o.3 {
+            // no UI this frame: tell the page once, then stay quiet
+            if LAST.with(|l| l.get().3) {
+                LAST.with(|l| l.set((0, 0, 0, false)));
+                return Some(None);
+            }
             return None;
         }
         let (w, h) = (o.1, o.2);
+        // a cheap content hash (FNV-1a over the words): an unchanged layer isn't
+        // converted, copied, transferred or repainted by the page
+        let mut hsh: u64 = 0xcbf2_9ce4_8422_2325;
+        for &c in o.0.iter() {
+            hsh = (hsh ^ c as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        o.3 = false;
+        let same = LAST.with(|l| {
+            let p = l.get();
+            p.3 && p.0 == hsh && p.1 == w && p.2 == h
+        });
+        if same {
+            o.0.iter_mut().for_each(|c| *c = 0);
+            return None;
+        }
+        LAST.with(|l| l.set((hsh, w, h, true)));
         let mut px = vec![0u8; w * h * 4];
         for (i, c) in o.0.iter_mut().enumerate() {
             let v = *c;
@@ -598,16 +692,21 @@ pub fn wasm_ui_overlay_take() -> Option<(Vec<u8>, usize, usize)> {
                 *c = 0;
             }
         }
-        o.3 = false;
-        Some((px, w, h))
+        Some(Some((px, w, h)))
     })
 }
 
-// ─── native Unicode text input (IME / non-ASCII keyboards) ──────────────────
-// minifb reports WM_CHAR code points through an InputCallback. ASCII keeps going
-// through the VK polling path, so only code points >= 0x80 are queued here.
+// ─── native Unicode text input (keyboard layouts, IME) ──────────────────────
+// minifb reports WM_CHAR code points through an InputCallback: the characters the
+// OS keyboard layout / IME actually produced (Cyrillic, AltGr, dead keys, composed
+// Hangul / kana / hanzi …). text_poll reads them from here whenever the window has
+// keyboard focus; control characters (Backspace, Enter, Ctrl+letters) are dropped
+// — Backspace is handled from the key state.
 #[cfg(not(target_arch = "wasm32"))]
 static NATIVE_TEXT: std::sync::Mutex<Vec<char>> = std::sync::Mutex::new(Vec::new());
+/// When text_poll last took characters (seconds, crate::runtime::now_secs).
+#[cfg(not(target_arch = "wasm32"))]
+static NATIVE_TEXT_POLLED: std::sync::Mutex<f64> = std::sync::Mutex::new(0.0);
 
 #[cfg(not(target_arch = "wasm32"))]
 pub struct UnicodeInput;
@@ -615,13 +714,11 @@ pub struct UnicodeInput;
 #[cfg(not(target_arch = "wasm32"))]
 impl minifb::InputCallback for UnicodeInput {
     fn add_char(&mut self, uni_char: u32) {
-        if uni_char >= 0x80 {
-            if let Some(c) = char::from_u32(uni_char) {
-                if !c.is_control() {
-                    if let Ok(mut q) = NATIVE_TEXT.lock() {
-                        if q.len() < 256 {
-                            q.push(c);
-                        }
+        if let Some(c) = char::from_u32(uni_char) {
+            if !c.is_control() {
+                if let Ok(mut q) = NATIVE_TEXT.lock() {
+                    if q.len() < 256 {
+                        q.push(c);
                     }
                 }
             }
@@ -629,10 +726,27 @@ impl minifb::InputCallback for UnicodeInput {
     }
 }
 
-/// Take the non-ASCII characters typed since the last call.
+/// Take the characters typed since the last call.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn native_text_drain() -> Vec<char> {
     NATIVE_TEXT.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+}
+
+/// The characters typed for a text field polled at `now`. Characters queue up all the
+/// time (WASD while walking); when the previous poll is older than a few frames the
+/// field was not being edited, so whatever is queued is discarded rather than typed.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn native_text_take(now: f64) -> Vec<char> {
+    let fresh = match NATIVE_TEXT_POLLED.lock() {
+        Ok(mut last) => {
+            let fresh = now - *last <= 0.3;
+            *last = now;
+            fresh
+        },
+        Err(_) => true,
+    };
+    let chars = native_text_drain();
+    if fresh { chars } else { Vec::new() }
 }
 
 // ─── WASM text input (typed characters for text_poll) ────────────────────────
@@ -750,6 +864,10 @@ pub fn wasm_mouse_button(button: u32, pressed: bool, x: f32, y: f32) {
 }
 
 #[cfg(target_arch = "wasm32")]
+pub fn wasm_mouse_pos() -> (f32, f32) {
+    (wasm_mouse_x(), wasm_mouse_y())
+}
+#[cfg(target_arch = "wasm32")]
 pub fn wasm_mouse_x() -> f32 {
     WASM_MOUSE_X.with(|c| c.get())
 }
@@ -855,7 +973,9 @@ pub struct GfxState {
     pub shade: ling_graphics::shading::ShadeParams,
     /// Software framebuffer — the same CPU raster path as native. On the web,
     /// `present()` uploads this to the canvas, so 2-D builtins render identically.
-    pub buffer: Vec<u32>,
+    /// `buffer.touched` of the frame while a UI layer is open
+    pub frame_touched: bool,
+    pub buffer: PixBuf,
     /// Reusable scratch for `distort()` — avoids a per-frame clone.
     pub distort_buf: Vec<u32>,
     /// Blend mode for pixel writes: 0 = normal (overwrite), 1 = additive.
@@ -896,6 +1016,9 @@ pub struct GfxState {
     /// tm_lens_guard: solids / quads / 3-D triangles with a corner nearer the eye than this are
     /// skipped (0 = off), so geometry brushing the camera can't smear across the whole view.
     pub lens_guard: f32,
+    /// see the native GfxState: set_cull mode + the cull-3 per-mesh orientation cache
+    pub cull: u8,
+    pub mesh_orient: std::collections::HashMap<usize, (usize, u32, i8)>,
     /// Distance fog (mirrors native): fade toward `fog_color` from `fog_start`
     /// to `fog_end`. `fog_end <= 0` disables fog.
     pub fog_color: u32,
@@ -942,7 +1065,8 @@ impl GfxState {
             depth_queue: DepthQueue::default(),
             shade_mode: 2,
             shade: ling_graphics::shading::ShadeParams::default(),
-            buffer: vec![0u32; 800 * 600],
+            buffer: vec![0u32; 800 * 600].into(),
+            frame_touched: true,
             distort_buf: Vec::new(),
             blend: 0,
             alpha: 1.0,
@@ -962,6 +1086,8 @@ impl GfxState {
             zbuf_needs_clear: true,
             post_done: false,
             lens_guard: 0.0,
+            cull: 0,
+            mesh_orient: std::collections::HashMap::new(),
             fog_color: 0x0000_0000,
             fog_start: 0.0,
             fog_end: 0.0,
@@ -1033,12 +1159,9 @@ impl GfxState {
         if self.buffer.len() < w * h {
             return;
         }
-        let t0 = std::time::Instant::now();
+        // (no timing here: std::time::Instant panics on wasm32)
         toon::apply(&self.toon, &mut self.buffer, &self.depth_buf, w, h);
         grade::apply(&mut self.buffer[..w * h]);
-        if std::env::var_os("LING_GPU_LOG").is_some() {
-            eprintln!("[post] toon::apply {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
-        }
     }
 }
 

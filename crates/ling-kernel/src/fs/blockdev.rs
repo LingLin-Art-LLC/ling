@@ -70,6 +70,8 @@ unsafe fn decide() {
         crate::console_write(
             format!("storage: lingfs on the {} disk's LingOS partition \"{name}\" ({} MiB at sector {first})\n", id.kind(), count / 2048).as_bytes(),
         );
+        // drive encryption: is the region lingfs lives in sealed?
+        crate::diskcrypt::probe_system(crate::diskcrypt::Backing::Disk(id), first, count);
         // the "LingOS Data" FAT partition: on this disk, else on another
         // SATA / NVMe disk (made by hand, e.g. from Linux, when the system
         // disk is small or the big disk is elsewhere)
@@ -121,6 +123,7 @@ unsafe fn decide() {
             crate::drivers::ahci::add_write_window(p, 0, u64::MAX);
         }
         crate::console_write(if USE_AHCI { b"storage: lingfs on the SATA disk (ahci0)\n" } else { b"storage: lingfs on the IDE disk (ata0)\n" });
+        crate::diskcrypt::probe_system(crate::diskcrypt::Backing::RawPrimary, crate::fs::lingfs::LINGFS_BASE_LBA as u64, u64::MAX);
         return;
     }
     // an NVMe drive: only its LingOS partition, never the rest of the drive
@@ -132,6 +135,7 @@ unsafe fn decide() {
             crate::console_write(
                 format!("storage: lingfs on the NVMe drive's LingOS partition \"{name}\" ({} MiB at sector {first})\n", count / 2048).as_bytes(),
             );
+            crate::diskcrypt::probe_system(crate::diskcrypt::Backing::Disk(crate::fs::disks::DiskId::Nvme), first, count);
         },
         Err(e) => {
             USE_RAM = true;
@@ -287,6 +291,10 @@ fn disk_is_lingos(s0: &[u8; SECTOR_SIZE]) -> bool {
     if raw_read(17, &mut s).is_ok() && u32::from_le_bytes([s[0], s[1], s[2], s[3]]) == 0x474E_4B4C {
         return true;
     }
+    // an encrypted lingfs region (drive encryption's header copies)
+    if crate::diskcrypt::raw_is_encrypted() {
+        return true;
+    }
     // a lingfs volume in either slot
     for lba in [LINGFS_BASE_LBA, LINGFS_BASE_LBA + SLOT_SECTORS] {
         if raw_read(lba, &mut s).is_ok() && u64::from_le_bytes(s[0..8].try_into().unwrap()) == MAGIC {
@@ -373,6 +381,18 @@ pub fn read_sector(lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), ()> {
         ram::read(lba, buf);
         return Ok(());
     }
+    // an encrypted system drive: the RAM volume while locked, else through the volume
+    match crate::diskcrypt::sys_route() {
+        1 => {
+            ram::read(lba, buf);
+            return Ok(());
+        },
+        2 => {
+            let rel = (lba as u64).checked_sub(crate::fs::lingfs::LINGFS_BASE_LBA as u64).ok_or(())?;
+            return crate::diskcrypt::sys_read(rel, buf);
+        },
+        _ => {},
+    }
     if let Some((id, _, _)) = unsafe { PART } {
         // below lingfs's base (the disk-boot header etc.) there is nothing here
         return match part_map(lba) {
@@ -389,6 +409,17 @@ pub fn write_sector(lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), ()> {
     if unsafe { USE_RAM } {
         ram::write(lba, buf);
         return Ok(());
+    }
+    match crate::diskcrypt::sys_route() {
+        1 => {
+            ram::write(lba, buf);
+            return Ok(());
+        },
+        2 => {
+            let rel = (lba as u64).checked_sub(crate::fs::lingfs::LINGFS_BASE_LBA as u64).ok_or(())?;
+            return crate::diskcrypt::sys_write(rel, buf);
+        },
+        _ => {},
     }
     if let Some((id, _, _)) = unsafe { PART } {
         return match part_map(lba) {

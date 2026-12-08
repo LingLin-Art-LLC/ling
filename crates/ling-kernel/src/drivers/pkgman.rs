@@ -214,7 +214,8 @@ pub fn ensure_icon_task() {
         }
         ICON_TASK_SPAWNED = true;
     }
-    crate::proc::sched::spawn(icon_task as *const () as usize as u64);
+    let slot = crate::proc::sched::spawn(icon_task as *const () as usize as u64);
+    crate::proc::sched::set_name(slot, "(package icons)");
 }
 
 /// The next visible package index whose icon hasn't been fetched yet, or None.

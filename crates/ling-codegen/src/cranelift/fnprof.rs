@@ -148,3 +148,11 @@ pub fn frame_tick() {
         }
     });
 }
+
+/// The program ended: report what is left, so a program that presents no
+/// frames (Horizon's `--dump`) can be profiled too. Use LING_PROFILE_EVERY=1.
+pub fn finish() {
+    if STATE.with(|s| s.borrow().totals.iter().any(|t| t.1 > 0)) {
+        frame_tick();
+    }
+}

@@ -21,6 +21,7 @@
 //! Every Ling object comes through this runtime's allocation path so a
 //! conservative collector can be added without touching call sites.
 
+use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -80,7 +81,21 @@ pub fn ensure_init() {
             register(crate::iso::dispatch);
             register(crate::dbrt::dispatch);
             register(crate::walletrt::dispatch);
+            // LingSockets: ws_*, http_request_async, json_*, rsa_* (lingsock.rs)
+            register(crate::lingsock::dispatch);
+            // hx_*: Horizon's chat media -- inline sound, uploads, emoji (hxmedia.rs)
+            register(crate::hxmedia::dispatch);
+            // spotify_engine_* (lingspot: Horizon's Spotify helper, in the kernel)
+            register(crate::lingspot::dispatch);
             register(crate::p2prt::dispatch);
+            // audio_in_* (capture) + os_audio_* (Settings > Sound devices)
+            #[cfg(target_arch = "x86_64")]
+            register(crate::drivers::mixer::dispatch);
+            // Report a problem (errreport.rs)
+            register(crate::errreport::dispatch);
+            // the screen reader, dictation, captions (a11y.rs)
+            #[cfg(target_arch = "x86_64")]
+            register(crate::a11y::dispatch);
         }
     }
 }
@@ -355,11 +370,17 @@ static mut GC_TRIGGER: usize = 16 << 20;
 static mut GC_HEAD: usize = 0;
 static mut GC_OBJECTS: usize = 0;
 static mut GC_SINCE: usize = 0;
+/// Bytes that survived the last collection (an estimate: see gc_collect).
+static mut GC_LIVE: usize = 0;
+/// Low-memory collections in a row that freed little (backs that trigger off).
+static mut GC_LOW_MISSES: u32 = 0;
 static mut GC_BLOCK: u32 = 0;
 static mut GC_BUSY: bool = false;
 static mut GC_LAST_MS: u64 = 0;
 static mut GC_RUNS: u32 = 0;
 static mut GC_FREED: u64 = 0;
+/// How long the last collection paused the program (microseconds).
+static mut GC_LAST_US: u64 = 0;
 
 /// A new collector-managed object of `size` bytes (header included), linked
 /// on the all-objects list. Never null: out of memory is a kernel panic.
@@ -381,6 +402,25 @@ pub(crate) fn gc_alloc(size: usize, kind: u32) -> *mut u8 {
         GC_SINCE += size;
     }
     p
+}
+
+/// An object the collector never frees (a string literal, strings.rs): the same header, but not
+/// on the all-objects list.
+pub(crate) fn gc_immortal(size: usize, kind: u32) -> Option<*mut u8> {
+    let p = {
+        let _g = crate::mm::IrqLock::acquire();
+        crate::mm::heap::alloc(size)
+    };
+    if p.is_null() {
+        return None;
+    }
+    unsafe {
+        let h = p as *mut GcHdr;
+        (*h).next = 0;
+        (*h).magic = GC_MAGIC;
+        (*h).kind = kind;
+    }
+    Some(p)
 }
 
 /// The header at `addr`, if that really is a live object of `kind`: in heap
@@ -451,6 +491,9 @@ unsafe fn mark_word(w: u64, work: &mut Vec<*mut ListBuf>) {
 /// whole buffer, not one view's prefix: other views may cover more).
 unsafe fn drain(work: &mut Vec<*mut ListBuf>) {
     while let Some(b) = work.pop() {
+        crate::arch::xhci::pump_input();
+        #[cfg(target_arch = "x86_64")]
+        crate::drivers::mixer::pump_from_gc();
         let items = &*(&raw const (*b).items);
         for i in 0..items.len() {
             mark_value(items[i], work);
@@ -463,6 +506,11 @@ unsafe fn scan_range(lo: u64, hi: u64, work: &mut Vec<*mut ListBuf>) {
     while a + 8 <= hi {
         mark_word(core::ptr::read_volatile(a as *const u64), work);
         a += 8;
+        if a & 0x7FFF == 0 {
+            crate::arch::xhci::pump_input();
+            #[cfg(target_arch = "x86_64")]
+            crate::drivers::mixer::pump_from_gc();
+        }
     }
 }
 
@@ -523,7 +571,15 @@ unsafe fn scan_stacks(work: &mut Vec<*mut ListBuf>) {
 unsafe fn sweep() -> (usize, usize) {
     let (mut freed, mut bytes) = (0usize, 0usize);
     let mut link: *mut usize = &raw mut GC_HEAD;
+    let mut n = 0u32;
     while *link != 0 {
+        n = n.wrapping_add(1);
+        if n & 0xFFF == 0 {
+            // the pointer keeps moving through a long collection
+            crate::arch::xhci::pump_input();
+            #[cfg(target_arch = "x86_64")]
+            crate::drivers::mixer::pump_from_gc();
+        }
         let h = *link as *mut GcHdr;
         if (*h).next & 1 != 0 {
             (*h).next &= !1;
@@ -607,10 +663,21 @@ pub fn gc_collect() {
     };
     let us = crate::arch::timer::now_us().saturating_sub(t0);
     unsafe {
+        // what survived: last time's survivors plus what was made since, less what was freed
+        GC_LIVE = (GC_LIVE + GC_SINCE).saturating_sub(bytes);
+        // a collection that found little to free (memory short because it is
+        // really in use, or held as slab pages the heap keeps) must not repeat
+        // on a fixed beat: the low-memory trigger backs off, doubling each time
+        if bytes < GC_SINCE / 4 {
+            GC_LOW_MISSES = (GC_LOW_MISSES + 1).min(5);
+        } else {
+            GC_LOW_MISSES = 0;
+        }
         GC_SINCE = 0;
         GC_RUNS += 1;
         GC_FREED += freed as u64;
         GC_LAST_MS = crate::arch::timer::now_ms();
+        GC_LAST_US = us;
         GC_BUSY = false;
         let runs = GC_RUNS;
         if TRACE || runs <= 3 || runs % 25 == 0 {
@@ -630,14 +697,30 @@ pub fn gc_collect() {
 
 /// Once per frame, from `present()`: collect when enough has been allocated
 /// since the last time, sooner when memory is getting low.
-pub fn gc_maybe() {
+pub fn gc_maybe(busy: bool) {
     unsafe {
         if GC_BLOCK > 0 {
             return;
         }
         let low = crate::mm::frame::free_frame_count() < (48 << 20) / 4096;
         let since = crate::arch::timer::now_ms().wrapping_sub(GC_LAST_MS);
-        if GC_SINCE >= GC_TRIGGER || (low && GC_SINCE >= 1 << 20 && since >= 2000) {
+        // Proportional trigger: allocate as much as survived the last
+        // collection (at least GC_TRIGGER) before the next. A pause costs about
+        // the live heap, so a fixed 16 MiB trigger under a big live heap (an
+        // app's data, the wallet's isolates) collected over and over on a
+        // steady beat, each pause as long as the last.
+        // (never more than a quarter of the memory still free)
+        let free = crate::mm::frame::free_frame_count() * 4096;
+        // (`gc <MiB>` below the default is a stress setting: used as is)
+        let mut trigger = if GC_TRIGGER < 16 << 20 { GC_TRIGGER } else { GC_TRIGGER.max(GC_LIVE.min(free / 4)) };
+        // In the middle of a long computation (`present_busy`: a page being laid
+        // out) nobody watches for a smooth frame, and it makes ~20 MiB between two
+        // of them: collecting at each was over half of a page's layout time.
+        if busy && GC_TRIGGER >= 16 << 20 {
+            trigger = trigger.max((free / 12).min(160 << 20));
+        }
+        let low_gap = 2000u64 << GC_LOW_MISSES;
+        if GC_SINCE >= trigger || (low && GC_SINCE >= 1 << 20 && since >= low_gap) {
             gc_collect();
         }
     }
@@ -657,6 +740,11 @@ pub fn gc_block(on: bool) {
 
 pub fn gc_set_trigger(bytes: usize) {
     unsafe { GC_TRIGGER = bytes.max(64 << 10) };
+}
+
+/// (live Ling objects, KiB allocated since the last collection, the last pause in microseconds)
+pub fn gc_numbers() -> (usize, usize, u64) {
+    unsafe { (GC_OBJECTS, GC_SINCE >> 10, GC_LAST_US) }
 }
 
 pub fn gc_stats() -> String {
@@ -877,6 +965,14 @@ pub fn unpark_scope(id: u64) {
     unsafe { APP_DEPTH = p.depth };
 }
 
+/// Replace a parked app's command line (what its `get_args()` returns once it
+/// is resumed): Files opening a document in an app that is already running.
+pub fn set_parked_args(id: u64, args: Vec<String>) {
+    if let Some(p) = parked().iter_mut().find(|p| p.id == id) {
+        p.a = args;
+    }
+}
+
 /// Drop a parked scope WITHOUT restoring it: the app that owned it was killed
 /// (Task Manager), so its globals/store are freed here and the collector stops
 /// seeing them as roots. Never called for the app that currently has the screen.
@@ -917,9 +1013,13 @@ pub fn app_depth() -> u32 {
 
 /// The stored list for `key`, made private (unshared) and created empty if
 /// absent or not a list; returns its buffer so the caller can edit in place.
-fn st_private_list(key: Vec<u8>) -> &'static mut StEntry {
+fn st_private_list(key: &[u8]) -> &'static mut StEntry {
     let st = store();
-    let e = st.entry(key).or_insert(StEntry { val: UNIT, shared: false });
+    // a key seen before (nearly every call) is found without allocating one
+    if !st.contains_key(key) {
+        st.insert(key.to_vec(), StEntry { val: UNIT, shared: false });
+    }
+    let e = st.get_mut(key).unwrap();
     if !is_list(e.val) || e.shared {
         let items = list_items(e.val).to_vec();
         e.val = new_list(items);
@@ -931,7 +1031,7 @@ fn st_private_list(key: Vec<u8>) -> &'static mut StEntry {
 /// In-place edit of a private stored list: `f` gets the element Vec; the view's
 /// length is resynced afterwards. Safe because a private entry's buffer and
 /// view are referenced only by the store.
-fn st_edit_list(key: Vec<u8>, f: impl FnOnce(&mut Vec<u64>)) {
+fn st_edit_list(key: &[u8], f: impl FnOnce(&mut Vec<u64>)) {
     let e = st_private_list(key);
     let view = (e.val & PTR_MASK) as *mut ListView;
     unsafe {
@@ -943,41 +1043,72 @@ fn st_edit_list(key: Vec<u8>, f: impl FnOnce(&mut Vec<u64>)) {
     }
 }
 
+/// A stored list's elements (empty when `key` holds no list), borrowed -- for native
+/// helpers that read a program's `st_*` lists (cssmatch.rs).
+pub(crate) fn st_list_items(key: &[u8]) -> &'static [u64] {
+    match store().get(key) {
+        Some(e) if is_list(e.val) => list_items(e.val),
+        _ => &[],
+    }
+}
+
 fn st_builtin(name: &[u8], args: &[u64]) -> Option<u64> {
-    let key = || -> Vec<u8> { args.first().map(|&v| to_string(v).into_bytes()).unwrap_or_default() };
+    if name.starts_with(b"css_sel_") {
+        return crate::cssmatch::dispatch(name, args);
+    }
+    // The key, borrowed from a string argument (Horizon makes millions of st_* calls a page;
+    // formatting each key into a fresh Vec was most of their cost); anything else formatted.
+    let key = || -> Cow<'static, [u8]> {
+        match args.first() {
+            Some(&v) if is_str(v) => Cow::Borrowed(str_of(v).as_bytes()),
+            Some(&v) => Cow::Owned(to_string(v).into_bytes()),
+            None => Cow::Borrowed(&[]),
+        }
+    };
     let arg = |i: usize| args.get(i).copied();
     Some(match name {
         b"st_set" => {
             let v = arg(1).unwrap_or(UNIT);
-            store().insert(key(), StEntry { val: v, shared: true });
+            let k = key();
+            match store().get_mut(&*k) {
+                Some(e) => *e = StEntry { val: v, shared: true },
+                None => {
+                    store().insert(k.into_owned(), StEntry { val: v, shared: true });
+                },
+            }
             UNIT
         },
-        b"st_get" => match store().get_mut(&key()) {
+        b"st_get" => match store().get_mut(&*key()) {
             Some(e) => {
                 e.shared = true;
                 e.val
             },
             None => arg(1).unwrap_or(num(0.0)),
         },
-        b"st_has" => num(store().contains_key(&key()) as i32 as f64),
-        b"st_del" => num(store().remove(&key()).is_some() as i32 as f64),
+        b"st_has" => num(store().contains_key(&*key()) as i32 as f64),
+        b"st_del" => num(store().remove(&*key()).is_some() as i32 as f64),
         b"st_add" => {
             let k = key();
-            let cur = match store().get(&k) {
+            let cur = match store().get(&*k) {
                 Some(e) if is_num(e.val) => f64::from_bits(e.val),
                 _ => 0.0,
             };
             let nv = num(cur + arg(1).map(to_f64).unwrap_or(0.0));
-            store().insert(k, StEntry { val: nv, shared: false });
+            match store().get_mut(&*k) {
+                Some(e) => *e = StEntry { val: nv, shared: false },
+                None => {
+                    store().insert(k.into_owned(), StEntry { val: nv, shared: false });
+                },
+            }
             nv
         },
-        b"st_llen" => num(match store().get(&key()) {
+        b"st_llen" => num(match store().get(&*key()) {
             Some(e) if is_list(e.val) => list_items(e.val).len() as f64,
             _ => 0.0,
         }),
         b"st_lget" => {
             let i = arg(1).map(to_f64).unwrap_or(0.0);
-            match store().get(&key()) {
+            match store().get(&*key()) {
                 Some(e) if is_list(e.val) => {
                     let items = list_items(e.val);
                     if i >= 0.0 && (i as usize) < items.len() {
@@ -993,7 +1124,7 @@ fn st_builtin(name: &[u8], args: &[u64]) -> Option<u64> {
             let i = arg(1).map(to_f64).unwrap_or(0.0).max(0.0) as usize;
             if i < (1 << 22) {
                 let v = arg(2).unwrap_or(UNIT);
-                st_edit_list(key(), |items| {
+                st_edit_list(&key(), |items| {
                     while items.len() <= i {
                         items.push(num(0.0));
                     }
@@ -1004,14 +1135,14 @@ fn st_builtin(name: &[u8], args: &[u64]) -> Option<u64> {
         },
         b"st_lpush" => {
             let v = arg(1).unwrap_or(UNIT);
-            st_edit_list(key(), |items| items.push(v));
+            st_edit_list(&key(), |items| items.push(v));
             UNIT
         },
         b"st_ldel" => {
             let i = arg(1).map(to_f64).unwrap_or(0.0);
             let k = key();
-            if matches!(store().get(&k), Some(e) if is_list(e.val)) {
-                st_edit_list(k, |items| {
+            if matches!(store().get(&*k), Some(e) if is_list(e.val)) {
+                st_edit_list(&k, |items| {
                     if i >= 0.0 && (i as usize) < items.len() {
                         items.remove(i as usize);
                     }
@@ -1019,8 +1150,35 @@ fn st_builtin(name: &[u8], args: &[u64]) -> Option<u64> {
             }
             UNIT
         },
+        // the list rearranged: item k = the old item order[k]
+        b"st_lorder" => {
+            if let Some(order) = arg(1).filter(|&o| is_list(o)) {
+                let k = key();
+                if matches!(store().get(&*k), Some(e) if is_list(e.val)) {
+                    let order: Vec<u64> = list_items(order).to_vec();
+                    st_edit_list(&k, |items| {
+                        let at = |o: &u64| items.get(to_f64(*o) as usize).copied().unwrap_or(num(0.0));
+                        let new: Vec<u64> = order.iter().map(at).collect();
+                        items.clear();
+                        items.extend(new);
+                    });
+                }
+            }
+            UNIT
+        },
+        // an attribute's value in an element's attribute text
+        b"st_attr" => match (args.first(), args.get(1)) {
+            (Some(&a), Some(&n)) if is_str(a) && is_str(n) => mk_str(ling_cssmatch::attr_of(str_of(a), str_of(n))),
+            _ => mk_str(""),
+        },
         b"st_lclear" => {
-            store().insert(key(), StEntry { val: new_list(Vec::new()), shared: false });
+            let k = key();
+            match store().get_mut(&*k) {
+                Some(e) => *e = StEntry { val: new_list(Vec::new()), shared: false },
+                None => {
+                    store().insert(k.into_owned(), StEntry { val: new_list(Vec::new()), shared: false });
+                },
+            }
             UNIT
         },
         _ => return None,
@@ -1046,6 +1204,15 @@ fn arg_str(args: &[u64], i: usize, d: &str) -> String {
     match args.get(i) {
         Some(&v) => to_string(v),
         None => String::from(d),
+    }
+}
+
+/// A string argument's text, borrowed when it is a string (arg_str copies it); "" when absent.
+fn arg_text(args: &[u64], i: usize) -> Cow<'static, str> {
+    match args.get(i) {
+        Some(&v) if is_str(v) => Cow::Borrowed(str_of(v)),
+        Some(&v) => Cow::Owned(to_string(v)),
+        None => Cow::Borrowed(""),
     }
 }
 
@@ -1097,6 +1264,36 @@ fn core_builtin(name: &[u8], args: &[u64]) -> Option<u64> {
         b"ln" | b"log" => num(libm::log(n(0, 1.0))),
         b"log2" => num(libm::log2(n(0, 1.0))),
         b"hypot" => num(libm::hypot(n(0, 0.0), n(1, 0.0))),
+        b"tan" => num(libm::tan(n(0, 0.0))),
+        b"asin" => num(libm::asin(n(0, 0.0))),
+        b"acos" => num(libm::acos(n(0, 1.0))),
+        b"atan" => num(libm::atan(n(0, 0.0))),
+        b"pi" => num(core::f64::consts::PI),
+        b"tau" => num(core::f64::consts::TAU),
+        b"fract" => {
+            let x = n(0, 0.0);
+            num(x - libm::trunc(x))
+        },
+        // list_max(list, default): the largest number in the list, else default
+        b"list_max" | b"list_min" => {
+            let want_max = name == b"list_max";
+            let mut best: Option<f64> = None;
+            if let Some(&l) = args.first() {
+                if is_list(l) {
+                    for &v in list_items(l) {
+                        if is_str(v) || v == UNIT {
+                            continue;
+                        }
+                        let x = to_f64(v);
+                        best = Some(match best {
+                            Some(b) if (want_max && b >= x) || (!want_max && b <= x) => b,
+                            _ => x,
+                        });
+                    }
+                }
+            }
+            num(best.unwrap_or_else(|| n(1, 0.0)))
+        },
         b"pow" => num(libm::pow(n(0, 0.0), n(1, 0.0))),
         b"min" => num(n(0, 0.0).min(n(1, 0.0))),
         b"max" => num(n(0, 0.0).max(n(1, 0.0))),
@@ -1116,6 +1313,16 @@ fn core_builtin(name: &[u8], args: &[u64]) -> Option<u64> {
         b"list_new" => new_list(Vec::new()),
         b"list_get" => list_get(args.first().copied().unwrap_or(UNIT), n(1, 0.0)),
         b"list_push" => list_push(args.first().copied().unwrap_or(UNIT), args.get(1).copied().unwrap_or(UNIT)),
+        // list_cat(a, b): a new list, a's items then b's (LingRPG's battle results, its gear menus)
+        b"list_cat" => {
+            let mut out: Vec<u64> = Vec::new();
+            for &l in args.iter().take(2) {
+                if is_list(l) {
+                    out.extend_from_slice(list_items(l));
+                }
+            }
+            new_list(out)
+        },
         b"list_set" => list_set(
             args.first().copied().unwrap_or(UNIT),
             n(1, 0.0),
@@ -1130,8 +1337,8 @@ fn core_builtin(name: &[u8], args: &[u64]) -> Option<u64> {
             new_list(s.split(sep.as_str()).map(mk_str).collect())
         },
         b"str_trim" | b"trim" => mk_str(arg_str(args, 0, "").trim()),
-        b"str_starts_with" => boolean(arg_str(args, 0, "").starts_with(arg_str(args, 1, "").as_str())),
-        b"str_ends_with" => boolean(arg_str(args, 0, "").ends_with(arg_str(args, 1, "").as_str())),
+        b"str_starts_with" => boolean(arg_text(args, 0).starts_with(&*arg_text(args, 1))),
+        b"str_ends_with" => boolean(arg_text(args, 0).ends_with(&*arg_text(args, 1))),
         b"str_replace" => {
             let s = arg_str(args, 0, "");
             let from = arg_str(args, 1, "");
@@ -1142,22 +1349,37 @@ fn core_builtin(name: &[u8], args: &[u64]) -> Option<u64> {
             }
         },
         b"str_find" => {
-            let s = arg_str(args, 0, "");
-            let needle = arg_str(args, 1, "");
-            num(s.find(needle.as_str()).map(|bi| char_count(&s[..bi]) as f64).unwrap_or(-1.0))
+            let s = arg_text(args, 0);
+            let needle = arg_text(args, 1);
+            num(s.find(&*needle).map(|bi| char_count(&s[..bi]) as f64).unwrap_or(-1.0))
         },
         b"str_slice" | b"substr" => {
-            let s = arg_str(args, 0, "");
+            let s = arg_text(args, 0);
             let start = n(1, 0.0).max(0.0) as usize;
-            let total = char_count(&s);
             let len = match args.get(2) {
                 Some(&v) => to_f64(v).max(0.0) as usize,
-                None => total.saturating_sub(start),
+                None => usize::MAX,
             };
-            let out: String = s.chars().skip(start).take(len).collect();
-            mk_str(&out)
+            // chars [start, start + len) as a byte range of the borrowed text: no copy of the
+            // whole string, no char-by-char rebuild
+            let mut b = s.char_indices().map(|(i, _)| i).chain(core::iter::once(s.len()));
+            match b.nth(start) {
+                Some(from) => {
+                    let to = if len == 0 { from } else { b.nth(len - 1).unwrap_or(s.len()) };
+                    mk_str(&s[from..to.max(from)])
+                },
+                None => mk_str(""),
+            }
         },
-        b"str_lower" => mk_str(&arg_str(args, 0, "").to_lowercase()),
+        b"str_lower" => {
+            let t = arg_text(args, 0);
+            if t.bytes().any(|c| c.is_ascii_uppercase()) || !t.is_ascii() {
+                mk_str(&t.to_lowercase())
+            } else {
+                // already lower case: the same text again
+                mk_str(&t)
+            }
+        },
         b"str_upper" => mk_str(&arg_str(args, 0, "").to_uppercase()),
 
         // The program's command line: `ling run <file> [args]`'s, or just the
@@ -1180,7 +1402,7 @@ fn core_builtin(name: &[u8], args: &[u64]) -> Option<u64> {
 /// Extension point for builtins implemented elsewhere in the kernel (pixel
 /// drawing, input, files, the DAW engine). Returns `None` if `name` isn't one.
 pub type ExtDispatch = fn(&[u8], &[u64]) -> Option<u64>;
-static mut EXT: [Option<ExtDispatch>; 8] = [None; 8];
+static mut EXT: [Option<ExtDispatch>; 16] = [None; 16];
 
 /// Register another builtin table (e.g. `px_*` drawing). Earlier registrations
 /// are tried first.
@@ -1336,7 +1558,26 @@ pub unsafe extern "C" fn ling_builtin(
         }
     }
     if !crate::prof::on() || crate::coro::in_coro() {
-        return ling_builtin_inner(name_ptr, name_len, args_ptr, args_len);
+        // an isolate past its time slice hands over here, before the call
+        // (not while the in-kernel interpreter holds values the GC can't see)
+        if GC_BLOCK == 0 {
+            crate::coro::maybe_preempt();
+        }
+        // the stall recorder names a slow builtin
+        let t0 = crate::arch::timer::now_us();
+        let r = ling_builtin_inner(name_ptr, name_len, args_ptr, args_len);
+        let dt = crate::arch::timer::now_us().saturating_sub(t0);
+        if dt >= 10_000 {
+            let canon = crate::compat::canon(core::slice::from_raw_parts(name_ptr, name_len));
+            crate::hitch::span_parts(&[b"builtin ", canon], dt);
+        }
+        // a slow frame (a busy 3-D scene) must not starve the speaker: between the app's
+        // calls the output queue is topped up (at most every 4 ms, see mixer::pump_from_gc)
+        #[cfg(target_arch = "x86_64")]
+        if !crate::coro::in_coro() {
+            crate::drivers::mixer::pump_from_gc();
+        }
+        return r;
     }
     if !crate::prof::enter() {
         // nested inside another builtin: it is part of that one's time
@@ -1350,6 +1591,8 @@ pub unsafe extern "C" fn ling_builtin(
     let dt = crate::arch::timer::now_us().saturating_sub(t0);
     crate::prof::builtin_done(canon, name_hash(canon), dt);
     crate::prof::leave();
+    #[cfg(target_arch = "x86_64")]
+    crate::drivers::mixer::pump_from_gc();
     r
 }
 

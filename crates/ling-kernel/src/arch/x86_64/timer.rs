@@ -100,6 +100,29 @@ pub fn calibrate() {
         crate::drivers::serial::write(b" spins\n");
 
         TSC_PER_US = (t1 - t0) / (CALIBRATION_MS * 1000);
+        // A PIT that is gated off or missing can also report "done" at once or early (QEMU with
+        // pit=off: after 0 spins -> 1 MHz, every timeout 1000x short). The rate itself decides:
+        // a real TSC runs at 100 MHz .. 10 GHz. (A spin-count floor of 1000 also rejected a good
+        // 3068 MHz reading under KVM, where every port read is a slow VM exit and a 10 ms count
+        // takes only a few hundred.) Where the CPU states its TSC rate, a PIT figure more than 3%
+        // away from it is the PIT's fault (the user's Z590 clock ran ~56 min fast in a few hours).
+        let measured = TSC_PER_US;
+        let plausible = spins >= 2 && (100..=10_000).contains(&measured);
+        let cpuid = cpuid_tsc_mhz();
+        let use_cpuid = match cpuid {
+            Some(c) => !plausible || measured.abs_diff(c) * 100 > c * 3,
+            None => false,
+        };
+        if use_cpuid || !plausible {
+            TSC_PER_US = if use_cpuid { cpuid.unwrap_or(1000) } else { 1000 };
+            TSC_AT_BOOT = t1;
+            crate::drivers::serial::write(b"timer: PIT figure ");
+            print_decimal(measured);
+            crate::drivers::serial::write(b" MHz rejected; TSC_PER_US=");
+            print_decimal(TSC_PER_US);
+            crate::drivers::serial::write(if use_cpuid { b" (CPUID)\n" } else { b" (guess; the network time corrects the clock)\n" });
+            return;
+        }
         if TSC_PER_US == 0 {
             // A TSC too slow (or a `t1==t0` freak reading) to measure at
             // this resolution would make every delay/clock call below
@@ -207,10 +230,20 @@ static mut LAST_YIELD_US: u64 = 0;
 const YIELD_EVERY_US: u64 = 16_000;
 /// How long a background task may wait for nothing before it yields (see `poll_until`).
 const IDLE_YIELD_US: u64 = 250;
+/// A busy non-main task yields at least this often.
+const BG_YIELD_EVERY_US: u64 = 4_000;
 
 pub fn poll_until(timeout_us: u64, mut cond: impl FnMut() -> bool) -> bool {
-    let deadline = now_us() + timeout_us;
-    let mut idle_from = now_us();
+    let start = now_us();
+    let deadline = start + timeout_us;
+    let mut idle_from = start;
+    // the time other tasks ran inside this wait's yields: the rest of it is the
+    // boot core idle-waiting (per-core load, smp::note_idle)
+    let mut lent = 0u64;
+    let done = |lent: u64, r: bool| -> bool {
+        super::smp::note_idle(now_us().saturating_sub(start).saturating_sub(lent));
+        r
+    };
     loop {
         // Hand the CPU to any other cooperative task at most ~every 16ms --
         // this is what lets a background network fetch (the package manager's
@@ -228,7 +261,11 @@ pub fn poll_until(timeout_us: u64, mut cond: impl FnMut() -> bool) -> bool {
         // A busy transfer still gets the full cadence (its data keeps arriving
         // within the window, so `idle_from` keeps resetting).
         let bg_idle = t.wrapping_sub(idle_from) >= IDLE_YIELD_US && !crate::proc::sched::is_main();
-        if bg_idle || t.wrapping_sub(unsafe { LAST_YIELD_US }) >= YIELD_EVERY_US {
+        // a busy background task (a transfer, a wallet sync) hands main back
+        // every 4 ms, so it can't hold a desktop frame for a whole refresh
+        let every = if crate::proc::sched::is_main() { YIELD_EVERY_US } else { BG_YIELD_EVERY_US };
+        if bg_idle || t.wrapping_sub(unsafe { LAST_YIELD_US }) >= every {
+            let ty = now_us();
             crate::proc::sched::yield_now();
             idle_from = now_us();
             // Coroutine-aware, but ONLY inside the green thread's own network
@@ -242,12 +279,17 @@ pub fn poll_until(timeout_us: u64, mut cond: impl FnMut() -> bool) -> bool {
             // the boot screen animates from boot's waits
             crate::drivers::bootscreen::tick();
             unsafe { LAST_YIELD_US = now_us() };
+            lent += super::smp::yield_cost(ty, now_us());
         }
         if cond() {
-            return true;
+            return done(lent, true);
         }
         if now_us() >= deadline {
-            return false;
+            return done(lent, false);
+        }
+        // a disk wait on the desktop's own thread: keep the USB pointer moving
+        if crate::proc::sched::is_main() {
+            crate::arch::xhci::pump_input();
         }
         unsafe { cpu::pause() };
     }

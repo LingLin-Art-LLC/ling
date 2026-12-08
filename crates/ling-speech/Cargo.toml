@@ -1,0 +1,24 @@
+[package]
+name = "ling-speech"
+version = "2030.0.1"
+edition = "2021"
+authors = ["Ling Lin <taellinglin@gmail.com>"]
+description = "Freestanding (no_std + alloc) offline speech for LingOS accessibility: Whisper speech-to-text on the CPU, and an instant formant-synthesis voice for the screen reader."
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/taellinglin/ling"
+
+[features]
+default = []
+# host tools only (a std::thread `Par`, AVX2 detection); the kernel build leaves it off
+std = []
+
+[dependencies]
+libm = { version = "0.2", default-features = false }
+
+[[example]]
+name = "stt"
+required-features = ["std"]
+
+[[example]]
+name = "say"
+

@@ -97,6 +97,10 @@ impl Interpreter {
 
     /// `None` when `name` is not one of the LingStationX builtins.
     pub(super) fn daw_builtin(&mut self, name: &str, args: &[Value]) -> Option<EvalResult> {
+        // Horizon's native selector matching (cssmatch.rs) reads the same store
+        if name.starts_with("css_sel_") {
+            return self.css_builtin(name, args);
+        }
         if name.starts_with("st_") {
             return self.st_builtin(name, args);
         }
@@ -207,6 +211,23 @@ impl Interpreter {
                     }
                 }
                 ok(Value::Unit)
+            }
+            // st_lorder(key, order): the list rearranged, item k = the old item order[k]
+            "st_lorder" => {
+                if let (Some(Value::List(l)), Some(Value::List(order))) = (self.gstore.get_mut(&key), args.get(1)) {
+                    let at = |o: &Value| match o {
+                        Value::Number(i) => l.get(*i as usize).cloned(),
+                        _ => None,
+                    };
+                    let new: Vec<Value> = order.iter().map(|o| at(o).unwrap_or(Value::Number(0.0))).collect();
+                    *l = Rc::new(new);
+                }
+                ok(Value::Unit)
+            }
+            // st_attr(attrs, name): an attribute's value in an element's attribute text
+            "st_attr" => {
+                let name = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+                ok(Value::Str(ling_cssmatch::attr_of(&key, &name).to_string()))
             }
             "st_lclear" => {
                 self.gstore.insert(key, Value::List(Rc::new(vec![])));

@@ -20,6 +20,6 @@ pub mod strength_reduction;
 pub mod tail_call;
 pub mod vectorize;
 
-pub trait Transform {
+pub trait Transform: Sync {
     fn run(&self, func: &mut MirFunction) -> bool;
 }

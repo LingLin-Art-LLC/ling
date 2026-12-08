@@ -100,8 +100,8 @@ const TCTL_PSP: u32 = 1 << 3;
 const TCTL_CT: u32 = 0x0F << 4; // collision threshold 15, standard value
 const TCTL_COLD: u32 = 0x40 << 12; // collision distance, standard full-duplex value
 
-const RX_DESC_COUNT: usize = 32;
-const TX_DESC_COUNT: usize = 8;
+const RX_DESC_COUNT: usize = 128; // the ACKs of a 90 KB send burst wait here for the next pump
+const TX_DESC_COUNT: usize = 32;
 const BUF_SIZE: usize = 2048;
 
 const RXD_STAT_DD: u8 = 1 << 0;

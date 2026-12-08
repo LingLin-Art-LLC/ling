@@ -98,10 +98,58 @@ pub(crate) fn argon2id(salt: &[u8], password: &[u8]) -> Option<[u8; 32]> {
         a.hash_password_into_with_memory(password, salt, &mut out, &mut work[..]).ok()?;
         return Some(out);
     }
+    // x86-64: the hash (~0.3 s) runs on another core. An SSH login's task yields meanwhile, so the
+    // desktop keeps drawing instead of freezing for the whole hash; the desktop's own sign-in just
+    // waits (it has nothing else to do, and yielding there could re-enter the keyring mid-unlock).
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut work: alloc::vec::Vec<argon2::Block> = alloc::vec::Vec::new();
+        if work.try_reserve_exact(16 * 1024).is_err() {
+            return None;
+        }
+        work.resize(16 * 1024, argon2::Block::new());
+        let res = core::cell::Cell::new(None::<[u8; 32]>);
+        let job = SyncPtr(&a as *const _, &res as *const _, work.as_mut_ptr(), work.len());
+        let run = || {
+            // (a method call: the closure captures `job` whole, not its raw-pointer fields)
+            let (a, res, w, n) = job.parts();
+            let mut o = [0u8; 32];
+            // SAFETY: everything pointed to outlives `run_elsewhere`, which returns only after this
+            let (a, res, mem) = unsafe { (&*a, &*res, core::slice::from_raw_parts_mut(w, n)) };
+            if a.hash_password_into_with_memory(password, salt, &mut o, mem).is_ok() {
+                res.set(Some(o));
+            }
+        };
+        let in_task = !crate::proc::sched::is_main();
+        crate::arch::smp::run_elsewhere(&run, || {
+            if in_task {
+                crate::proc::sched::yield_now();
+            } else {
+                core::hint::spin_loop();
+            }
+        });
+        return res.get();
+    }
     #[allow(unreachable_code)]
     {
         a.hash_password_into(password, salt, &mut out).ok()?;
         Some(out)
+    }
+}
+
+/// What the off-core Argon2id job reads and writes (the hasher, the answer, its workspace), handed
+/// to another core: `argon2id` keeps them alive until the job is done.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct SyncPtr(*const argon2::Argon2<'static>, *const core::cell::Cell<Option<[u8; 32]>>, *mut argon2::Block, usize);
+#[cfg(target_arch = "x86_64")]
+unsafe impl Sync for SyncPtr {}
+#[cfg(target_arch = "x86_64")]
+unsafe impl Send for SyncPtr {}
+#[cfg(target_arch = "x86_64")]
+impl SyncPtr {
+    fn parts(self) -> (*const argon2::Argon2<'static>, *const core::cell::Cell<Option<[u8; 32]>>, *mut argon2::Block, usize) {
+        (self.0, self.1, self.2, self.3)
     }
 }
 
@@ -113,10 +161,21 @@ pub const TWOFA_NEEDED: &str = "enter the 6-digit code from your authenticator a
 /// The authenticator code (or recovery code) was wrong or already used.
 pub const TWOFA_WRONG: &str = "that code did not match -- use the newest code from the app, or a recovery code";
 
+/// The password (and code) was right; this account also signs in with a security key.
+pub const SECKEY_NEEDED: &str = "touch your security key";
+/// A security-key account asked to sign in where no key can be touched (SSH, `su`).
+pub const SECKEY_REMOTE: &str = "this account signs in with a security key at the machine; over SSH it also needs two-factor codes turned on";
+
 /// For logins that have one secret field (SSH, the terminal's `su`): a
 /// two-factor account types its password with the 6-digit code right after
 /// it ("hunter2" + "123456" = "hunter2123456"); others just the password.
+/// An account with a security key cannot touch it from here: it gets in only
+/// when two-factor codes are on too (still two factors), else not at all.
 pub fn verify_login(username: &str, secret: &str) -> bool {
+    if crate::fs::seckey::enabled(username) && !crate::fs::twofa::enabled(username) {
+        set_last_error(SECKEY_REMOTE);
+        return false;
+    }
     if !crate::fs::twofa::enabled(username) {
         return verify(username, secret);
     }
@@ -246,6 +305,9 @@ pub fn create(
     }
     if ok {
         ensure_home(username);
+        // encrypted drives: the new account gets its keyring and key slots now
+        #[cfg(target_arch = "x86_64")]
+        crate::diskcrypt::on_user_created(username, password);
     }
     ok
 }
@@ -598,6 +660,12 @@ pub fn rename(old: &str, new: &str, password: &str) -> Result<alloc::string::Str
     }
     if lingfs::path_kind(&format!("twofa/{old}")).is_some() && lingfs::move_path(&format!("twofa/{old}"), &format!("twofa/{new}")).is_err() {
         notes.push(String::from("two-factor record not moved"));
+    }
+    // the security keys and the SSH keys they approved belong to the account, not the old name
+    for dir in ["seckey", "sshkeys"] {
+        if lingfs::path_kind(&format!("{dir}/{old}")).is_some() && lingfs::move_path(&format!("{dir}/{old}"), &format!("{dir}/{new}")).is_err() {
+            notes.push(format!("{dir} record not moved"));
+        }
     }
     if reset_pending(old) && !reset_list().iter().any(|u| u == "*") {
         let l: Vec<String> = reset_list().into_iter().map(|u| if u == old { String::from(new) } else { u }).collect();

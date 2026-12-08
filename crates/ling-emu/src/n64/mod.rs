@@ -1,5 +1,6 @@
 //! N64 core: HLE IPL3 boot (CIC-detected), R4300i interpreter, VI scanout.
 
+pub mod cart_save;
 pub mod cpu;
 pub mod mem;
 pub mod rdp;
@@ -370,6 +371,23 @@ impl Core for N64 {
         if pad < 4 {
             self.bus.pads[pad].stick_x = (x.clamp(-1.0, 1.0) * 80.0) as i8;
             self.bus.pads[pad].stick_y = (y.clamp(-1.0, 1.0) * 80.0) as i8;
+        }
+    }
+
+    /// Raw EEPROM (2 KB), SRAM (32 KB) or FlashRAM (128 KB) image; a game
+    /// has only one of them, and the size tells `load_save` which.
+    fn take_save(&mut self) -> Option<Vec<u8>> {
+        if std::mem::take(&mut self.bus.cart.dirty) {
+            return Some(self.bus.cart.data.clone());
+        }
+        std::mem::take(&mut self.bus.eeprom_dirty).then(|| self.bus.eeprom.clone())
+    }
+
+    fn load_save(&mut self, data: &[u8]) {
+        if data.len() == self.bus.eeprom.len() {
+            self.bus.eeprom.copy_from_slice(data);
+        } else {
+            self.bus.cart.load(data);
         }
     }
 

@@ -4,6 +4,11 @@ mod tests;
 
 use wasm_bindgen::prelude::*;
 
+/// Multithreaded build: `await initThreadPool(navigator.hardwareConcurrency)` before
+/// `run_program` starts rayon's Web Worker pool (the parallel rasteriser + post passes).
+#[cfg(all(target_arch = "wasm32", feature = "threads"))]
+pub use wasm_bindgen_rayon::init_thread_pool;
+
 /// The physical display size (device px) the page shows the game on — read by
 /// the `display_size()` builtin to size the UI layer for crisp pixel text.
 #[wasm_bindgen(js_name = "set_display")]
@@ -44,6 +49,35 @@ pub fn set_gpu_scene(on: bool) {
     let _ = on;
 }
 
+/// Canvas size in device pixels (GPU frame: the scene and the UI are scaled to it).
+#[wasm_bindgen(js_name = "set_output")]
+pub fn set_output(w: u32, h: u32) {
+    #[cfg(target_arch = "wasm32")]
+    ling::gfx::webgl_scene::set_output(w, h);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (w, h);
+}
+
+/// Ship the UI as its own `uiframe` bitmap, for a page that shows something (a video)
+/// between the scene and the UI.
+#[wasm_bindgen(js_name = "set_ui_split")]
+pub fn set_ui_split(on: bool) {
+    #[cfg(target_arch = "wasm32")]
+    ling::gfx::webgl_scene::set_split(on);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = on;
+}
+
+/// Gamepad `index` as the page sees it (the Gamepad API exists only on the page, not
+/// in the game's worker): button values 0..1 in W3C standard order, axes [lx, ly, rx, ry].
+#[wasm_bindgen(js_name = "set_gamepad")]
+pub fn set_gamepad(index: u32, connected: bool, buttons: Vec<f32>, axes: Vec<f32>) {
+    #[cfg(target_arch = "wasm32")]
+    ling::runtime::input_web_set_pad(index as usize, connected, &buttons, &axes);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (index, connected, buttons, axes);
+}
+
 /// Register a module source so that `use "path"` statements resolve on wasm32.
 /// Call this for every module before calling `run_program`.
 #[wasm_bindgen(js_name = "register_module")]
@@ -62,6 +96,46 @@ pub fn run_program(source: &str) {
     if let Err(e) = ling::run(source) {
         web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&e));
     }
+}
+
+/// `run_program` as generated WebAssembly (see `ling::wasm_jit`), several times faster;
+/// falls back to the interpreter when the program can't be compiled.
+#[wasm_bindgen(js_name = "run_program_jit")]
+pub fn run_program_jit(source: &str) {
+    #[cfg(target_arch = "wasm32")]
+    match ling::wasm_jit::run(source) {
+        Ok(()) => return,
+        Err((started, e)) => {
+            web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&format!("[ling jit] {e}")));
+            if started {
+                return;
+            }
+        },
+    }
+    run_program(source)
+}
+
+/// Compile a program for `WebAssembly.promising(entry)()` (see `ling::wasm_jit::prepare`);
+/// undefined when it can't be compiled (use `run_program`).
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(js_name = "prepare_program_jit")]
+pub fn prepare_program_jit(source: &str) -> JsValue {
+    match ling::wasm_jit::prepare(source) {
+        Ok(f) => f.into(),
+        Err(e) => {
+            web_sys::console::error_1(&JsValue::from_str(&format!("[ling jit] {e}")));
+            JsValue::UNDEFINED
+        },
+    }
+}
+
+/// Post frames as pixels (`{type: "px", w, h, data}`, bottom row first) instead of
+/// ImageBitmaps. A worker that never returns to its event loop never gets a shown
+/// bitmap's GPU memory back, so a host that can't let the program idle must use this.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(js_name = "set_pixel_frames")]
+pub fn set_pixel_frames(on: bool) {
+    ling::gfx::webgl::set_pixel_frames(on);
 }
 
 /// Notify Ling of a keydown event. Call this from JavaScript's keydown event listener.

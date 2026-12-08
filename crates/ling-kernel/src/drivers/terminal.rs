@@ -19,7 +19,8 @@ use alloc::vec::Vec;
 
 const COLS: usize = 128; // max stored chars per line
 const LINES: usize = 240; // scrollback ring
-const INPUT_MAX: usize = 200;
+// long enough for a claude prompt (was 200)
+const INPUT_MAX: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Cls {
@@ -51,9 +52,12 @@ static mut STARTED: bool = false;
 // This window's own text / background / accent colors and font size,
 // independent of the global theme: `term <preset>`, `term text|back|accent
 // <color>`, `term font <1|2|3>` -- persisted to lingfs `/termtheme` so the
-// choice survives a reboot. The "dusk" preset (the default) follows the
-// global theme slots, exactly as before.
-const TERM_PRESETS: [(&str, u32, u32, u32); 8] = [
+// choice survives a reboot. "lsx" (the default) is the LingStationX /
+// LingCoder panel look: near-black screen, grey chrome, blue key; "dusk"
+// follows the global theme slots.
+const LSX: (u32, u32, u32) = (0xCDD0D8, 0x0C0D12, 0x3BAAEB);
+const TERM_PRESETS: [(&str, u32, u32, u32); 9] = [
+    ("lsx", LSX.0, LSX.1, LSX.2),
     ("dusk", 0, 0, 0), // follows the global theme (text / panel / accent)
     ("ink", 0xC8D0E0, 0x0B0B10, 0x3BAAEB),
     ("paper", 0x20242C, 0xF2EFE6, 0x1F6FD6),
@@ -65,8 +69,8 @@ const TERM_PRESETS: [(&str, u32, u32, u32); 8] = [
 ];
 /// ROYGBIV, the design system's key palette (theme.ling's C_RED..C_VIOLET).
 const ROYGBIV: [u32; 7] = [0xED4A37, 0xF7941E, 0xF7D846, 0x45C870, 0x3BAAEB, 0x4A64D8, 0x9A53D6];
-/// Resolved (text, back, accent) when customized; None = follow the global theme.
-static mut THEME_CUSTOM: Option<(u32, u32, u32)> = None;
+/// Resolved (text, back, accent) when customized; None = follow the global theme ("dusk").
+static mut THEME_CUSTOM: Option<(u32, u32, u32)> = Some(LSX);
 static mut THEME_LOADED: bool = false;
 
 // The prompt line's cached pieces (reading lingfs every frame would be
@@ -150,8 +154,10 @@ fn parse_color(s: &str) -> Option<u32> {
 /// for why a bare name would scatter under the CWD).
 fn save_theme() {
     let mut text = alloc::string::String::new();
-    if let Some((t, b, a)) = unsafe { THEME_CUSTOM } {
-        text.push_str(&alloc::format!("text {t:06X}\nback {b:06X}\naccent {a:06X}\n"));
+    match unsafe { THEME_CUSTOM } {
+        Some((t, b, a)) => text.push_str(&alloc::format!("text {t:06X}\nback {b:06X}\naccent {a:06X}\n")),
+        // dusk must be said out loud: a file without colors means the default (lsx)
+        None => text.push_str("preset dusk\n"),
     }
     text.push_str(&alloc::format!("font {}\n", unsafe { ZOOM }));
     let _ = lingfs::write_file_any("/termtheme", text.as_bytes());
@@ -174,6 +180,7 @@ fn load_theme() {
             (Some("back"), Some(v)) => b = parse_color(v),
             (Some("accent"), Some(v)) => a = parse_color(v),
             (Some("font"), Some(v)) => unsafe { ZOOM = v.parse::<u32>().unwrap_or(1).clamp(1, 3) },
+            (Some("preset"), Some("dusk")) => unsafe { THEME_CUSTOM = None },
             _ => {},
         }
     }
@@ -244,6 +251,9 @@ static mut SEL_B: Option<(u64, usize)> = None; // the other end
 static mut SEL_DRAG: bool = false;
 /// The last draw's grid: (x, y, glyph w, row h, cols, out rows, first abs row shown).
 static mut GRID: (i64, i64, i64, i64, usize, usize, u64) = (0, 0, 8, 10, 1, 1, 0);
+/// The last draw's screen rows: (absolute row, first column) of each, top
+/// first -- long rows wrap onto several screen rows (see `draw`).
+static mut VMAP: Vec<(u64, usize)> = Vec::new();
 
 /// The ring slot of absolute row `abs`, if still in the scrollback.
 fn abs_row(abs: u64) -> Option<&'static Row> {
@@ -265,6 +275,10 @@ fn cell_at(mx: i64, my: i64) -> Option<(u64, usize)> {
     }
     let r = ((my - gy).max(0) / gh.max(1)).min(out_rows as i64 - 1).max(0) as u64;
     let c = ((mx - gx).max(0) / gw.max(1)).min(cols as i64) as usize;
+    // a wrapped row: the screen row maps to (row, column offset)
+    if let Some(&(abs, off)) = unsafe { (&*&raw const VMAP).get(r as usize) } {
+        return Some((abs.min(unsafe { TOTAL } - 1), off + c));
+    }
     let abs = (first + r).min(unsafe { TOTAL } - 1);
     Some((abs, c))
 }
@@ -350,10 +364,10 @@ fn paste() {
 
 // ── Tab completion: commands, their sub-commands, files and folders ─────────
 const COMMANDS: &[&str] = &[
-    "2fa", "ask", "bench3d", "cat", "cd", "clear", "copy", "cores", "cp", "cpu", "cryptotest", "curl", "date",
+    "2fa", "ask", "bench3d", "cat", "cd", "clear", "copy", "cores", "cp", "cpu", "cryptotest", "curl", "date", "hitches", "hwinfo", "specs", "ssh-keys", "audio", "pen", "video",
     "dns", "echo", "gpu", "help", "https", "imgview", "install-disk", "ling", "lingfu", "llm", "ls", "miao", "mkdir", "mv", "nic",
-    "nvme", "paste", "prof", "pwd", "rename-user", "report", "rm", "services", "ssh", "ssh-serve", "su", "sudo", "term", "theme",
-    "update-boot", "whoami", "wifi-intel",
+    "nvme", "passwd", "paste", "prof", "pwd", "rename-user", "report", "rm", "screenrec", "services", "ssh", "ssh-serve", "su", "sudo", "term", "theme",
+    "update-boot", "whoami", "wifi-intel", "bt",
 ];
 const SUBCOMMANDS: &[(&str, &[&str])] = &[
     ("lingfu", &["install", "search", "list", "update", "upgrade", "remove", "sync", "info"]),
@@ -361,6 +375,7 @@ const SUBCOMMANDS: &[(&str, &[&str])] = &[
     ("ssh-serve", &["on", "off"]),
     ("llm", &["status", "load", "stop"]),
     ("wifi-intel", &["up", "regs"]),
+    ("bt", &["status", "on", "off", "scan", "list", "paired", "pair", "connect", "disconnect", "remove", "confirm", "pairable", "block", "unblock", "blocked", "block-name", "unblock-name", "allow-keys", "allow-pointer", "audio", "log"]),
     ("ling", &["run", "eval", "demo"]),
     ("2fa", &["on", "off", "status"]),
     ("imgview", &["demo", "demosvg"]),
@@ -491,6 +506,24 @@ fn tab_complete() {
 
 /// Left button pressed inside the terminal: start a selection.
 pub fn mouse_down(mx: i64, my: i64) {
+    // the scrollbar: grab the thumb (or jump to where the track was hit)
+    let (sbx, sty, sth) = unsafe { SB_TRACK };
+    if mx >= sbx - 4 && mx < sbx + SB_W as i64 + 4 && my >= sty && my < sty + sth {
+        let (thy, thh) = unsafe { SB_THUMB };
+        if unsafe { SB_MAX } > 0 {
+            unsafe {
+                SB_GRAB = if my >= thy && my < thy + thh { my - thy } else { thh / 2 };
+                SB_DRAG = true;
+            }
+            sb_follow(my);
+        }
+        return;
+    }
+    // the tab and status strips are not text
+    let (ay, ah) = unsafe { AREA };
+    if ah > 0 && (my < ay || my >= ay + ah) {
+        return;
+    }
     let c = cell_at(mx, my);
     unsafe {
         SEL_A = c;
@@ -501,6 +534,10 @@ pub fn mouse_down(mx: i64, my: i64) {
 
 /// Left button held: extend the selection (the WM calls this every frame).
 pub fn mouse_drag(mx: i64, my: i64) {
+    if unsafe { SB_DRAG } {
+        sb_follow(my);
+        return;
+    }
     unsafe {
         if !SEL_DRAG {
             return;
@@ -518,11 +555,26 @@ pub fn mouse_drag(mx: i64, my: i64) {
 
 /// Left button released.
 pub fn mouse_up() {
-    unsafe { SEL_DRAG = false };
+    unsafe {
+        SEL_DRAG = false;
+        SB_DRAG = false;
+    }
 }
 
 pub fn selecting() -> bool {
-    unsafe { SEL_DRAG }
+    unsafe { SEL_DRAG || SB_DRAG }
+}
+
+/// Scrollbar drag: the thumb's top follows the pointer (less the grab offset).
+fn sb_follow(my: i64) {
+    unsafe {
+        let (_, sty, sth) = SB_TRACK;
+        let (_, thh) = SB_THUMB;
+        let span = (sth - thh).max(1);
+        let pos = (my - SB_GRAB - sty).clamp(0, span);
+        let max = SB_MAX as i64;
+        SCROLL = (max - (pos * max + span / 2) / span).clamp(0, max) as usize;
+    }
 }
 
 /// Right-click: copy the selection if there is one, else paste (Windows Terminal style).
@@ -740,6 +792,65 @@ fn push_install(lines: alloc::vec::Vec<(u8, alloc::string::String)>) {
     }
 }
 
+/// A claude reply's text up to its next line break (the session streams words, the
+/// scrollback holds lines), with the class it is shown in.
+static mut CLAUDE_LINE: alloc::string::String = alloc::string::String::new();
+static mut CLAUDE_CLS: Cls = Cls::Normal;
+
+/// show what the claude session printed since the last look: its roles as this window's
+/// colours (dim footers, accent tool calls / questions, red errors, green confirmations)
+fn pump_claude(cols: usize) {
+    use crate::claude::style::Role;
+    let id = crate::claude::TERM_ID;
+    // the window manager's loop presents frames without the app `present()` that runs
+    // coroutines: give the claude sessions (this window's and SSH's) their turn here
+    if crate::claude::any_state() > 0 {
+        crate::coro::yield_now();
+    }
+    let segs = crate::claude::take_segs(id);
+    let pend = unsafe { &mut *(&raw mut CLAUDE_LINE) };
+    for (role, text) in segs {
+        if role == Role::Prompt {
+            continue; // the window has its own input line
+        }
+        let cls = match role {
+            Role::Text => Cls::Normal,
+            Role::Dim => Cls::Dim,
+            Role::Error | Role::Del => Cls::Err,
+            Role::Ok | Role::Add => Cls::Ok,
+            _ => Cls::Accent,
+        };
+        for (k, piece) in text.split('\n').enumerate() {
+            if k > 0 {
+                let line = core::mem::take(pend);
+                push_wrapped(unsafe { CLAUDE_CLS }, line.as_bytes());
+                unsafe { CLAUDE_CLS = Cls::Normal };
+            }
+            if !piece.is_empty() {
+                if pend.is_empty() {
+                    unsafe { CLAUDE_CLS = cls };
+                }
+                pend.push_str(piece);
+                // a long paragraph wraps as it streams
+                while pend.len() > cols.max(20) {
+                    let mut cut = cols.max(20);
+                    while !pend.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    let at = pend[..cut].rfind(' ').filter(|&i| i > cut / 2).map(|i| i + 1).unwrap_or(cut);
+                    let head: alloc::string::String = pend.drain(..at).collect();
+                    push(unsafe { CLAUDE_CLS }, head.trim_end().as_bytes());
+                }
+            }
+        }
+    }
+    // waiting for the user (a question, the next prompt): show the unfinished line now
+    if !pend.is_empty() && crate::claude::state_code(id) != 2 {
+        let line = core::mem::take(pend);
+        push_wrapped(unsafe { CLAUDE_CLS }, line.as_bytes());
+    }
+}
+
 /// show whatever the model task has produced since the last look
 fn pump_llm(cols: usize) {
     if !llm::has_output() {
@@ -812,6 +923,14 @@ fn run(line: &str) {
             SEL_B = None;
         },
         "echo" => push(Cls::Normal, arg.as_bytes()),
+        // Claude in this window (claude/mod.rs): starts in the working directory
+        "claude" => {
+            let out = crate::claude::command(crate::claude::TERM_ID, lingfs::current_user(), cwd_str(), arg, crate::claude::style::Colors::None);
+            if !out.is_empty() {
+                push_wrapped(Cls::Normal, out.as_bytes());
+            }
+            pump_claude(COLS - 1);
+        },
         "ask" => {
             if arg.is_empty() {
                 push(Cls::Err, b"usage: ask <question>");
@@ -1098,6 +1217,25 @@ fn run(line: &str) {
                 push(Cls::Dim, line.as_bytes());
             }
         },
+        "passwd" => {
+            // passwd <new password>: changes the signed-in account's password
+            // (and re-wraps its keyring) after asking for the current one.
+            let new = arg.trim();
+            if new.len() < 4 || new.contains(' ') {
+                push(Cls::Err, b"usage: passwd <new password>   (4+ characters, no spaces; asks for the current one)");
+            } else {
+                let b = new.as_bytes();
+                let n = b.len().min(INPUT_MAX);
+                unsafe {
+                    PENDING[..n].copy_from_slice(&b[..n]);
+                    PENDING_LEN = n;
+                    PW_MODE = 4;
+                    PW_LEN = 0;
+                }
+                let line = alloc::format!("current password for {}:", lingfs::current_user());
+                push(Cls::Dim, line.as_bytes());
+            }
+        },
         "su" => {
             let target = if arg.is_empty() { "root" } else { arg };
             let b = target.as_bytes();
@@ -1185,9 +1323,9 @@ fn run(line: &str) {
         #[cfg(target_arch = "x86_64")]
         "install-disk" => push_install(crate::drivers::installer::command(arg)),
         #[cfg(target_arch = "x86_64")]
-        "update-boot" => push_install(crate::drivers::installer::update_boot()),
+        "update-boot" => push_install(crate::drivers::installer::update_boot_in(arg)),
         // the hardware / diagnostic commands the console and SSH share
-        "cpu" | "gpu" | "nvme" | "wifi-intel" | "cores" | "prof" | "bench3d" | "report" => {
+        "cpu" | "gpu" | "nvme" | "wifi-intel" | "cores" | "prof" | "bench3d" | "report" | "screenrec" => {
             let mut cwd = alloc::string::String::new();
             let out = crate::drivers::sshcmds::run(cmd, arg, "live", &mut cwd).unwrap_or_default();
             for l in out.lines() {
@@ -1196,12 +1334,22 @@ fn run(line: &str) {
             }
         },
         _ => {
-            let mut b = [0u8; 96];
-            let p = b"unknown command: ";
-            b[..p.len()].copy_from_slice(p);
-            let n = (cmd.len()).min(b.len() - p.len());
-            b[p.len()..p.len() + n].copy_from_slice(&cmd.as_bytes()[..n]);
-            push(Cls::Err, &b[..p.len() + n]);
+            // everything else the SSH shell knows (hitches, hwinfo, ssh-keys, audio, pen, video...):
+            // one command set for both, so a new command never goes missing here
+            let mut cwd = alloc::string::String::new();
+            if let Some(out) = crate::drivers::sshcmds::run(cmd, arg, "live", &mut cwd) {
+                for l in out.lines() {
+                    let cls = if l.contains("FAIL") || l.contains("failed") { Cls::Err } else { Cls::Normal };
+                    push(cls, l.as_bytes());
+                }
+            } else {
+                let mut b = [0u8; 96];
+                let p = b"unknown command: ";
+                b[..p.len()].copy_from_slice(p);
+                let n = (cmd.len()).min(b.len() - p.len());
+                b[p.len()..p.len() + n].copy_from_slice(&cmd.as_bytes()[..n]);
+                push(Cls::Err, &b[..p.len() + n]);
+            }
         },
     }
     // the prompt line's hostname / miao-shrine pieces may have changed
@@ -1215,13 +1363,20 @@ fn run_term(arg: &str) {
         let (t, b, a) = theme_colors();
         push(Cls::Accent, b"term -- this terminal's look (persisted)");
         push(Cls::Normal, alloc::format!("  text {t:06X}   back {b:06X}   accent {a:06X}   font {}", unsafe { ZOOM }).as_bytes());
-        push(Cls::Normal, b"  term <preset>              dusk ink paper rose ember gold moss iris");
+        push(Cls::Normal, alloc::format!("  term <preset>              lsx dusk ink paper rose ember gold moss iris   (now: {})", preset_name()).as_bytes());
         push(Cls::Normal, b"  term text|back|accent <c>  RRGGBB or red..violet, white, black, grey");
         push(Cls::Normal, b"  term font <1|2|3>          the pixel font, 1x..3x");
-        push(Cls::Dim, b"  dusk follows the global theme (theme dark|light)");
+        push(Cls::Normal, b"  term stats                 how long the window takes to draw");
+        push(Cls::Dim, b"  lsx is the LingStationX / LingCoder look (the default); dusk follows the global theme");
     };
     match sub {
         "" | "help" | "show" | "list" => show(),
+        "stats" => {
+            let (n, sum, worst) = unsafe { DRAW_STATS };
+            let avg = if n > 0 { sum / n } else { 0 };
+            push(Cls::Normal, alloc::format!("  draw: {n} frames, avg {avg} us, worst {worst} us (since the last `term stats`)").as_bytes());
+            unsafe { DRAW_STATS = (0, 0, 0) };
+        },
         "font" => {
             let z = rest.parse::<u32>().unwrap_or(0);
             if (1..=3).contains(&z) {
@@ -1671,7 +1826,7 @@ fn run_2fa(arg: &str) {
                 push(Cls::Ok, alloc::format!("  account: LingOS {user}   key: {spaced}   (time-based, 6 digits)").as_bytes());
                 push(Cls::Dim, alloc::format!("  ({uri})").as_bytes());
                 push(Cls::Normal, b"Then: 2fa confirm <the 6-digit code the app shows>");
-                if !crate::clock::is_set() {
+                if !crate::clock::from_network() {
                     push(Cls::Err, b"The clock is not set from the network: connect first, codes are time-based.");
                 }
             },
@@ -1892,6 +2047,16 @@ fn handle_pw_key(k: u8) -> bool {
                         Ok(m) => push(Cls::Ok, m.as_bytes()),
                         Err(e) => push(Cls::Err, alloc::format!("rename-user: {e}").as_bytes()),
                     }
+                } else if mode == 4 {
+                    let new = core::str::from_utf8(&pend[..plen]).unwrap_or("");
+                    let me = alloc::string::String::from(lingfs::current_user());
+                    if !users::verify_login(&me, pw) {
+                        push(Cls::Err, b"passwd: authentication failure");
+                    } else if users::set_password(&me, new) {
+                        push(Cls::Ok, alloc::format!("passwd: password changed for {me}").as_bytes());
+                    } else {
+                        push(Cls::Err, b"passwd: could not save the new password");
+                    }
                 }
                 PW_MODE = 0;
                 PW_LEN = 0;
@@ -1917,6 +2082,26 @@ fn handle_pw_key(k: u8) -> bool {
             _ => {},
         }
         true
+    }
+}
+
+/// The title bar's text-size buttons: one font step smaller (-1) or bigger
+/// (+1), 1x..3x like Ctrl +/- and `term font`, saved to `/termtheme`.
+pub fn zoom_step(d: i32) {
+    unsafe {
+        let z = (ZOOM as i32 + d).clamp(1, 3) as u32;
+        if z != ZOOM {
+            ZOOM = z;
+            save_theme();
+        }
+    }
+}
+
+/// The current font step (1..3), for the title bar's buttons.
+pub fn zoom() -> u32 {
+    unsafe {
+        load_theme();
+        ZOOM
     }
 }
 
@@ -1946,8 +2131,12 @@ pub fn key(k: u8) {
                 save_theme();
             },
             kb::CTRL_C => {
-                // Copy the mouse selection; with none, the last output line.
-                if !copy_selection() && COUNT > 0 {
+                // Copy the mouse selection; with none, the last output line -- or, while a
+                // claude session runs, stop its reply (twice: leave it).
+                if crate::claude::active(crate::claude::TERM_ID) && sel_range().is_none() {
+                    crate::claude::interrupt(crate::claude::TERM_ID);
+                    push(Cls::Dim, b"^C");
+                } else if !copy_selection() && COUNT > 0 {
                     let last = (HEAD + LINES - 1) % LINES;
                     clipboard::set(&rows()[last].text[..rows()[last].len]);
                 }
@@ -1969,6 +2158,17 @@ pub fn key(k: u8) {
             kb::UP_ARROW => history_recall(1),
             kb::DOWN_ARROW => history_recall(-1),
             b'\n' | b'\r' => {
+                // a claude session takes the line (a key being typed is neither echoed nor kept)
+                if crate::claude::active(crate::claude::TERM_ID) {
+                    let masked = crate::claude::masked(crate::claude::TERM_ID);
+                    if !masked {
+                        prompt_echo();
+                    }
+                    let line = alloc::string::String::from_utf8_lossy(&(&*&raw const INPUT)[..INPUT_LEN]).into_owned();
+                    INPUT_LEN = 0;
+                    crate::claude::input_line(crate::claude::TERM_ID, &line);
+                    return;
+                }
                 prompt_echo();
                 let mut tmp = [0u8; INPUT_MAX];
                 let n = INPUT_LEN;
@@ -2031,157 +2231,449 @@ fn cls_color(c: Cls) -> u32 {
     }
 }
 
-/// Draw the terminal into a window content rect. Grid geometry follows the
-/// zoom: bigger glyphs => fewer rows/cols => lower text resolution. The look
-/// is the LingStationX design system's: the terminal's own background color,
-/// a ROYGBIV key rule along the top, corner brackets, and a zsh-style prompt
-/// line (user@host, cwd, and the miao shrine's soul + dirty mark).
-pub fn draw(x: u32, y: u32, w: u32, h: u32) {
+// ── The look: LingStationX / LingCoder panel chrome ─────────────────────────
+// Layout inside the window body, top to bottom: the ROYGBIV key rule, a tab
+// strip (hatched + bracketed active tab, an LED readout of the grid size), the
+// screen (padded text grid + a slim scrollbar), and a status strip. The strips
+// and rules are a handful of rects per frame; the text is drawn exactly as
+// before (one glyph blit per cell), so typing and scrolling cost what they did.
+const RULE_H: u32 = 2;
+const TAB_H: u32 = 26;
+const STATUS_H: u32 = 20;
+const PAD_X: u32 = 12;
+const PAD_Y: u32 = 8;
+const SB_W: u32 = 8; // scrollbar track width
+const SB_GUT: u32 = 16; // the gutter it sits in, at the right edge
+
+/// The terminal's colours, plus the chrome derived from them (the LingCoder
+/// scheme: a slightly lifted panel for strips, a soft rule, a dim text).
+pub struct Chrome {
+    pub text: u32,
+    pub back: u32,
+    pub accent: u32,
+    pub panel: u32,
+    pub line: u32,
+    pub dim: u32,
+}
+pub fn chrome() -> Chrome {
+    load_theme();
+    let (text, back, accent) = theme_colors();
+    Chrome { text, back, accent, panel: mix(back, text, 1, 14), line: mix(back, text, 3, 16), dim: mix(text, back, 2, 5) }
+}
+
+/// The preset the current colours match ("custom" when hand-set).
+fn preset_name() -> &'static str {
+    match unsafe { THEME_CUSTOM } {
+        None => "dusk",
+        Some(c) => TERM_PRESETS.iter().find(|p| p.0 != "dusk" && (p.1, p.2, p.3) == c).map(|p| p.0).unwrap_or("custom"),
+    }
+}
+
+// last frame's geometry, for the mouse: the screen area (y, h), the scrollbar
+// track (x, y, h), the thumb (y, h), and the scroll range in rows
+static mut AREA: (i64, i64) = (0, 0);
+static mut SB_TRACK: (i64, i64, i64) = (0, 0, 0);
+static mut SB_THUMB: (i64, i64) = (0, 0);
+static mut SB_MAX: usize = 0;
+static mut SB_DRAG: bool = false;
+static mut SB_GRAB: i64 = 0;
+
+/// 1px rectangle outline.
+pub fn outline(x: u32, y: u32, w: u32, h: u32, col: u32) {
+    if w < 2 || h < 2 {
+        return;
+    }
+    framebuffer::back_fill_rect(x, y, w, 1, col);
+    framebuffer::back_fill_rect(x, y + h - 1, w, 1, col);
+    framebuffer::back_fill_rect(x, y, 1, h, col);
+    framebuffer::back_fill_rect(x + w - 1, y, 1, h, col);
+}
+
+/// The design system's corner brackets.
+fn brackets(x: u32, y: u32, w: u32, h: u32, arm: u32, col: u32) {
+    let arm = arm.min(w / 2).min(h / 2).max(1);
+    for (cx, cy, l, t) in [(x, y, true, true), (x + w - 1, y, false, true), (x, y + h - 1, true, false), (x + w - 1, y + h - 1, false, false)] {
+        framebuffer::back_fill_rect(if l { cx } else { cx + 1 - arm }, cy, arm, 1, col);
+        framebuffer::back_fill_rect(cx, if t { cy } else { cy + 1 - arm }, 1, arm, col);
+    }
+}
+
+/// 45-degree hatch (ds_hatch): 1px diagonals `sp` apart. For small boxes only
+/// (a tab chip, the caret cell) -- it touches every pixel of the box once.
+fn hatch(x: u32, y: u32, w: u32, h: u32, sp: u32, col: u32) {
+    let sp = sp.max(2);
+    for j in 0..h {
+        let mut i = (sp - (j % sp)) % sp;
+        while i < w {
+            framebuffer::back_set_pixel(x + i, y + j, col);
+            i += sp;
+        }
+    }
+}
+
+/// An 8x8 ASCII label with a transparent background (over hatching / strips).
+fn label(x: u32, y: u32, s: &[u8], col: u32) -> u32 {
+    for (k, &ch) in s.iter().enumerate() {
+        let g = font8x8::glyph(ch);
+        let cx = x + k as u32 * 8;
+        for (r, bits) in g.iter().enumerate() {
+            for c in 0..8u32 {
+                if (bits >> c) & 1 != 0 {
+                    framebuffer::back_set_pixel(cx + c, y + r as u32, col);
+                }
+            }
+        }
+    }
+    x + s.len() as u32 * 8
+}
+
+/// ds_word: one letter per square tile (outline + corner brackets), the
+/// LingStationX panel-heading lettering ("MIXER"). Returns the x after it.
+pub fn tile_word(x: u32, y: u32, s: u32, text: &[u8], col: u32) -> u32 {
+    let frame = mix(col, 0, 3, 10);
+    // light screens (the paper preset) keep the key colour itself for the letters
+    let ink = if is_light(theme_colors().1) { col } else { mix(col, 0xFFFFFF, 1, 4) };
+    for (k, &ch) in text.iter().enumerate() {
+        let tx = x + k as u32 * (s + 1);
+        if ch == b' ' {
+            continue;
+        }
+        outline(tx, y, s, s, frame);
+        if s >= 16 {
+            brackets(tx, y, s, s, (s * 28 / 100).max(2), col);
+        }
+        label(tx + (s - 8) / 2, y + (s - 8) / 2, &[ch.to_ascii_uppercase()], ink);
+    }
+    x + text.len() as u32 * (s + 1)
+}
+
+/// The input caret: a hatched, outlined cell (ds-style), in the accent.
+fn caret(x: u32, y: u32, w: u32, h: u32, accent: u32, back: u32) {
+    framebuffer::back_fill_rect(x, y, w, h, mix(accent, back, 4, 5));
+    hatch(x + 1, y + 1, w.saturating_sub(2), h.saturating_sub(2), 3, mix(accent, back, 2, 5));
+    outline(x, y, w, h, accent);
+}
+
+/// The prompt chevron (a two-pixel ">" the height of a glyph).
+fn chevron(x: u32, y: u32, size: u32, col: u32) {
+    let half = (size / 2).max(2);
+    for i in 0..half {
+        framebuffer::back_fill_rect(x + i, y + i, 2, 1, col);
+        framebuffer::back_fill_rect(x + i, y + size - 1 - i, 2, 1, col);
+    }
+}
+
+/// Draw the terminal into the window body. `round` = the window's corner
+/// radius: the status strip along the bottom follows the rounded corners.
+/// Grid geometry follows the zoom: bigger glyphs => fewer rows/cols.
+pub fn draw(x: u32, y: u32, w: u32, h: u32, round: u32) {
+    let t0 = crate::arch::timer::now_us();
+    draw_inner(x, y, w, h, round);
+    let us = crate::arch::timer::now_us().saturating_sub(t0);
+    unsafe {
+        DRAW_STATS.0 += 1;
+        DRAW_STATS.1 += us;
+        DRAW_STATS.2 = DRAW_STATS.2.max(us);
+    }
+}
+
+/// (frames, total us, worst us) spent in `draw` since the last `term stats`.
+static mut DRAW_STATS: (u64, u64, u64) = (0, 0, 0);
+
+fn draw_inner(x: u32, y: u32, w: u32, h: u32, round: u32) {
     unsafe {
         if !STARTED {
             STARTED = true;
             banner();
         }
     }
-    let (txt, back, accent) = theme_colors();
-    let dim = mix(txt, back, 2, 5);
-    // The content area in the terminal's own background (the window body
-    // around it keeps the global panel color -- a framed screen).
-    framebuffer::back_fill_rect(x, y, w, h, back);
+    let ch = chrome();
+    let (txt, back, accent, dim) = (ch.text, ch.back, ch.accent, ch.dim);
+    let z = unsafe { ZOOM };
+    let gw = 8 * z;
+    let gh = 8 * z + 2 * z;
+    if w < 6 * gw + PAD_X + SB_GUT || h < RULE_H + TAB_H + STATUS_H + 2 * gh {
+        framebuffer::back_fill_rect(x, y, w, h, back);
+        return;
+    }
+
     // ROYGBIV rule: the design system's seven keys, across the top edge.
     let seg_w = w / 7;
     for (i, c) in ROYGBIV.iter().enumerate() {
         let sx = x + i as u32 * seg_w;
         let sw = if i == 6 { w - 6 * seg_w } else { seg_w };
-        framebuffer::back_fill_rect(sx, y, sw, 2, *c);
-    }
-    // Corner brackets (dimmed accent), under the text.
-    let bc = mix(accent, back, 2, 5);
-    let arm = 10u32.min(w / 4);
-    for (cx, cy, dx, dy) in [(x, y + 4, 1i32, 1i32), (x + w - 1, y + 4, -1, 1), (x, y + h - 1, 1, -1), (x + w - 1, y + h - 1, -1, -1)] {
-        let hx = if dx > 0 { cx } else { cx - (arm - 1) };
-        framebuffer::back_fill_rect(hx, cy, arm, 1, bc);
-        let vy = if dy > 0 { cy } else { cy - (arm - 1) };
-        framebuffer::back_fill_rect(cx, vy, 1, arm, bc);
+        framebuffer::back_fill_rect(sx, y, sw, RULE_H, *c);
     }
 
-    let z = unsafe { ZOOM };
-    let gw = 8 * z;
-    let gh = 8 * z + 2 * z;
-    let cols = ((w / gw).max(1)) as usize;
+    // ── tab strip ──
+    let ty = y + RULE_H;
+    framebuffer::back_fill_rect(x, ty, w, TAB_H, ch.panel);
+    framebuffer::back_fill_rect(x, ty + TAB_H - 1, w, 1, ch.line);
+    let claude_on = crate::claude::active(crate::claude::TERM_ID);
+    let mut tx = x + 8;
+    for (name, on, key) in [(&b"shell"[..], !claude_on, accent), (&b"claude"[..], claude_on, ROYGBIV[6])] {
+        if name == b"claude" && !claude_on {
+            continue;
+        }
+        let cw = name.len() as u32 * 8 + 24;
+        let cy = ty + 4;
+        let chh = TAB_H - 9;
+        if on {
+            framebuffer::back_fill_rect(tx, cy, cw, chh, mix(ch.panel, 0, 3, 10));
+            hatch(tx + 1, cy + 1, cw - 2, chh - 2, 5, mix(key, ch.panel, 3, 4));
+            outline(tx, cy, cw, chh, mix(key, ch.panel, 1, 10));
+            brackets(tx, cy, cw, chh, 5, key);
+        }
+        // a key square, then the name
+        framebuffer::back_fill_rect(tx + 7, cy + chh / 2 - 2, 4, 4, key);
+        label(tx + 15, cy + (chh - 8) / 2, name, if !on { dim } else if is_light(back) { txt } else { mix(txt, 0xFFFFFF, 1, 3) });
+        tx += cw + 6;
+    }
+
+    // ── geometry of the screen ──
+    let sy = y + h - STATUS_H; // status strip top
+    let ay = ty + TAB_H; // screen top
+    let ah = sy - ay;
+    let gx = x + PAD_X;
+    let gwid = w.saturating_sub(PAD_X + SB_GUT + 4);
+    let cols = ((gwid / gw).max(1)) as usize;
+    // output rows, then a rule, the prompt info line and the input line
+    let grid_rows = ((ah.saturating_sub(PAD_Y + 6 + 6) / gh).max(3)) as usize;
+    let out_rows = grid_rows - 2;
+
+    // LED readout (LingStationX transport display): the grid size, right end
+    {
+        let led = alloc::format!("{}x{}", cols, out_rows);
+        let lw = led.len() as u32 * 8 + 14;
+        let lx = x + w - lw - 10;
+        let ly = ty + 4;
+        framebuffer::back_fill_rect(lx, ly, lw, TAB_H - 9, mix(back, 0, 1, 3));
+        outline(lx, ly, lw, TAB_H - 9, ch.line);
+        label(lx + 7, ly + (TAB_H - 9 - 8) / 2, led.as_bytes(), if is_light(back) { 0x1F8A45 } else { ROYGBIV[3] });
+        let p = preset_name().as_bytes();
+        label(lx - p.len() as u32 * 8 - 10, ly + (TAB_H - 9 - 8) / 2, p, dim);
+    }
+
+    // The screen in the terminal's own background.
+    framebuffer::back_fill_rect(x, ay, w, ah, back);
+
     pump_llm(cols.saturating_sub(1));
+    pump_claude(cols.saturating_sub(1));
     // a running disk install moves on a slice per frame and reports here
     #[cfg(target_arch = "x86_64")]
     if crate::drivers::installer::running() {
         push_install(crate::drivers::installer::pump());
     }
-    // Text starts under the rule; the last two grid rows are the prompt
-    // info line and the input line.
-    let top = y + 5;
-    let grid_rows = (((h.saturating_sub(5)) / gh).max(3)) as usize;
-    let out_rows = grid_rows - 2;
+    let top = ay + PAD_Y;
 
     let count = unsafe { COUNT };
     let head = unsafe { HEAD };
-    let scroll = unsafe { SCROLL }.min(count.saturating_sub(1));
-    // Bottom visible row is (count-1-scroll); show `out_rows` up from there.
+    // never scroll past a full screen of history
+    let max_scroll = count.saturating_sub(out_rows);
+    let scroll = unsafe { SCROLL }.min(max_scroll);
+    unsafe { SCROLL = scroll };
+    // Bottom visible row is (count-1-scroll); fill `out_rows` up from there.
     let last = count.saturating_sub(1).saturating_sub(scroll);
-    let first = last.saturating_sub(out_rows.saturating_sub(1));
     let abs0 = unsafe { TOTAL } - count as u64; // absolute number of logical row 0
-    unsafe { GRID = (x as i64, top as i64, gw as i64, gh as i64, cols, out_rows, abs0 + first as u64) };
-    let sel_back = mix(accent, back, 2, 5);
-    let mut ry = top;
-    for vis in first..=last {
-        if count == 0 {
-            break;
+    // Reflow: a stored row wider than the grid wraps onto as many screen rows
+    // as it needs, recomputed every frame -- so a narrower window, a snap to
+    // half the screen or a bigger font re-wraps the scrollback instead of
+    // cutting it off. `segs` = (logical row, first column) per screen row.
+    let mut segs: Vec<(usize, usize)> = Vec::new();
+    if count > 0 {
+        let mut vis = last as isize;
+        while vis >= 0 && segs.len() < out_rows {
+            let ring = (head + LINES - count + vis as usize) % LINES;
+            let nseg = rows()[ring].len.div_ceil(cols).max(1);
+            for k in (0..nseg).rev() {
+                if segs.len() < out_rows {
+                    segs.push((vis as usize, k * cols));
+                }
+            }
+            vis -= 1;
         }
+        segs.reverse();
+    }
+    let first = segs.first().map(|s| s.0).unwrap_or(0);
+    unsafe {
+        GRID = (gx as i64, top as i64, gw as i64, gh as i64, cols, out_rows, abs0 + first as u64);
+        AREA = (ay as i64, ah as i64);
+        let vm = &mut *&raw mut VMAP;
+        vm.clear();
+        vm.extend(segs.iter().map(|&(v, off)| (abs0 + v as u64, off)));
+    }
+    // selection: a tint of the key colour with an accent underline (LingCoder's
+    // selected-row look)
+    let sel_back = mix(accent, back, 7, 10);
+    let mut ry = top;
+    for &(vis, off) in segs.iter() {
         // ring index of logical row `vis` (0 = oldest kept)
         let ring = (head + LINES - count + vis) % LINES;
         let r = &rows()[ring];
         let color = cls_color(r.cls);
-        let n = r.len.min(cols);
-        let sel = sel_cols(abs0 + vis as u64, n);
-        if let Some((f, t)) = sel {
-            // the selection band: the selected cells, plus a sliver on an empty / short line
-            let wcells = (t.min(cols).saturating_sub(f)).max(if t > f || n == 0 { 1 } else { 0 });
-            if wcells > 0 {
-                let wpx = if t > f { wcells as u32 * gw } else { gw / 2 };
-                framebuffer::back_fill_rect(x + f as u32 * gw, ry, wpx, gh, sel_back);
-            }
+        let len = r.len;
+        let n = len.saturating_sub(off).min(cols);
+        let sel = sel_cols(abs0 + vis as u64, len);
+        // this screen row's share of the selection, in its own columns
+        // (an empty selected line gets a sliver)
+        let seg_sel = match sel {
+            Some((f, t)) if t > f => {
+                let (fs, ts) = (f.max(off), t.min(off + n));
+                if ts > fs { Some((fs - off, ts - off)) } else { None }
+            },
+            Some(_) if len == 0 => Some((0, 0)),
+            _ => None,
+        };
+        if let Some((f, t)) = seg_sel {
+            let wpx = if t > f { (t - f) as u32 * gw } else { gw / 2 };
+            framebuffer::back_fill_rect(gx + f as u32 * gw, ry, wpx, gh, sel_back);
         }
-        for (ci, &ch) in r.text[..n].iter().enumerate() {
-            let in_sel = matches!(sel, Some((f, t)) if ci >= f && ci < t);
+        for (ci, &c) in r.text[off..off + n].iter().enumerate() {
+            let in_sel = matches!(seg_sel, Some((f, t)) if ci >= f && ci < t);
             let bg = if in_sel { sel_back } else { back };
-            font8x8::draw_char_scaled(x + ci as u32 * gw, ry, ch, color, bg, z);
+            font8x8::draw_char_scaled(gx + ci as u32 * gw, ry, c, color, bg, z);
+        }
+        if let Some((f, t)) = seg_sel {
+            let wpx = if t > f { (t - f) as u32 * gw } else { gw / 2 };
+            framebuffer::back_fill_rect(gx + f as u32 * gw, ry + gh - 1, wpx, 1, accent);
         }
         // output in any script (ls of Unicode names, programs that print UTF-8)
         if sel.is_none() {
-            font8x8::overlay_utf8(x, ry, &r.text[..n], gw, 8 * z, color, back, cols);
+            font8x8::overlay_utf8(gx, ry, &r.text[off..off + n], gw, 8 * z, color, back, cols);
         }
         ry += gh;
     }
 
-    // Prompt info line (zsh-style): user@host  /cwd  (miao:soul +)
-    let iy = top + (grid_rows as u32 - 2) * gh;
+    // ── scrollbar (LingCoder's u_scroll_y): a dark framed track, a rounded thumb ──
     {
-        let max_x = x + w;
-        let mut px = x;
-        let mut seg = |s: &[u8], color: u32| {
-            for &ch in s {
+        let sbx = x + w - SB_GUT + (SB_GUT - SB_W) / 2;
+        let sty = ay + 4;
+        let sth = ah.saturating_sub(8);
+        framebuffer::back_fill_rect(sbx, sty, SB_W, sth, mix(back, 0, 1, 3));
+        outline(sbx, sty, SB_W, sth, ch.line);
+        let (mut thy, mut thh) = (0u32, 0u32);
+        if max_scroll > 0 && sth > 8 {
+            thh = ((sth as usize * out_rows / count.max(1)) as u32).clamp(24.min(sth), sth);
+            let span = sth - thh;
+            thy = sty + (span as usize * (max_scroll - scroll) / max_scroll) as u32;
+            let tc = if unsafe { SB_DRAG } { dim } else { mix(ch.line, txt, 1, 4) };
+            framebuffer::back_fill_rounded_rect(sbx + 1, thy + 1, SB_W - 2, thh.saturating_sub(2), 3, tc);
+        }
+        unsafe {
+            SB_TRACK = (sbx as i64, sty as i64, sth as i64);
+            SB_THUMB = (thy as i64, thh as i64);
+            SB_MAX = max_scroll;
+        }
+    }
+
+    // ── prompt: a rule, the zsh-style info line, the input line ──
+    let py = sy - 6 - gh; // input line
+    let iy = py - gh; // info line
+    framebuffer::back_fill_rect(gx, iy - 4, gwid, 1, ch.line);
+    {
+        let max_x = gx + gwid;
+        let mut px = gx;
+        // a segment: a key square, then the text
+        let mut seg = |s: &[u8], color: u32, key: Option<u32>| {
+            if let Some(k) = key {
+                if px + gw <= max_x {
+                    let q = (4 * z).max(4);
+                    framebuffer::back_fill_rect(px + (gw - q) / 2, iy + (8 * z - q) / 2, q, q, k);
+                    px += gw;
+                }
+            }
+            for &c in s {
                 if px + gw > max_x {
                     return;
                 }
-                font8x8::draw_char_scaled(px, iy, ch, color, back, z);
+                font8x8::draw_char_scaled(px, iy, c, color, back, z);
                 px += gw;
             }
         };
         let ok_col = if is_light(back) { 0x1F8A45 } else { 0x6AC06A };
         let red = if is_light(back) { 0xC03A28 } else { ROYGBIV[0] };
         let user = lingfs::current_user();
-        seg(user.as_bytes(), ok_col);
-        seg(b"@", dim);
+        seg(user.as_bytes(), ok_col, Some(ok_col));
+        seg(b"@", dim, None);
         let hn = unsafe { &(&*&raw const HOSTNAME)[..HOSTNAME_LEN] };
-        seg(if hn.is_empty() { b"lingos" } else { hn }, accent);
-        seg(b"  /", red);
-        seg(cwd_str().as_bytes(), red);
+        seg(if hn.is_empty() { b"lingos" } else { hn }, accent, None);
+        seg(b"  ", dim, None);
+        seg(b"/", red, Some(red));
+        seg(cwd_str().as_bytes(), red, None);
         let soul = unsafe { &(&*&raw const MIAO_SOUL)[..MIAO_SOUL_LEN] };
         if !soul.is_empty() {
-            seg(b"  (", dim);
-            seg(b"miao:", ROYGBIV[6]);
-            seg(soul, ROYGBIV[4]);
+            seg(b"  ", dim, None);
+            seg(b"(", dim, Some(ROYGBIV[6]));
+            seg(b"miao:", ROYGBIV[6], None);
+            seg(soul, ROYGBIV[4], None);
             if unsafe { MIAO_DIRTY } {
-                seg(b" +", ROYGBIV[2]);
+                seg(b" +", ROYGBIV[2], None);
             }
-            seg(b")", dim);
+            seg(b")", dim, None);
         }
     }
 
-    // Input prompt on the bottom row. In sudo/su password mode, show a
-    // "password:" label and mask the entry with asterisks.
-    let py = top + (grid_rows as u32 - 1) * gh;
+    // Input on the bottom row. In sudo/su password mode, show a "password:"
+    // label and mask the entry with asterisks.
     let pw_mode = unsafe { PW_MODE };
     if pw_mode != 0 {
-        let label: &[u8] = b"password:";
-        for (ci, &ch) in label.iter().enumerate() {
-            font8x8::draw_char_scaled(x + ci as u32 * gw, py, ch, dim, back, z);
+        let lbl: &[u8] = b"password:";
+        for (ci, &c) in lbl.iter().enumerate() {
+            font8x8::draw_char_scaled(gx + ci as u32 * gw, py, c, dim, back, z);
         }
         let pl = unsafe { PW_LEN };
-        let base = label.len() as u32 + 1;
+        let base = lbl.len() as u32 + 1;
         let shown = pl.min(cols.saturating_sub(base as usize + 1));
         for i in 0..shown {
-            font8x8::draw_char_scaled(x + (base + i as u32) * gw, py, b'*', txt, back, z);
+            font8x8::draw_char_scaled(gx + (base + i as u32) * gw, py, b'*', txt, back, z);
         }
-        framebuffer::back_fill_rect(x + (base + shown as u32) * gw, py, gw / 4 + 1, gh, accent);
+        let cx = gx + (base + shown as u32) * gw;
+        caret(cx, py.saturating_sub(z), gw, 8 * z + 2 * z, accent, back);
+        // a password: the input method stays out of it
+        crate::drivers::ime::report_native(cx as i32, py as i32, gh as i32, true);
     } else {
-        font8x8::draw_char_scaled(x, py, b'>', accent, back, z);
+        chevron(gx + z, py, 8 * z, accent);
         let inp = unsafe { &(&*&raw const INPUT)[..INPUT_LEN] };
         let shown = inp.len().min(cols.saturating_sub(3));
         let start = inp.len() - shown;
-        for (ci, &ch) in inp[start..].iter().enumerate() {
-            font8x8::draw_char_scaled(x + (ci as u32 + 2) * gw, py, ch, txt, back, z);
+        // `claude login`'s key is typed here masked
+        let secret = crate::claude::masked(crate::claude::TERM_ID);
+        for (ci, &c) in inp[start..].iter().enumerate() {
+            font8x8::draw_char_scaled(gx + (ci as u32 + 2) * gw, py, if secret { b'*' } else { c }, txt, back, z);
         }
-        font8x8::overlay_utf8(x + 2 * gw, py, &inp[start..], gw, 8 * z, txt, back, cols);
-        framebuffer::back_fill_rect(x + (shown as u32 + 2) * gw, py, gw / 4 + 1, gh, accent);
+        if !secret {
+            font8x8::overlay_utf8(gx + 2 * gw, py, &inp[start..], gw, 8 * z, txt, back, cols);
+        }
+        let cx = gx + (shown as u32 + 2) * gw;
+        caret(cx, py.saturating_sub(z), gw, 8 * z + 2 * z, accent, back);
+        // the input method's pre-edit and candidates go at this caret (drivers/ime.rs)
+        crate::drivers::ime::report_native(cx as i32, py as i32, gh as i32, false);
+    }
+
+    // ── status strip (LingCoder's status bar), following the rounded corners ──
+    for j in 0..STATUS_H {
+        let row = h - STATUS_H + j;
+        let ins = if round > 0 { framebuffer::rounded_row_inset(row, h + 1, round) } else { 0 };
+        framebuffer::back_fill_rect(x + ins, sy + j, w.saturating_sub(2 * ins), 1, if j == 0 { ch.line } else { ch.panel });
+    }
+    {
+        let ly = sy + (STATUS_H - 8) / 2 + 1;
+        let (msg, mc): (alloc::string::String, u32) = if scroll > 0 {
+            (alloc::format!("scrollback -{scroll}   PgDn / drag the bar to return"), ROYGBIV[2])
+        } else if let Some(t) = sel_range().and_then(|_| sel_text()) {
+            (alloc::format!("{} chars selected   Ctrl+C or right-click copies", t.len()), accent)
+        } else if claude_on {
+            (alloc::string::String::from("claude session   Ctrl+C stops the reply   exit leaves"), ROYGBIV[6])
+        } else {
+            (alloc::string::String::from("ready   Tab completes   Up/Down history   right-click pastes"), dim)
+        };
+        framebuffer::back_fill_rect(x + 12, ly + 2, 4, 4, mc);
+        let room = (w / 2 / 8) as usize;
+        let mb = msg.as_bytes();
+        label(x + 22, ly, &mb[..mb.len().min(room)], if mc == dim { dim } else { mix(mc, txt, 1, 3) });
+        let right = alloc::format!("term {}   font {}x   {} lines", preset_name(), z, count);
+        let rb = right.as_bytes();
+        label(x + w - 14 - rb.len() as u32 * 8, ly, rb, dim);
     }
     let _ = input_str;
 }

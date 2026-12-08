@@ -294,10 +294,39 @@ pub fn put_object_nosync(data: &[u8]) -> Result<Hash, ()> {
     Ok(hash)
 }
 
+/// Recently read objects. An object's name is the BLAKE3 hash of its bytes, so a cached copy
+/// can never be stale: a changed file or folder is a new object with a new hash. Every path
+/// lookup reads the root tree and each folder on the way (eight one-sector reads per object);
+/// with the home tree on a data volume, each folder listing an app made still walked lingfs
+/// for the same few trees. Only objects the index still lists are served from here.
+const OCACHE_N: usize = 256;
+static mut OCACHE: alloc::vec::Vec<(Hash, u16, alloc::boxed::Box<[u8; BLOCK_SIZE]>)> = alloc::vec::Vec::new();
+static mut OCACHE_NEXT: usize = 0;
+/// `fsbench ... lingfs-cache off` (SSH) turns it off, to compare timings.
+pub static OCACHE_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
 pub fn get_object(hash: &Hash, out: &mut [u8; BLOCK_SIZE]) -> Result<Option<usize>, ()> {
     let Some(slot) = find(hash) else { return Ok(None) };
     let e = unsafe { OBJECTS.index[slot] };
+    let on = OCACHE_ON.load(core::sync::atomic::Ordering::Relaxed);
+    let cache = unsafe { &mut *(&raw mut OCACHE) };
+    if on {
+        if let Some(c) = cache.iter().find(|c| c.0 == *hash && c.1 == e.len) {
+            out.copy_from_slice(&c.2[..]);
+            return Ok(Some(e.len as usize));
+        }
+    }
     read_block(block_to_lba(e.block), out)?;
+    if on {
+        let item = (*hash, e.len, alloc::boxed::Box::new(*out));
+        if cache.len() < OCACHE_N {
+            cache.push(item);
+        } else {
+            let k = unsafe { OCACHE_NEXT } % OCACHE_N;
+            cache[k] = item;
+            unsafe { OCACHE_NEXT = k + 1 };
+        }
+    }
     Ok(Some(e.len as usize))
 }
 

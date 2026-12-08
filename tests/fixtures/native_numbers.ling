@@ -1,0 +1,196 @@
+// Numeric edge cases for the JIT's unboxed numbers. tests/integration_tests.rs
+// runs this on the interpreter (the reference) and the JIT; outputs must match.
+
+fn fib(n: number) -> number {
+    if n <= 1 {
+        n
+    } else {
+        fib(n - 1) + fib(n - 2)
+    }
+}
+
+fn fact(n: number) -> number {
+    if n <= 1 {
+        1
+    } else {
+        n * fact(n - 1)
+    }
+}
+
+fn halves(x: number) -> number {
+    if x < 1 {
+        x
+    } else {
+        halves(x / 2) + 0.25
+    }
+}
+
+fn is_even(n: number) -> number {
+    if n == 0 {
+        1
+    } else {
+        is_odd(n - 1)
+    }
+}
+
+fn is_odd(n: number) -> number {
+    if n == 0 {
+        0
+    } else {
+        is_even(n - 1)
+    }
+}
+
+fn half(n: number) -> number {
+    (n - (n % 2)) / 2
+}
+
+fn third(n: number) -> number {
+    (n - (n % 3)) / 3
+}
+
+fn gcd(a: number, b: number) -> number {
+    bind x = a
+    bind y = b
+    while y > 0 {
+        bind t = x % y
+        bind x = y
+        bind y = t
+    }
+    x
+}
+
+fn repeat(s, n) {
+    if n <= 0 {
+        ""
+    } else {
+        s + repeat(s, n - 1)
+    }
+}
+
+fn pick(flag, a, b) {
+    if flag > 0 {
+        a
+    } else {
+        b
+    }
+}
+
+bind start = do {
+    // recursion: integer, overflowing, fractional, mutual, strings
+    print("fib ", fib(0), " ", fib(1), " ", fib(2), " ", fib(7), " ", fib(20))
+    print("fact ", fact(5), " ", fact(18), " ", fact(30))
+    print("halves ", halves(100), " ", halves(0.5))
+    print("even ", is_even(10), " ", is_even(7))
+    print("repeat ", repeat("ab", 5))
+    print("pick ", pick(1, "yes", 2), " ", pick(0, "yes", 2))
+
+    // products and doublings that leave 2^53 must not wrap
+    bind f = 1
+    bind i = 1
+    while i <= 30 {
+        bind f = f * i
+        bind i = i + 1
+    }
+    print("loop fact ", f)
+    bind p = 1
+    bind i = 0
+    while i < 70 {
+        bind p = p + p
+        bind i = i + 1
+    }
+    print("doubling ", p)
+    bind a = 0
+    bind b = 1
+    bind i = 0
+    while i < 100 {
+        bind c = a + b
+        bind a = b
+        bind b = c
+        bind i = i + 1
+    }
+    print("fib100 ", a)
+
+    // remainders: small, large, negative, power of two
+    bind s = 0
+    bind i = 0
+    while i < 5000 {
+        bind s = s + (i * 7919) % 97 + (i * i) % 65521 + i % 8 + (i * 1000003) % 104729
+        bind i = i + 1
+    }
+    print("rems ", s)
+    bind s = 0
+    bind i = 0 - 50
+    while i < 50 {
+        bind s = s + (i * 13) % 7 + (i % 8) * 3
+        bind i = i + 1
+    }
+    print("neg rems ", s)
+
+    // counting down, and a step that jumps over the limit
+    bind s = 0
+    bind i = 100
+    while i >= 0 - 5 {
+        bind s = s + i * i
+        bind i = i - 7
+    }
+    print("down ", s, " ", i)
+
+    // integer-division idiom
+    print("half ", half(7), " ", half(8), " ", half(0 - 7), " ", half(7.5))
+    print("third ", third(100), " ", third(0 - 100))
+    print("gcd ", gcd(1071, 462), " ", gcd(17, 5))
+
+    // one name, several unrelated types
+    bind x = 10
+    bind x = x % 3
+    print("x int ", x)
+    bind x = x / 4
+    print("x frac ", x)
+    bind x = "text"
+    print("x str ", x)
+    bind x = 2.5
+    while x < 50 {
+        bind x = x * 1.5
+    }
+    print("x float ", x)
+
+    // && / || in branches, with mixed kinds
+    bind n = 0
+    bind i = 0
+    while i < 40 {
+        if i > 5 && i < 10 || i == 20 {
+            bind n = n + 1
+        }
+        if i * 0.5 > 3.2 && (i % 2 == 0 || i > 30) {
+            bind n = n + 100
+        }
+        bind i = i + 1
+    }
+    print("conds ", n)
+
+    // math builtins on ints and floats
+    print("math ", floor(7.9), " ", floor(0 - 7.1), " ", ceil(2.1), " ", round(2.5), " ", abs(0 - 3), " ", sqrt(144))
+    bind m = 0.0
+    bind i = 0
+    while i < 100 {
+        bind m = m + sin(i) * cos(i / 3) + sqrt(i) + abs(50 - i) + floor(i / 7)
+        bind i = i + 1
+    }
+    print("math loop ", m)
+
+    // numbers through a list
+    bind xs = list_new()
+    bind i = 0
+    while i < 10 {
+        bind xs = list_push(xs, i * 1.5)
+        bind i = i + 1
+    }
+    bind t = 0
+    bind i = 0
+    while i < len(xs) {
+        bind t = t + list_get(xs, i)
+        bind i = i + 1
+    }
+    print("list ", t, " ", len(xs))
+}

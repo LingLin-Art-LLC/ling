@@ -100,28 +100,40 @@ struct Rect {
     h: usize,
 }
 
-const HINT: &str = "Drag: capture an area   Enter / click: full screen   Esc: cancel";
+const HINT: &str = "Drag: area   Enter / click: full screen   R: record video   Esc: cancel";
 const FULL_BTN: &str = "Full screen";
+const REC_BTN: &str = "Record video";
+
+/// What the overlay ended with.
+enum Pick {
+    Shot(Rect),
+    Record,
+    Cancel,
+}
 
 /// 2x text on screens wide enough for the hint bar at that size.
 fn ui_scale(w: usize) -> i64 {
-    if (HINT.len() + FULL_BTN.len() + 8) * 16 + 80 <= w {
+    if (HINT.len() + FULL_BTN.len() + REC_BTN.len() + 12) * 16 + 100 <= w {
         2
     } else {
         1
     }
 }
 
-/// The hint bar (top centre) and its "Full screen" button: (bar, button) as x, y, w, h.
-fn bar_layout(w: usize) -> ((i64, i64, i64, i64), (i64, i64, i64, i64)) {
+type Box4 = (i64, i64, i64, i64);
+
+/// The hint bar (top centre), its "Full screen" and "Record video" buttons, as x, y, w, h.
+fn bar_layout(w: usize) -> (Box4, Box4, Box4) {
     let s = ui_scale(w);
     let h = 16 * s;
     let hint_w = HINT.len() as i64 * 8 * s + 12 * s;
     let btn_w = FULL_BTN.len() as i64 * 8 * s + 12 * s;
-    let total = hint_w + 8 * s + btn_w;
+    let rec_w = REC_BTN.len() as i64 * 8 * s + 12 * s;
+    let total = hint_w + 8 * s + btn_w + 8 * s + rec_w;
     let x = (w as i64 - total) / 2;
     let y = 12 * s;
-    ((x, y, hint_w, h), (x + hint_w + 8 * s, y, btn_w, h))
+    let bx = x + hint_w + 8 * s;
+    ((x, y, hint_w, h), (bx, y, btn_w, h), (bx + btn_w + 8 * s, y, rec_w, h))
 }
 
 fn inside(p: (i64, i64), r: (i64, i64, i64, i64)) -> bool {
@@ -175,12 +187,14 @@ fn draw(out: &mut [u32], frame: &[u32], dimmed: &[u32], w: usize, h: usize, sel:
         }
         cv.label(lx, ly, &size, s);
     }
-    let (bar, btn) = bar_layout(w);
+    let (bar, btn, rec) = bar_layout(w);
     cv.label(bar.0, bar.1, HINT, s);
-    let hot = inside(m, btn) && sel.is_none();
-    cv.fill(btn.0, btn.1, btn.2, btn.3, if hot { ACCENT } else { PANEL });
-    cv.outline(btn.0, btn.1, btn.2, btn.3, 1, ACCENT);
-    cv.text(btn.0 + 6 * s, btn.1 + 4 * s, FULL_BTN, INK, s);
+    for (b, label, hot_c) in [(btn, FULL_BTN, ACCENT), (rec, REC_BTN, 0xC0392B)] {
+        let hot = inside(m, b) && sel.is_none();
+        cv.fill(b.0, b.1, b.2, b.3, if hot { hot_c } else { PANEL });
+        cv.outline(b.0, b.1, b.2, b.3, 1, ACCENT);
+        cv.text(b.0 + 6 * s, b.1 + 4 * s, label, INK, s);
+    }
     // crosshair: a dark-edged white cross that reads on any background
     let (x, y) = m;
     cv.fill(x - 11, y - 1, 23, 3, 0x101010);
@@ -190,7 +204,7 @@ fn draw(out: &mut [u32], frame: &[u32], dimmed: &[u32], w: usize, h: usize, sel:
 }
 
 /// What the user picked: an area, the whole screen, or nothing (cancel).
-fn select(frame: &[u32], w: usize, h: usize) -> Option<Rect> {
+fn select(frame: &[u32], w: usize, h: usize) -> Pick {
     let full = Rect { x: 0, y: 0, w, h };
     let dimmed: Vec<u32> = frame.iter().map(|&c| dim(c)).collect();
     let mut out = alloc::vec![0u32; w * h];
@@ -204,8 +218,9 @@ fn select(frame: &[u32], w: usize, h: usize) -> Option<Rect> {
         loop {
             match keyboard::poll_char() {
                 0 => break,
-                27 => return None,
-                b'\n' | b'\r' => return Some(full),
+                27 => return Pick::Cancel,
+                b'\n' | b'\r' => return Pick::Shot(full),
+                b'r' | b'R' => return Pick::Record,
                 _ => {},
             }
         }
@@ -215,11 +230,14 @@ fn select(frame: &[u32], w: usize, h: usize) -> Option<Rect> {
         }
         let (left, right) = (b & 1 != 0, b & 2 != 0);
         if right && was & 2 == 0 {
-            return None;
+            return Pick::Cancel;
         }
         if left && was & 1 == 0 {
             if inside((mx, my), bar_layout(w).1) {
-                return Some(full);
+                return Pick::Shot(full);
+            }
+            if inside((mx, my), bar_layout(w).2) {
+                return Pick::Record;
             }
             (anchor, dirty) = (Some((mx, my)), true);
         }
@@ -227,7 +245,7 @@ fn select(frame: &[u32], w: usize, h: usize) -> Option<Rect> {
             if let Some(a) = anchor.take() {
                 let r = span(a, (mx, my), w, h);
                 // a click without a drag means "everything"
-                return Some(if r.w < 4 && r.h < 4 { full } else { r });
+                return Pick::Shot(if r.w < 4 && r.h < 4 { full } else { r });
             }
         }
         was = b;
@@ -305,11 +323,31 @@ fn save(frame: &[u32], fw: usize, r: Rect) {
 
 /// The overlay over what is on the screen now; returns when the user captured or cancelled.
 pub fn run() {
+    // PrtSc during a screen recording stops it
+    if crate::drivers::screenrec::active() {
+        let (t, d) = match crate::drivers::screenrec::stop() {
+            Ok(p) => (String::from("Screen recording saved"), p),
+            Err(e) => (String::from("Screen recording failed"), e),
+        };
+        set_toast(t, d, TOAST_MS);
+        settle();
+        return;
+    }
     let Some((mut frame, w, h)) = framebuffer::read_screen() else { return };
     let picked = select(&frame, w, h);
+    if let Pick::Record = picked {
+        framebuffer::blit_rgb(&frame, w, h);
+        settle();
+        let (t, d) = match crate::drivers::screenrec::start(0, false) {
+            Ok(_) => (String::from("Recording the screen -- PrtSc stops it"), String::from("saving to Videos/screenrec")),
+            Err(e) => (String::from("Cannot record the screen"), e),
+        };
+        set_toast(t, d, 3000);
+        return;
+    }
     // the overlay leaves at once: an idle desktop may not present again for a
     // while, and writing the file to disk can take seconds
-    if let Some(r) = picked {
+    if let Pick::Shot(r) = picked {
         let t0 = crate::arch::timer::now_ms();
         set_toast(String::from("Saving screenshot..."), format!("{} x {}", r.w, r.h), 60_000);
         let shown = toast_patch(w, h);
@@ -347,6 +385,11 @@ fn settle() {
         crate::arch::timer::delay_us(1000);
     }
     keyboard::drain();
+}
+
+/// A notice from elsewhere (the screen recorder), shown like a capture's.
+pub fn notice(title: String, detail: String) {
+    set_toast(title, detail, TOAST_MS);
 }
 
 fn set_toast(title: String, detail: String, ms: u64) {

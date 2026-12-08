@@ -411,6 +411,12 @@ fn point_seg_dist(p: Vec3, a: Vec3, b: Vec3) -> f32 {
 }
 
 impl Model {
+    /// A model with nothing in it: what a freed handle points at once the app
+    /// that loaded it ended (appres.rs) -- it draws nothing.
+    pub fn empty() -> Model {
+        Model { meshes: Vec::new(), nodes: Vec::new(), skin: Vec::new(), anims: Vec::new(), bones: Vec::new(), textures: Vec::new(), hidden: Vec::new(), tints: Vec::new() }
+    }
+
     /// Per-mesh skinned positions for clip `anim` at `time` (hidden meshes empty).
     /// Per-mesh skinned positions for clip `anim` at `time` (hidden meshes empty).
     pub fn skin_animated(&self, anim: usize, time: f32) -> Vec<Vec<Vec3>> {

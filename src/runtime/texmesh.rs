@@ -20,6 +20,8 @@ pub struct TxGroup {
     pub uv: Vec<[f32; 2]>,
     pub nrm: Vec<[f32; 3]>,
     pub idx: Vec<[u32; 3]>,
+    /// `txm_group_tex`: drawn with this instead of the texture the caller passes
+    pub tex: Option<Arc<TexData>>,
 }
 
 pub struct TxMesh {
@@ -61,7 +63,7 @@ pub fn parse_ltm(b: &[u8]) -> Result<TxMesh, String> {
         o += nl;
         let nv = rd_u32(b, &mut o).ok_or("truncated")? as usize;
         let nt = rd_u32(b, &mut o).ok_or("truncated")? as usize;
-        let mut g = TxGroup { name, pos: Vec::with_capacity(nv), uv: Vec::with_capacity(nv), nrm: Vec::with_capacity(nv), idx: Vec::with_capacity(nt) };
+        let mut g = TxGroup { name, pos: Vec::with_capacity(nv), uv: Vec::with_capacity(nv), nrm: Vec::with_capacity(nv), idx: Vec::with_capacity(nt), tex: None };
         for _ in 0..nv {
             let x = rd_f32(b, &mut o).ok_or("truncated")?;
             let y = rd_f32(b, &mut o).ok_or("truncated")?;
@@ -182,21 +184,77 @@ pub(super) fn push_poly_g(
     shade: Option<&Arc<TexShade>>,
     guard: bool,
 ) -> usize {
-    let near = -gfx.camera.zdist + 0.05;
+    let lens_guard = gfx.lens_guard;
+    let (cam, q) = (&gfx.camera, &mut gfx.depth_queue);
+    emit_tri(cam, lens_guard, wp, uv, tint, cull, guard, None, &mut |t: TriOut| {
+        q.push_triangle_tex_shaded(t.v, tex.clone(), t.tint, [0.0; 4], true, shade.cloned());
+    })
+}
+
+/// One screen triangle ready for the depth queue (texture + lighting come with the call).
+#[derive(Clone, Copy)]
+pub(super) struct TriOut {
+    pub v: [TexVert; 3],
+    pub tint: u32,
+    /// the mesh group it belongs to
+    pub g: u16,
+}
+
+/// Per-vertex work shared by a mesh group's triangles: warped position, depth and
+/// projection of every vertex, computed once instead of once per triangle corner.
+pub(super) struct VertPre<'a> {
+    pub hw: &'a [[f32; 3]],
+    pub d: &'a [f32],
+    pub scr: &'a [(f32, f32, f32)],
+    pub idx: [usize; 3],
+}
+
+/// Triangles with an edge this long (squared) are ground or walls, not props: the lens
+/// guard leaves them alone.
+const GUARD_EDGE2: f32 = 36.0;
+
+/// A triangle's longest edge, squared.
+fn edge2(p: &[[f32; 3]; 3]) -> f32 {
+    let e = |i: usize, j: usize| (0..3).map(|k| (p[i][k] - p[j][k]).powi(2)).sum::<f32>();
+    e(0, 1).max(e(1, 2)).max(e(2, 0))
+}
+
+/// push_poly_g's geometry, pure (reads only the camera): warp, near-clip, lens guard,
+/// project and back-face cull one world triangle, handing the 0–2 screen triangles to
+/// `sink`. `pre` = the corners' per-vertex results (the same functions of the same
+/// inputs, so identical to computing them here).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_tri(
+    cam: &crate::gfx::camera::Camera3D,
+    lens_guard: f32,
+    wp: [[f32; 3]; 3],
+    uv: [[f32; 2]; 3],
+    tint: u32,
+    cull: u8,
+    guard: bool,
+    pre: Option<&VertPre>,
+    sink: &mut impl FnMut(TriOut),
+) -> usize {
+    let near = -cam.zdist + 0.05;
     // warp each corner once (the hyperbolic warp is the costly part of a
     // projection): depth, near-clip and projection use the warped points, the
     // per-pixel lighting keeps the true world positions
-    let hp = [
-        gfx.camera.hyper(wp[0][0], wp[0][1], wp[0][2]),
-        gfx.camera.hyper(wp[1][0], wp[1][1], wp[1][2]),
-        gfx.camera.hyper(wp[2][0], wp[2][1], wp[2][2]),
-    ];
-    let hw = [[hp[0].0, hp[0].1, hp[0].2], [hp[1].0, hp[1].1, hp[1].2], [hp[2].0, hp[2].1, hp[2].2]];
-    let d = [
-        gfx.camera.depth_unwarped(hw[0][0], hw[0][1], hw[0][2]),
-        gfx.camera.depth_unwarped(hw[1][0], hw[1][1], hw[1][2]),
-        gfx.camera.depth_unwarped(hw[2][0], hw[2][1], hw[2][2]),
-    ];
+    let (hw, d) = match pre {
+        Some(p) => (
+            [p.hw[p.idx[0]], p.hw[p.idx[1]], p.hw[p.idx[2]]],
+            [p.d[p.idx[0]], p.d[p.idx[1]], p.d[p.idx[2]]],
+        ),
+        None => {
+            let hp = [cam.hyper(wp[0][0], wp[0][1], wp[0][2]), cam.hyper(wp[1][0], wp[1][1], wp[1][2]), cam.hyper(wp[2][0], wp[2][1], wp[2][2])];
+            let hw = [[hp[0].0, hp[0].1, hp[0].2], [hp[1].0, hp[1].1, hp[1].2], [hp[2].0, hp[2].1, hp[2].2]];
+            let d = [
+                cam.depth_unwarped(hw[0][0], hw[0][1], hw[0][2]),
+                cam.depth_unwarped(hw[1][0], hw[1][1], hw[1][2]),
+                cam.depth_unwarped(hw[2][0], hw[2][1], hw[2][2]),
+            ];
+            (hw, d)
+        },
+    };
     if d[0] <= near && d[1] <= near && d[2] <= near {
         return 0;
     }
@@ -205,10 +263,15 @@ pub(super) fn push_poly_g(
     // under the hero and props sank into it or floated. Split it at its edge midpoints until the
     // bend reads as smooth (game3d::hyper_split has the error bound); every prop, model and the
     // ground then bend the same way.
-    if let Some(kids) = super::game3d::hyper_split(&gfx.camera, &wp, &uv) {
+    // (game3d is native-only; the web build skips the split)
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(kids) = super::game3d::hyper_split(cam, &wp, &uv) {
+        // pieces of a large triangle keep its pass from the lens guard below: judged by
+        // their own size, the ground under a low camera opened holes wherever the lens split it
+        let guard = guard && edge2(&wp) < GUARD_EDGE2;
         let mut n = 0;
         for (cw, cu) in kids {
-            n += push_poly_g(gfx, cw, cu, tex, tint, cull, shade, guard);
+            n += emit_tri(cam, lens_guard, cw, cu, tint, cull, guard, None, sink);
         }
         return n;
     }
@@ -216,23 +279,19 @@ pub(super) fn push_poly_g(
     // dropped — the camera swinging through a tree or wall otherwise smears huge
     // near-clipped slivers across the view. Large triangles (terrain quads, 16 u)
     // are kept so the ground under a low camera never opens a hole.
-    if guard && gfx.lens_guard > 0.0 {
+    if guard && lens_guard > 0.0 {
         // (was × 6 — a 1.5-unit bubble at the default 0.25 that blanked whole
         // wall/house tiles the camera merely passed close to; × 2 only drops
         // geometry practically touching the lens)
-        let g = near + gfx.lens_guard * 2.0;
+        let g = near + lens_guard * 2.0;
         if d[0] < g || d[1] < g || d[2] < g {
-            let e = |i: usize, j: usize| {
-                let (dx, dy, dz) = (wp[i][0] - wp[j][0], wp[i][1] - wp[j][1], wp[i][2] - wp[j][2]);
-                dx * dx + dy * dy + dz * dz
-            };
-            if e(0, 1).max(e(1, 2)).max(e(2, 0)) < 36.0 {
+            if edge2(&wp) < GUARD_EDGE2 {
                 return 0;
             }
         }
     }
-    // (world position, warped position, uv) per clipped corner
-    let mut cp: [([f32; 3], [f32; 3], [f32; 2]); 4] = [([0.0; 3], [0.0; 3], [0.0; 2]); 4];
+    // (world position, warped position, uv, source corner if unclipped) per clipped corner
+    let mut cp: [([f32; 3], [f32; 3], [f32; 2], usize); 4] = [([0.0; 3], [0.0; 3], [0.0; 2], usize::MAX); 4];
     let mut cn = 0usize;
     let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
     for i in 0..3 {
@@ -240,7 +299,7 @@ pub(super) fn push_poly_g(
         let ain = d[i] > near;
         let bin = d[j] > near;
         if ain && cn < 4 {
-            cp[cn] = (wp[i], hw[i], uv[i]);
+            cp[cn] = (wp[i], hw[i], uv[i], i);
             cn += 1;
         }
         if ain != bin && cn < 4 {
@@ -249,6 +308,7 @@ pub(super) fn push_poly_g(
                 lerp3(wp[i], wp[j], t),
                 lerp3(hw[i], hw[j], t),
                 [uv[i][0] + (uv[j][0] - uv[i][0]) * t, uv[i][1] + (uv[j][1] - uv[i][1]) * t],
+                usize::MAX,
             );
             cn += 1;
         }
@@ -256,11 +316,14 @@ pub(super) fn push_poly_g(
     if cn < 3 {
         return 0;
     }
-    let zd = gfx.camera.zdist;
+    let zd = cam.zdist;
     let mut tv = [TexVert::default(); 4];
     for k in 0..cn {
-        let (p, h, t) = cp[k];
-        let (sx, sy, z) = gfx.camera.project_unwarped(h[0], h[1], h[2]);
+        let (p, h, t, src) = cp[k];
+        let (sx, sy, z) = match pre {
+            Some(pr) if src != usize::MAX => pr.scr[pr.idx[src]],
+            _ => cam.project_unwarped(h[0], h[1], h[2]),
+        };
         let iw = 1.0 / (z + zd).max(1e-4);
         tv[k] = TexVert { x: sx, y: sy, z, iw, uw: t[0] * iw, vw: t[1] * iw, wx: p[0] * iw, wy: p[1] * iw, wz: p[2] * iw };
     }
@@ -270,14 +333,12 @@ pub(super) fn push_poly_g(
             return 0;
         }
     }
-    let sh = shade.cloned();
-    gfx.depth_queue.push_triangle_tex_shaded([tv[0], tv[1], tv[2]], tex.clone(), tint, [0.0; 4], true, sh.clone());
-    let mut n = 1;
+    sink(TriOut { v: [tv[0], tv[1], tv[2]], tint, g: 0 });
     if cn == 4 {
-        gfx.depth_queue.push_triangle_tex_shaded([tv[0], tv[2], tv[3]], tex.clone(), tint, [0.0; 4], true, sh);
-        n = 2;
+        sink(TriOut { v: [tv[0], tv[2], tv[3]], tint, g: 0 });
+        return 2;
     }
-    n
+    1
 }
 
 impl super::Interpreter {
@@ -289,6 +350,19 @@ impl super::Interpreter {
             | "טען_רשת_ממורקמת" | "ٹیکسچر_میش_لوڈ" | "charger_maillage_texturé"
             | "texturmesh_laden" | "загрузить_текстурную_сетку" => {
                 let path = self.arg_str(args, 0, "");
+                if self.arg_num(args, 1, 0.0).ok()? > 0.5 {
+                    // in the background (bgload.rs): -2 until it is ready
+                    let Some(src) = super::bgload::Source::new(self, &path) else { return Some(Ok(Value::Number(-1.0))) };
+                    let job = move || src.read().and_then(|b| parse_ltm(&b).ok()).map_or(super::bgload::Done::Failed, super::bgload::Done::Mesh);
+                    return Some(Ok(Value::Number(match super::bgload::poll(format!("mesh {path}"), job) {
+                        None => -2.0,
+                        Some(super::bgload::Done::Mesh(m)) => {
+                            self.tex_meshes.push(m);
+                            (self.tex_meshes.len() - 1) as f64
+                        },
+                        _ => -1.0,
+                    })));
+                }
                 let bytes = match read_asset(self, &path) {
                     Some(b) => b,
                     None => return Some(Ok(Value::Number(-1.0))),
@@ -307,6 +381,18 @@ impl super::Interpreter {
             | "טען_מרקם" | "ٹیکسچر_لوڈ2" | "charger_texture2"
             | "textur_laden2" | "загрузить_текстуру2" => {
                 let path = self.arg_str(args, 0, "");
+                if self.arg_num(args, 1, 0.0).ok()? > 0.5 {
+                    let Some(src) = super::bgload::Source::new(self, &path) else { return Some(Ok(Value::Number(-1.0))) };
+                    let job = move || src.read().and_then(|b| tex_from_bytes(&b).ok()).map_or(super::bgload::Done::Failed, super::bgload::Done::Tex);
+                    return Some(Ok(Value::Number(match super::bgload::poll(format!("tex {path}"), job) {
+                        None => -2.0,
+                        Some(super::bgload::Done::Tex(t)) => {
+                            self.tex_images.push(Arc::new(t));
+                            (self.tex_images.len() - 1) as f64
+                        },
+                        _ => -1.0,
+                    })));
+                }
                 let bytes = match read_asset(self, &path) {
                     Some(b) => b,
                     None => return Some(Ok(Value::Number(-1.0))),
@@ -400,93 +486,233 @@ impl super::Interpreter {
                     Some(t) => t.clone(),
                     None => return Some(Ok(Value::Number(0.0))),
                 };
-                // column-major yaw rotation about Y
-                let (cy, sy) = (yaw.cos(), yaw.sin());
-                let m = [cy, 0.0, -sy, 0.0, 1.0, 0.0, sy, 0.0, cy];
-                let light = norm([0.35, -0.8, -0.45]);
-                let spec_pow = (2.0f32).powf((1.0 - roughness) * 9.0 + 1.0); // ~2..1024
-                let spec_k = metallic * 0.04f32.max(1.0 - roughness * 0.7);
                 let mut gfx = self.gfx.borrow_mut();
-                let eye = [gfx.camera.tx, gfx.camera.ty, gfx.camera.tz];
-                let (pm, pa) = (gfx.blend, gfx.alpha);
-                gfx.depth_queue.set_state(pm, alpha);
-                let shade: Option<Arc<TexShade>> = if lit_amb >= 0.0 {
-                    Some(Arc::new(TexShade {
-                        amb: lit_amb.max(0.0),
-                        lights: gfx.lights.iter().map(|l| [l.x, l.y, l.z, l.r, l.g, l.b, l.intensity, if l.radius > 0.0 { l.radius } else { 1.0e6 }]).collect(),
-                        fog_start: gfx.fog_start,
-                        fog_end: gfx.fog_end,
-                        fog_color: gfx.fog_color,
-                        lit: true,
-                        ripples: Vec::new(),
-                    }))
-                } else {
-                    None
-                };
-                let mesh = &self.tex_meshes[mi as usize];
-                let mut count = 0usize;
-                for (gidx, g) in mesh.groups.iter().enumerate() {
-                    if gi >= 0 && gidx != gi as usize {
-                        continue;
+                let shade = txm_shade(&gfx, lit_amb);
+                let p = TxmDraw { gi, tint, alpha, shade_amt, cull, metallic, roughness };
+                let count = txm_draw_mesh(&mut gfx, &self.tex_meshes[mi as usize], mi as usize, &tex, o, sc, yaw, &p, shade.as_ref());
+                Some(Ok(Value::Number(count as f64)))
+            },
+            // ── prop sets: a whole placed-prop list drawn natively (LingForFun overworld.ling) ──
+            // txm_set_new(model, x, z, yaw, scale, groundY, hide, absY, halfX, halfZ, anim,
+            //             gridMinX, gridMinZ, cell, gridW, gridH, cellStart) -> set handle (-1 = bad data)
+            //   per-instance lists (model index, x, z, yaw, scale, the cached ground y, 1 =
+            //   hidden on water, absolute y < -90000 = continent prop), per-MODEL lists
+            //   (half sizes, 1 = has an animated variant) and the spatial grid (cellStart
+            //   has gridW*gridH+1 entries into the instance order).
+            "txm_set_new" => {
+                let f = |k: usize| -> Vec<f64> {
+                    match args.get(k) {
+                        Some(Value::List(v)) => v.iter().map(|x| if let Value::Number(n) = x { *n } else { 0.0 }).collect(),
+                        _ => Vec::new(),
                     }
-                    // whole-group view cull (bounding sphere, cached per mesh/group): a
-                    // prop or terrain chunk entirely behind the lens or off-screen would
-                    // only have every triangle transformed, shaded and then dropped
-                    let Some(screen_r) = group_view(&gfx, mi as usize, gidx, g, &m, sc, o) else {
-                        continue;
-                    };
-                    // set_cull(3) (or a per-call cull of 3): cull this group only if
-                    // it is a closed surface, on the side its winding says is the back
-                    let cull = if cull == 3 || (cull == 0 && gfx.cull == 3) {
-                        crate::gfx::poly::auto_cull_mode(group_orientation(mi as usize, gidx, g), sc)
-                    } else {
-                        cull
-                    };
-                    // distance-based detail: small on screen → a simplified copy of the group
-                    // (txm_lod / LING_TXM_LOD); the cull side comes from the full mesh above
-                    let lod = lod_group(mi as usize, gidx, g, screen_r);
-                    let g: &TxGroup = match &lod {
-                        Some(l) => l,
-                        None => g,
-                    };
-                    for t in &g.idx {
-                        let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
-                        let wp = [
-                            add3(mul3s(&m, g.pos[a], sc), o),
-                            add3(mul3s(&m, g.pos[b], sc), o),
-                            add3(mul3s(&m, g.pos[c], sc), o),
-                        ];
-                        let uv = [g.uv[a], g.uv[b], g.uv[c]];
-                        // flat per-triangle diffuse shade + optional PBR-ish spec, baked into the tint (cheap)
-                        let tt = if shade_amt > 0.0 || spec_k > 0.0 {
-                            let fnrm = norm(cross(sub(wp[1], wp[0]), sub(wp[2], wp[0])));
-                            let vn = mul3(&m, g.nrm[a]);
-                            let n = if dot(vn, vn) > 0.25 { norm(vn) } else { fnrm };
-                            let l = dot(n, light).abs();
-                            let k = 1.0 - shade_amt * (1.0 - (0.4 + 0.6 * l));
-                            let mut base = lerp_rgb(0, tint, k);
-                            if spec_k > 0.0 {
-                                let cen = [(wp[0][0] + wp[1][0] + wp[2][0]) / 3.0, (wp[0][1] + wp[1][1] + wp[2][1]) / 3.0, (wp[0][2] + wp[1][2] + wp[2][2]) / 3.0];
-                                let v = norm(sub(eye, cen));
-                                // key light points along -light; the direction to it is +light (negated)
-                                let h = norm([v[0] - light[0], v[1] - light[1], v[2] - light[2]]);
-                                let nh = dot(n, h).max(0.0);
-                                let s = nh.powf(spec_pow) * spec_k;
-                                if s > 0.001 {
-                                    // metals tint the highlight toward the albedo; dielectrics stay white
-                                    let hi = lerp_rgb(0xFFFFFF, tint, metallic);
-                                    base = add_rgb(base, scale_rgb(hi, s));
-                                }
+                };
+                let model: Vec<u32> = f(0).iter().map(|&v| v.max(0.0) as u32).collect();
+                let n = model.len();
+                let nm = f(8).len();
+                let set = PropSet {
+                    x: f(1),
+                    z: f(2),
+                    yaw: f(3),
+                    sc: f(4),
+                    gy: f(5),
+                    hide: f(6).iter().map(|&v| v == 1.0).collect(),
+                    absy: f(7),
+                    hx: f(8),
+                    hz: f(9),
+                    anim: f(10).iter().map(|&v| v > 0.5).collect(),
+                    gminx: self.arg_num(args, 11, 0.0).ok()?,
+                    gminz: self.arg_num(args, 12, 0.0).ok()?,
+                    cell: self.arg_num(args, 13, 1.0).ok()?.max(1e-6),
+                    gw: self.arg_num(args, 14, 0.0).ok()? as i64,
+                    gh: self.arg_num(args, 15, 0.0).ok()? as i64,
+                    cst: f(16).iter().map(|&v| v.max(0.0) as usize).collect(),
+                    mesh: vec![-1; nm],
+                    tex: vec![-1; nm],
+                    model,
+                };
+                let ok = [set.x.len(), set.z.len(), set.yaw.len(), set.sc.len(), set.gy.len(), set.absy.len()].iter().all(|&l| l == n)
+                    && set.hz.len() == nm
+                    && set.model.iter().all(|&m| (m as usize) < nm)
+                    && set.gw >= 0
+                    && set.gh >= 0
+                    && set.cst.len() as i64 == set.gw * set.gh + 1
+                    && set.cst.iter().all(|&c| c <= n);
+                if !ok {
+                    return Some(Ok(Value::Number(-1.0)));
+                }
+                let h = PROP_SETS.with(|p| {
+                    let mut p = p.borrow_mut();
+                    p.push(set);
+                    p.len() - 1
+                });
+                Some(Ok(Value::Number(h as f64)))
+            },
+            // txm_set_model(set, modelIndex, meshHandle, texHandle) — a model's loaded mesh +
+            //   texture (txm_load / txm_tex handles); until it is set, its props are deferred
+            "txm_set_model" => {
+                let h = self.arg_num(args, 0, -1.0).ok()? as i64;
+                let mi = self.arg_num(args, 1, -1.0).ok()? as i64;
+                let mh = self.arg_num(args, 2, -1.0).ok()? as i64;
+                let th = self.arg_num(args, 3, -1.0).ok()? as i64;
+                let ok = PROP_SETS.with(|p| {
+                    let mut p = p.borrow_mut();
+                    match if h >= 0 { p.get_mut(h as usize) } else { None } {
+                        Some(s) if mi >= 0 && (mi as usize) < s.mesh.len() => {
+                            s.mesh[mi as usize] = mh;
+                            s.tex[mi as usize] = th;
+                            true
+                        },
+                        _ => false,
+                    }
+                });
+                Some(Ok(Value::Number(if ok { 1.0 } else { 0.0 })))
+            },
+            // txm_group_tex(mesh, group, tex): that part of the mesh always uses this texture
+            //   (leaves and bark, walls and roof), whichever one a draw passes; tex -1 = undo
+            "txm_group_tex" => {
+                let [mi, gi, ti] = [0, 1, 2].map(|k| self.arg_num(args, k, -1.0).unwrap_or(-1.0) as i64);
+                let tex = if ti >= 0 { self.tex_images.get(ti as usize).cloned() } else { None };
+                let g = if mi >= 0 && gi >= 0 { self.tex_meshes.get_mut(mi as usize).and_then(|m| m.groups.get_mut(gi as usize)) } else { None };
+                let ok = g.map(|g| g.tex = tex).is_some();
+                Some(Ok(Value::Number(ok as u8 as f64)))
+            },
+            // txm_set_draw(set, heroX, heroZ, radius, camX, camZ, propScale, drawK, drawMin,
+            //              animR2, animMax) -> [i, alpha, i, alpha, …]
+            //   ow_draw_objects' prop loop: walk the grid cells within `radius`, size-scaled
+            //   draw distance (max(size*drawK, drawMin), capped at radius), skip props hidden
+            //   on water or with the camera inside their footprint, fade (0.32) a prop between
+            //   the camera and the hero, and draw the rest exactly as txm_draw(mesh, -1, tex,
+            //   x, groundY, z, scale, yaw, 0xFFFFFF, alpha, 0.55, 0, 0.6, 0, 0.6) would. Returns
+            //   the props the SCRIPT must handle: a model not registered yet (it loads it), and
+            //   up to animMax unfaded animated props within animR2 (squared) of the hero.
+            "txm_set_draw" => {
+                let h = self.arg_num(args, 0, -1.0).ok()? as i64;
+                let a: Vec<f64> = (1..=10).map(|k| self.arg_num(args, k, 0.0).unwrap_or(0.0)).collect();
+                let (gx, gz, radius, cam_x, cam_z, opsk, pdk, pdmin, ap_r2) = (a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
+                let mut ap_left = a[9];
+                std::hint::black_box(PROP_SET_FEATURES);
+                let mut out: Vec<Value> = Vec::new();
+                let mut gfx = self.gfx.borrow_mut();
+                // one lighting snapshot for every prop (txm_draw builds one per call)
+                let shade = txm_shade(&gfx, 0.6);
+                let opts = TxmDraw { gi: -1, tint: 0xFFFFFF, alpha: 1.0, shade_amt: 0.55, cull: 0, metallic: 0.0, roughness: 0.6 };
+                let meshes = &self.tex_meshes;
+                let images = &self.tex_images;
+                let mut jobs: Vec<(usize, Arc<TexData>, f32, MeshPlan)> = Vec::new();
+                let mut lods: Vec<Lods> = Vec::new();
+                PROP_SETS.with(|p| {
+                    let p = p.borrow();
+                    let Some(s) = (if h >= 0 { p.get(h as usize) } else { None }) else { return };
+                    let r2 = radius * radius;
+                    let (occ_dx, occ_dz) = (gx - cam_x, gz - cam_z);
+                    let mut occ_len2 = occ_dx * occ_dx + occ_dz * occ_dz;
+                    if occ_len2 > 400.0 {
+                        occ_len2 = 0.0; // no sane camera is 20 u away: skip the fade test
+                    }
+                    let crad = (radius / s.cell).floor() as i64 + 1;
+                    let pcol = ((gx - s.gminx) / s.cell).floor() as i64;
+                    let prow = ((gz - s.gminz) / s.cell).floor() as i64;
+                    for rz in -crad..=crad {
+                        let cz = prow + rz;
+                        if cz < 0 || cz >= s.gh {
+                            continue;
+                        }
+                        for rx in -crad..=crad {
+                            let cx = pcol + rx;
+                            if cx < 0 || cx >= s.gw {
+                                continue;
                             }
-                            base
-                        } else {
-                            tint
-                        };
-                        count += push_poly(&mut gfx, wp, uv, &tex, tt, cull, shade.as_ref());
+                            let cid = (cz * s.gw + cx) as usize;
+                            for i in s.cst[cid]..s.cst[cid + 1].max(s.cst[cid]) {
+                                let (px, pz) = (s.x[i], s.z[i]);
+                                let (dx, dz) = (px - gx, pz - gz);
+                                let d2 = dx * dx + dz * dz;
+                                let mi = s.model[i] as usize;
+                                let sz = s.hx[mi].max(s.hz[mi]) * s.sc[i] * opsk;
+                                let lsz = (sz * pdk).max(pdmin);
+                                let mut lim2 = (lsz * lsz).min(r2);
+                                if s.hide.get(i).copied().unwrap_or(false) {
+                                    lim2 = -1.0;
+                                }
+                                let (ecx, ecz) = (px - cam_x, pz - cam_z);
+                                if ecx * ecx + ecz * ecz < sz * sz * 1.2 && s.absy[i] < -90000.0 {
+                                    lim2 = -1.0;
+                                }
+                                if d2 >= lim2 {
+                                    continue;
+                                }
+                                // see-through occluder: footprint across the eye→hero segment
+                                let mut alpha = 1.0f64;
+                                if occ_len2 > 0.01 {
+                                    let (ocx, ocz) = (px - cam_x, pz - cam_z);
+                                    let otp = (ocx * occ_dx + ocz * occ_dz) / occ_len2;
+                                    if otp > 0.0 && otp < 1.0 {
+                                        let (opx, opz) = (ocx - occ_dx * otp, ocz - occ_dz * otp);
+                                        let orr = sz + 0.5;
+                                        if opx * opx + opz * opz < orr * orr {
+                                            alpha = 0.32;
+                                        }
+                                    }
+                                }
+                                let (mh, th) = (s.mesh[mi], s.tex[mi]);
+                                let anim = d2 < ap_r2 && ap_left > 0.5 && alpha > 0.99 && s.anim.get(mi).copied().unwrap_or(false);
+                                if mh < 0 || (mh as usize) >= meshes.len() || anim {
+                                    if anim {
+                                        ap_left -= 1.0;
+                                    }
+                                    out.push(Value::Number(i as f64));
+                                    out.push(Value::Number(alpha));
+                                    continue;
+                                }
+                                // txm_draw with an unknown texture draws nothing; so does this
+                                let Some(tex) = (if th >= 0 { images.get(th as usize) } else { None }) else { continue };
+                                let o = [px as f32, s.gy[i] as f32, pz as f32];
+                                let (plan, l) = txm_plan(&gfx, &meshes[mh as usize], mh as usize, o, (s.sc[i] * opsk) as f32, s.yaw[i] as f32, &opts);
+                                jobs.push((mh as usize, tex.clone(), alpha as f32, plan));
+                                lods.push(l);
+                            }
+                        }
+                    }
+                });
+                // emit every placed mesh on all cores (pure: camera reads only), then
+                // queue the triangles in the walk order — the same queue as drawing them
+                // one by one, so the frame is identical
+                let lens_guard = gfx.lens_guard;
+                let emit_one = |job: &(usize, Arc<TexData>, f32, MeshPlan), groups: &[&TxGroup], cam: &crate::gfx::camera::Camera3D| -> Vec<TriOut> {
+                    let mut v: Vec<TriOut> = Vec::new();
+                    txm_emit(cam, lens_guard, &meshes[job.0], &job.3, groups, &opts, &mut |t: TriOut| v.push(t));
+                    v
+                };
+                #[cfg(all(target_arch = "wasm32", feature = "gl-web"))]
+                if crate::gfx::webgl_scene::takes_meshes(&gfx) {
+                    for (j, l) in jobs.iter().zip(&lods) {
+                        let yaw = j.3.m[6].atan2(j.3.m[0]);
+                        txm_push_gpu(&gfx.camera, &meshes[j.0], &j.3, &plan_groups(&meshes[j.0], &j.3, l), &opts, j.2, yaw, &j.1, shade.as_ref());
+                    }
+                    return Some(Ok(Value::List(std::rc::Rc::new(out))));
+                }
+                let groups: Vec<Vec<&TxGroup>> = jobs.iter().zip(lods.iter()).map(|(j, l)| plan_groups(&meshes[j.0], &j.3, l)).collect();
+                let tris: Vec<Vec<TriOut>> = {
+                    let cam = &gfx.camera;
+                    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+                    {
+                        use rayon::prelude::*;
+                        jobs.par_iter().zip(groups.par_iter()).map(|(j, g)| emit_one(j, g, cam)).collect()
+                    }
+                    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+                    {
+                        jobs.iter().zip(groups.iter()).map(|(j, g)| emit_one(j, g, cam)).collect()
+                    }
+                };
+                let (pm, pa) = (gfx.blend, gfx.alpha);
+                for (job, tv) in jobs.iter().zip(tris) {
+                    gfx.depth_queue.set_state(pm, job.2);
+                    for t in tv {
+                        gfx.depth_queue.push_triangle_tex_shaded(t.v, meshes[job.0].groups[t.g as usize].tex.as_ref().unwrap_or(&job.1).clone(), t.tint, [0.0; 4], true, shade.clone());
                     }
                 }
                 gfx.depth_queue.set_state(pm, pa);
-                Some(Ok(Value::Number(count as f64)))
+                Some(Ok(Value::List(std::rc::Rc::new(out))))
             },
             // txm_quad(tex, x0,y0,z0,u0,v0, x1,y1,z1,u1,v1, x2,y2,z2,u2,v2, x3,y3,z3,u3,v3, tint, alpha)
             //   one textured world-space quad (0-1-2 + 0-2-3), unlit, double-sided,
@@ -527,6 +753,293 @@ impl super::Interpreter {
             _ => None,
         }
     }
+}
+
+/// txm_draw's per-call options (everything but the placement).
+#[derive(Clone, Copy)]
+pub(super) struct TxmDraw {
+    pub gi: i64,
+    pub tint: u32,
+    pub alpha: f32,
+    pub shade_amt: f32,
+    pub cull: u8,
+    pub metallic: f32,
+    pub roughness: f32,
+}
+
+/// A placed-prop list for txm_set_draw (see there). Per-instance arrays in the
+/// script's own order, as f64 like the script so the culling decisions match it.
+pub(super) struct PropSet {
+    model: Vec<u32>,
+    x: Vec<f64>,
+    z: Vec<f64>,
+    yaw: Vec<f64>,
+    sc: Vec<f64>,
+    gy: Vec<f64>,
+    hide: Vec<bool>,
+    absy: Vec<f64>,
+    hx: Vec<f64>,
+    hz: Vec<f64>,
+    anim: Vec<bool>,
+    gminx: f64,
+    gminz: f64,
+    cell: f64,
+    gw: i64,
+    gh: i64,
+    cst: Vec<usize>,
+    mesh: Vec<i64>,
+    tex: Vec<i64>,
+}
+
+/// Launchers probe the engine binary for a builtin's NAME to set feature flags
+/// (LingForFun play.ps1 / launcher: "txm_set_draw" → st "eng_propset"); a short
+/// match-arm string compiles to integer compares and never appears as text, so the
+/// names are spelled out here (and referenced by txm_set_draw so the linker keeps them).
+static PROP_SET_FEATURES: &str = "ling-feature: txm_group_tex ui_window_fade txm_set_draw txm_set_new txm_set_model";
+
+thread_local! {
+    static PROP_SETS: std::cell::RefCell<Vec<PropSet>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The per-pixel lighting snapshot txm_draw hands the rasteriser (`lit_amb` < 0 = unlit).
+pub(super) fn txm_shade(gfx: &crate::gfx::GfxState, lit_amb: f32) -> Option<Arc<TexShade>> {
+    if lit_amb < 0.0 {
+        return None;
+    }
+    Some(Arc::new(TexShade {
+        amb: lit_amb.max(0.0),
+        lights: gfx.lights.iter().map(|l| [l.x, l.y, l.z, l.r, l.g, l.b, l.intensity, if l.radius > 0.0 { l.radius } else { 1.0e6 }]).collect(),
+        fog_start: gfx.fog_start,
+        fog_end: gfx.fog_end,
+        fog_color: gfx.fog_color,
+        lit: true,
+        ripples: Vec::new(),
+    }))
+}
+
+/// One mesh group of a placed mesh, resolved serially (the view/orientation/LOD
+/// caches are per-thread): the geometry to draw (full or simplified) and the cull side.
+pub(super) struct GroupPlan {
+    gidx: usize,
+    cull: u8,
+}
+
+/// A placed mesh ready to emit: its transform, shading constants and planned groups
+/// (plain data, so worker threads can read it; the LOD copies stay on this thread).
+pub(super) type Lods = Vec<Option<std::rc::Rc<TxGroup>>>;
+
+/// A placed mesh ready to emit: its transform, shading constants and planned groups.
+pub(super) struct MeshPlan {
+    m: [f32; 9],
+    o: [f32; 3],
+    sc: f32,
+    light: [f32; 3],
+    spec_pow: f32,
+    spec_k: f32,
+    eye: [f32; 3],
+    groups: Vec<GroupPlan>,
+}
+
+/// Serial part of drawing a placed mesh: per group the view cull (bounding sphere),
+/// the auto back-face side and the distance LOD.
+pub(super) fn txm_plan(gfx: &crate::gfx::GfxState, mesh: &TxMesh, mi: usize, o: [f32; 3], sc: f32, yaw: f32, p: &TxmDraw) -> (MeshPlan, Lods) {
+    // column-major yaw rotation about Y
+    let (cy, sy) = (yaw.cos(), yaw.sin());
+    let m = [cy, 0.0, -sy, 0.0, 1.0, 0.0, sy, 0.0, cy];
+    let light = norm([0.35, -0.8, -0.45]);
+    let spec_pow = (2.0f32).powf((1.0 - p.roughness) * 9.0 + 1.0); // ~2..1024
+    let spec_k = p.metallic * 0.04f32.max(1.0 - p.roughness * 0.7);
+    let eye = [gfx.camera.tx, gfx.camera.ty, gfx.camera.tz];
+    let mut groups = Vec::new();
+    let mut lods: Lods = Vec::new();
+    for (gidx, g) in mesh.groups.iter().enumerate() {
+        if p.gi >= 0 && gidx != p.gi as usize {
+            continue;
+        }
+        // whole-group view cull (bounding sphere, cached per mesh/group): a
+        // prop or terrain chunk entirely behind the lens or off-screen would
+        // only have every triangle transformed, shaded and then dropped
+        let Some(screen_r) = group_view(gfx, mi, gidx, g, &m, sc, o) else {
+            continue;
+        };
+        // set_cull(3) (or a per-call cull of 3): cull this group only if
+        // it is a closed surface, on the side its winding says is the back
+        let cull = if p.cull == 3 || (p.cull == 0 && gfx.cull == 3) {
+            crate::gfx::poly::auto_cull_mode(group_orientation(mi, gidx, g), sc)
+        } else {
+            p.cull
+        };
+        // distance-based detail: small on screen → a simplified copy of the group
+        // (txm_lod / LING_TXM_LOD); the cull side comes from the full mesh above
+        let lod = lod_group(mi, gidx, g, screen_r);
+        groups.push(GroupPlan { gidx, cull });
+        lods.push(lod);
+    }
+    (MeshPlan { m, o, sc, light, spec_pow, spec_k, eye, groups }, lods)
+}
+
+/// Pure part: transform each group vertex ONCE (world, warped, depth, screen), then
+/// shade and emit every triangle. Reads only the camera, so placed meshes can be
+/// emitted on several threads; the triangles match txm_draw's exactly.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn txm_emit(
+    cam: &crate::gfx::camera::Camera3D,
+    lens_guard: f32,
+    mesh: &TxMesh,
+    plan: &MeshPlan,
+    groups: &[&TxGroup],
+    p: &TxmDraw,
+    sink: &mut impl FnMut(TriOut),
+) -> usize {
+    let (tint, shade_amt, metallic) = (p.tint, p.shade_amt, p.metallic);
+    let (m, o, sc, light, eye) = (&plan.m, plan.o, plan.sc, plan.light, plan.eye);
+    let mut count = 0usize;
+    let mut wv: Vec<[f32; 3]> = Vec::new();
+    let mut hv: Vec<[f32; 3]> = Vec::new();
+    let mut dv: Vec<f32> = Vec::new();
+    let mut sv: Vec<(f32, f32, f32)> = Vec::new();
+    let _ = mesh;
+    for (gp, g) in plan.groups.iter().zip(groups.iter()) {
+        let g: &TxGroup = g;
+        let sink = &mut |t: TriOut| sink(TriOut { g: gp.gidx as u16, ..t });
+        wv.clear();
+        hv.clear();
+        dv.clear();
+        sv.clear();
+        for q in &g.pos {
+            let w = add3(mul3s(m, *q, sc), o);
+            let h = cam.hyper(w[0], w[1], w[2]);
+            let h = [h.0, h.1, h.2];
+            dv.push(cam.depth_unwarped(h[0], h[1], h[2]));
+            sv.push(cam.project_unwarped(h[0], h[1], h[2]));
+            wv.push(w);
+            hv.push(h);
+        }
+        for t in &g.idx {
+            let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
+            if a >= wv.len() || b >= wv.len() || c >= wv.len() {
+                continue;
+            }
+            let wp = [wv[a], wv[b], wv[c]];
+            let uv = [g.uv[a], g.uv[b], g.uv[c]];
+            // flat per-triangle diffuse shade + optional PBR-ish spec, baked into the tint (cheap)
+            let tt = if shade_amt > 0.0 || plan.spec_k > 0.0 {
+                let vn = mul3(m, g.nrm[a]);
+                let n = if dot(vn, vn) > 0.25 { norm(vn) } else { norm(cross(sub(wp[1], wp[0]), sub(wp[2], wp[0]))) };
+                let l = dot(n, light).abs();
+                let k = 1.0 - shade_amt * (1.0 - (0.4 + 0.6 * l));
+                let mut base = lerp_rgb(0, tint, k);
+                if plan.spec_k > 0.0 {
+                    let cen = [(wp[0][0] + wp[1][0] + wp[2][0]) / 3.0, (wp[0][1] + wp[1][1] + wp[2][1]) / 3.0, (wp[0][2] + wp[1][2] + wp[2][2]) / 3.0];
+                    let v = norm(sub(eye, cen));
+                    // key light points along -light; the direction to it is +light (negated)
+                    let h = norm([v[0] - light[0], v[1] - light[1], v[2] - light[2]]);
+                    let nh = dot(n, h).max(0.0);
+                    let s = nh.powf(plan.spec_pow) * plan.spec_k;
+                    if s > 0.001 {
+                        // metals tint the highlight toward the albedo; dielectrics stay white
+                        let hi = lerp_rgb(0xFFFFFF, tint, metallic);
+                        base = add_rgb(base, scale_rgb(hi, s));
+                    }
+                }
+                base
+            } else {
+                tint
+            };
+            let pre = VertPre { hw: &hv, d: &dv, scr: &sv, idx: [a, b, c] };
+            count += emit_tri(cam, lens_guard, wp, uv, tt, gp.cull, true, Some(&pre), sink);
+        }
+    }
+    count
+}
+
+/// The groups a plan draws, as plain references (a LOD copy lives in the plan's Rc).
+pub(super) fn plan_groups<'a>(mesh: &'a TxMesh, plan: &MeshPlan, lods: &'a Lods) -> Vec<&'a TxGroup> {
+    plan.groups.iter().zip(lods.iter()).map(|(gp, l)| match l { Some(l) => &**l, None => &mesh.groups[gp.gidx] }).collect()
+}
+
+/// Push one placed textured mesh (all groups, or `p.gi`) onto the depth queue:
+/// view cull, auto back-face cull, distance LOD, flat shade + spec baked into the
+/// tint. Shared by txm_draw and txm_set_draw so both emit identical triangles.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn txm_draw_mesh(
+    gfx: &mut crate::gfx::GfxState,
+    mesh: &TxMesh,
+    mi: usize,
+    tex: &Arc<TexData>,
+    o: [f32; 3],
+    sc: f32,
+    yaw: f32,
+    p: &TxmDraw,
+    shade: Option<&Arc<TexShade>>,
+) -> usize {
+    let (plan, lods) = txm_plan(gfx, mesh, mi, o, sc, yaw, p);
+    let groups = plan_groups(mesh, &plan, &lods);
+    #[cfg(all(target_arch = "wasm32", feature = "gl-web"))]
+    if plan.spec_k <= 0.0 && crate::gfx::webgl_scene::takes_meshes(gfx) {
+        return txm_push_gpu(&gfx.camera, mesh, &plan, &groups, p, p.alpha, yaw, tex, shade);
+    }
+    let (pm, pa) = (gfx.blend, gfx.alpha);
+    gfx.depth_queue.set_state(pm, p.alpha);
+    let lens_guard = gfx.lens_guard;
+    let (cam, q) = (&gfx.camera, &mut gfx.depth_queue);
+    let count = txm_emit(cam, lens_guard, mesh, &plan, &groups, p, &mut |t: TriOut| {
+        q.push_triangle_tex_shaded(t.v, mesh.groups[t.g as usize].tex.as_ref().unwrap_or(tex).clone(), t.tint, [0.0; 4], true, shade.cloned());
+    });
+    gfx.depth_queue.set_state(pm, pa);
+    count
+}
+
+/// The vertex shader bends the world per corner (hyperbolic lens), so ground tiles and
+/// walls go to the GPU in pieces small enough to follow the bend (natively: hyper_split).
+#[cfg(all(target_arch = "wasm32", feature = "gl-web"))]
+fn bend_split(t: [([f32; 3], [f32; 2]); 3], sc: f32, out: &mut impl FnMut([([f32; 3], [f32; 2]); 3])) {
+    let long = edge2(&t.map(|c| c.0)).sqrt() * sc.abs();
+    if long <= 9.0 || long > 64.0 {
+        return out(t);
+    }
+    let mid = |a: ([f32; 3], [f32; 2]), b: ([f32; 3], [f32; 2])| {
+        ([0, 1, 2].map(|k| (a.0[k] + b.0[k]) * 0.5), [0, 1].map(|k| (a.1[k] + b.1[k]) * 0.5))
+    };
+    let (ab, bc, ca) = (mid(t[0], t[1]), mid(t[1], t[2]), mid(t[2], t[0]));
+    for k in [[t[0], ab, ca], [ab, t[1], bc], [ca, bc, t[2]], [ab, bc, ca]] {
+        bend_split(k, sc, out);
+    }
+}
+
+/// Queue a planned mesh on the GPU (webgl_scene.rs) instead of emitting its triangles.
+#[cfg(all(target_arch = "wasm32", feature = "gl-web"))]
+#[allow(clippy::too_many_arguments)]
+fn txm_push_gpu(
+    cam: &crate::gfx::camera::Camera3D,
+    mesh: &TxMesh,
+    plan: &MeshPlan,
+    groups: &[&TxGroup],
+    p: &TxmDraw,
+    alpha: f32,
+    yaw: f32,
+    tex: &Arc<TexData>,
+    shade: Option<&Arc<TexShade>>,
+) -> usize {
+    use crate::gfx::webgl_scene::{push_static, Place};
+    let mut count = 0;
+    for (gp, g) in plan.groups.iter().zip(groups) {
+        let corners = || {
+            let mut v = Vec::with_capacity(g.idx.len() * 3);
+            for t in &g.idx {
+                let t = t.map(|i| i as usize);
+                // flat shading: the first corner's normal, or the face's when it has none
+                let n = g.nrm[t[0]];
+                let n = if dot(n, n) > 0.25 { norm(n) } else { norm(cross(sub(g.pos[t[1]], g.pos[t[0]]), sub(g.pos[t[2]], g.pos[t[0]]))) };
+                bend_split(t.map(|i| (g.pos[i], g.uv[i])), plan.sc, &mut |q| v.extend(q.map(|(p, uv)| (p, uv, n))));
+            }
+            v
+        };
+        let place = Place::new(plan.o, plan.sc, yaw, p.shade_amt, p.tint, if alpha >= 0.999 { 1.0 } else { alpha.min(0.99) });
+        push_static(cam, *g as *const TxGroup as usize, g.idx.len(), corners, gp.cull, mesh.groups[gp.gidx].tex.as_ref().unwrap_or(tex), shade, place);
+        count += g.idx.len();
+    }
+    count
 }
 
 fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -684,7 +1197,7 @@ fn cluster_lod(g: &TxGroup, cells: f32) -> TxGroup {
         }
     }
     let ext = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]);
-    let mut out = TxGroup { name: g.name.clone(), pos: Vec::new(), uv: Vec::new(), nrm: Vec::new(), idx: Vec::new() };
+    let mut out = TxGroup { name: g.name.clone(), pos: Vec::new(), uv: Vec::new(), nrm: Vec::new(), idx: Vec::new(), tex: None };
     if !(ext > 0.0) || g.pos.is_empty() {
         out.pos = g.pos.clone();
         out.uv = g.uv.clone();
@@ -801,7 +1314,7 @@ mod lod_tests {
     fn cluster_lod_reduces_and_keeps_winding() {
         // a finely tessellated, consistently wound 32x32 grid (2048 triangles)
         let n = 32u32;
-        let mut g = TxGroup { name: "grid".into(), pos: vec![], uv: vec![], nrm: vec![], idx: vec![] };
+        let mut g = TxGroup { name: "grid".into(), pos: vec![], uv: vec![], nrm: vec![], idx: vec![], tex: None };
         for j in 0..=n {
             for i in 0..=n {
                 g.pos.push([i as f32 / n as f32, ((i * 7 + j * 3) % 5) as f32 * 0.002, j as f32 / n as f32]);
@@ -932,12 +1445,33 @@ mod ground {
         #[test]
         fn height_follows_the_triangles() {
             super::clear();
-            let m = TxMesh { groups: vec![TxGroup { name: String::new(), pos: vec![[0.0, 1.0, 0.0], [10.0, 3.0, 0.0], [0.0, 5.0, 10.0]], uv: vec![], nrm: vec![], idx: vec![[0, 1, 2]] }] };
+            let m = TxMesh { groups: vec![TxGroup { name: String::new(), pos: vec![[0.0, 1.0, 0.0], [10.0, 3.0, 0.0], [0.0, 5.0, 10.0]], uv: vec![], nrm: vec![], idx: vec![[0, 1, 2]], tex: None }] };
             assert_eq!(super::add(0, &m, [100.0, 0.0, 0.0]), 1);
             assert_eq!(super::add(0, &m, [100.0, 0.0, 0.0]), 0, "same mesh + offset once");
             let y = super::height(102.0, 2.0).unwrap();
             assert!((y - (1.0 + 0.2 * 2.0 + 0.2 * 4.0)).abs() < 1e-4, "{y}");
             assert!(super::height(50.0, 2.0).is_none());
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod lens_tests {
+    use super::*;
+
+    /// A ground tile under a low camera covers the same screen area with the lens guard on.
+    #[test]
+    fn lens_guard_keeps_split_ground() {
+        let mut cam = crate::gfx::camera::Camera3D::default();
+        (cam.zdist, cam.focal, cam.cx, cam.cy) = (0.0, 600.0, 640.0, 360.0);
+        (cam.hyp_r, cam.hyp_s, cam.hy) = (30.0, 0.95, -4.0);
+        let tile = [[-8.0, 0.4, -6.0], [8.0, 0.4, -6.0], [0.0, 0.4, 10.0]];
+        let count = |guard: f32| {
+            let mut n = 0;
+            emit_tri(&cam, guard, tile, [[0.0; 2]; 3], 0, 0, true, None, &mut |_| n += 1);
+            n
+        };
+        assert!(count(0.0) > 4, "the lens splits this tile");
+        assert_eq!(count(0.25), count(0.0));
     }
 }

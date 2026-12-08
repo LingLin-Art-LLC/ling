@@ -41,6 +41,10 @@ struct State {
     tex: WebGlTexture,
     quad: WebGlBuffer,
     u_tex: WebGlUniformLocation,
+    /// the blit texture's current size (0 = not allocated) and the quad's attribute slot
+    tex_w: usize,
+    tex_h: usize,
+    a_pos: u32,
 }
 
 thread_local! {
@@ -89,7 +93,9 @@ in vec2 vUv;
 uniform sampler2D uTex;
 out vec4 fragColor;
 void main() {
-    fragColor = texture(uTex, vUv);
+    // the CPU framebuffer is uploaded as-is: each 0x00RRGGBB pixel's bytes are B,G,R,0
+    vec4 t = texture(uTex, vUv);
+    fragColor = vec4(t.b, t.g, t.r, 1.0);
 }
 "#;
 
@@ -128,8 +134,13 @@ fn link_program(ctx: &Gl, vs: &WebGlShader, fs: &WebGlShader) -> WebGlProgram {
 
 /// Called once from ling-wasm before running the program.
 pub fn init_canvas(canvas: web_sys::OffscreenCanvas) {
+    let opts = js_sys::Object::new();
+    for k in ["antialias", "depth", "stencil"] {
+        let _ = js_sys::Reflect::set(&opts, &JsValue::from_str(k), &JsValue::FALSE);
+    }
+    let _ = js_sys::Reflect::set(&opts, &JsValue::from_str("powerPreference"), &JsValue::from_str("high-performance"));
     let ctx: Gl = canvas
-        .get_context("webgl2")
+        .get_context_with_context_options("webgl2", &opts)
         .expect("get_context call")
         .expect("webgl2 unavailable")
         .dyn_into::<Gl>()
@@ -188,6 +199,9 @@ pub fn init_canvas(canvas: web_sys::OffscreenCanvas) {
             tex,
             quad,
             u_tex,
+            tex_w: 0,
+            tex_h: 0,
+            a_pos: u32::MAX,
         });
     });
 }
@@ -356,9 +370,71 @@ pub fn resize_canvas(width: usize, height: usize) {
     });
 }
 
+/// Make the canvas this many device pixels.
+#[cfg(feature = "gl-web")]
+pub(crate) fn fit_canvas(w: u32, h: u32) {
+    STATE.with(|cell| {
+        if let Some(s) = cell.borrow().as_ref() {
+            if s.canvas.width() != w || s.canvas.height() != h {
+                s.canvas.set_width(w);
+                s.canvas.set_height(h);
+            }
+        }
+    });
+}
+
+thread_local! {
+    static PIXELS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// See ling-wasm's `set_pixel_frames`.
+pub fn set_pixel_frames(on: bool) {
+    PIXELS.with(|p| p.set(on));
+}
+
+pub fn pixel_frames() -> bool {
+    PIXELS.with(|p| p.get())
+}
+
+fn post_frame(s: &State, kind: &str, gpu: bool) {
+    let Ok(worker) = js_sys::global().dyn_into::<web_sys::DedicatedWorkerGlobalScope>() else { return };
+    let msg = js_sys::Object::new();
+    let set = |k: &str, v: &JsValue| js_sys::Reflect::set(&msg, &JsValue::from_str(k), v);
+    let _ = set("gpu", &JsValue::from_bool(gpu));
+    if pixel_frames() {
+        let (w, h) = (s.canvas.width(), s.canvas.height());
+        let data = js_sys::Uint8Array::new_with_length(w * h * 4);
+        let _ = s.ctx.read_pixels_with_opt_array_buffer_view(0, 0, w as i32, h as i32, Gl::RGBA, Gl::UNSIGNED_BYTE, Some(&data));
+        let _ = set("type", &JsValue::from_str("px"));
+        let _ = set("ui", &JsValue::from_bool(kind == "uiframe"));
+        let _ = set("w", &JsValue::from(w));
+        let _ = set("h", &JsValue::from(h));
+        let _ = set("data", &data.buffer());
+        let _ = worker.post_message_with_transfer(&msg, &js_sys::Array::of1(&data.buffer()));
+        return;
+    }
+    let Ok(bitmap) = s.canvas.transfer_to_image_bitmap() else { return };
+    let _ = set("type", &JsValue::from_str(kind));
+    let _ = set("bitmap", &bitmap);
+    let _ = worker.post_message_with_transfer(&msg, &js_sys::Array::of1(&bitmap));
+}
+
+/// Send the finished canvas to the page (`ui`: it holds the UI layer alone). The game loop
+/// never returns to the event loop, so an OffscreenCanvas can't present by itself.
+#[cfg(feature = "gl-web")]
+pub(crate) fn ship_frame(ui: bool) {
+    STATE.with(|cell| {
+        let cell = cell.borrow();
+        let Some(s) = cell.as_ref() else { return };
+        post_frame(s, if ui { "uiframe" } else { "frame" }, true);
+    });
+}
+
 /// Post the detached UI layer (RGBA, its own resolution) to the page, or an
 /// empty `{type:'ui', w:0}` when no UI was drawn this frame.
-pub fn post_ui(px: Option<(Vec<u8>, usize, usize)>) {
+pub fn post_ui(px: Option<Option<(Vec<u8>, usize, usize)>>) {
+    // None: the UI layer is identical to the last one posted — the page keeps it
+    let Some(px) = px else { return };
     let global = js_sys::global();
     let Ok(worker) = global.dyn_into::<web_sys::DedicatedWorkerGlobalScope>() else { return };
     let msg = js_sys::Object::new();
@@ -393,68 +469,65 @@ pub fn blit_rgb(buffer: &[u32], width: usize, height: usize) {
         let Some(s) = opt.as_mut() else { return };
         let ctx = &s.ctx;
 
-        // 0x00RRGGBB → tightly packed RGBA8 (opaque).
+        // Upload the framebuffer AS-IS: no per-frame RGBA conversion or allocation.
+        // Each 0x00RRGGBB pixel is the bytes B,G,R,0 in memory; the blit shader
+        // swaps them back. The texture is allocated once per size, then updated in
+        // place (texSubImage2D) every frame.
         let n = width * height;
-        let mut px = Vec::with_capacity(n * 4);
-        for i in 0..n {
-            let c = buffer.get(i).copied().unwrap_or(0);
-            px.push(((c >> 16) & 0xFF) as u8);
-            px.push(((c >> 8) & 0xFF) as u8);
-            px.push((c & 0xFF) as u8);
-            px.push(255);
+        if buffer.len() < n {
+            return;
         }
-
+        // Safety: a u32 slice viewed as its bytes (alignment 1 <= 4, length n * 4);
+        // web-sys hands JS a view, consumed before anything can grow wasm memory.
+        let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr() as *const u8, n * 4) };
         ctx.active_texture(Gl::TEXTURE0);
         ctx.bind_texture(Gl::TEXTURE_2D, Some(&s.tex));
-        ctx.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MIN_FILTER, Gl::NEAREST as i32);
-        ctx.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MAG_FILTER, Gl::NEAREST as i32);
-        ctx.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_WRAP_S, Gl::CLAMP_TO_EDGE as i32);
-        ctx.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_WRAP_T, Gl::CLAMP_TO_EDGE as i32);
-        let _ = ctx.tex_image_2d_with_i32_and_i32_and_i32_and_format_and_type_and_opt_u8_array(
-            Gl::TEXTURE_2D,
-            0,
-            Gl::RGBA as i32,
-            width as i32,
-            height as i32,
-            0,
-            Gl::RGBA,
-            Gl::UNSIGNED_BYTE,
-            Some(&px),
-        );
+        if s.tex_w != width || s.tex_h != height {
+            ctx.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MIN_FILTER, Gl::NEAREST as i32);
+            ctx.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MAG_FILTER, Gl::NEAREST as i32);
+            ctx.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_WRAP_S, Gl::CLAMP_TO_EDGE as i32);
+            ctx.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_WRAP_T, Gl::CLAMP_TO_EDGE as i32);
+            let _ = ctx.tex_image_2d_with_i32_and_i32_and_i32_and_format_and_type_and_opt_u8_array(
+                Gl::TEXTURE_2D,
+                0,
+                Gl::RGBA as i32,
+                width as i32,
+                height as i32,
+                0,
+                Gl::RGBA,
+                Gl::UNSIGNED_BYTE,
+                Some(bytes),
+            );
+            s.tex_w = width;
+            s.tex_h = height;
+        } else {
+            let _ = ctx.tex_sub_image_2d_with_i32_and_i32_and_u32_and_type_and_opt_u8_array(
+                Gl::TEXTURE_2D,
+                0,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                Gl::RGBA,
+                Gl::UNSIGNED_BYTE,
+                Some(bytes),
+            );
+        }
 
         ctx.use_program(Some(&s.tex_prog));
         ctx.uniform1i(Some(&s.u_tex), 0);
         ctx.bind_buffer(Gl::ARRAY_BUFFER, Some(&s.quad));
-        let loc = ctx.get_attrib_location(&s.tex_prog, "aPos") as u32;
+        if s.a_pos == u32::MAX {
+            s.a_pos = ctx.get_attrib_location(&s.tex_prog, "aPos") as u32;
+        }
+        let loc = s.a_pos;
         ctx.enable_vertex_attrib_array(loc);
         ctx.vertex_attrib_pointer_with_i32(loc, 2, Gl::FLOAT, false, 0, 0);
         ctx.draw_arrays(Gl::TRIANGLES, 0, 6);
 
-        #[cfg(feature = "gl-web")]
-        crate::gfx::webgl_scene::draw(ctx, width, height);
-
         // Required so the OffscreenCanvas compositor reads the finished frame.
         ctx.flush();
 
-        // Under Web Workers, the OffscreenCanvas event-loop auto-sync mechanism is blocked
-        // by the synchronous game/render loop. We bypass this by manually transferring
-        // the frame as an ImageBitmap and posting it to the main thread to render.
-        if let Ok(bitmap) = s.canvas.transfer_to_image_bitmap() {
-            let global = js_sys::global();
-            if let Ok(worker) = global.dyn_into::<web_sys::DedicatedWorkerGlobalScope>() {
-                let array = js_sys::Array::new();
-                array.push(&bitmap);
-
-                let msg = js_sys::Object::new();
-                let _ = js_sys::Reflect::set(
-                    &msg,
-                    &JsValue::from_str("type"),
-                    &JsValue::from_str("frame"),
-                );
-                let _ = js_sys::Reflect::set(&msg, &JsValue::from_str("bitmap"), &bitmap);
-
-                let _ = worker.post_message_with_transfer(&msg, &array);
-            }
-        }
+        post_frame(s, "frame", false);
     });
 }

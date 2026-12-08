@@ -29,6 +29,15 @@
 //! **Output choice.** `mixer` plays through the USB device while it is
 //! present (unless `audio out 0` chose the onboard codec); unplugging falls
 //! back to HD Audio / AC'97.
+//!
+//! **Recording.** A device with a capture stream (the 26c's mic/line inputs
+//! 1+2: interface 2 alt 1, EP 0x82, 24-bit in 4-byte subslots, on the same
+//! clock as playback) is a mixer input. [`capture_start`] adds the IN
+//! endpoint (`xhci::audio_cap_open`) and selects the alt setting; the pump
+//! then decodes every finished packet (sizes vary packet to packet: the
+//! device's clock decides) to stereo f32 and hands it to
+//! `mixer::cap_push_f32`. [`capture_stop`] selects alt 0 and drops the
+//! endpoint, so an idle interface costs no bus bandwidth.
 
 use alloc::format;
 use alloc::string::String;
@@ -74,6 +83,13 @@ struct State {
     last_stall_log_ms: u64,
     gaps: [u32; 5],
     max_gap_us: u64,
+    /// The device's recording stream, if it has one.
+    cap_plan: Option<ud::CapturePlan>,
+    cap_on: bool,
+    cap_pps: u32,
+    cap_frames: u64,
+    cap_started_ms: u64,
+    cap_stats: Option<xhci::IsoStats>,
 }
 
 static mut STATE: Option<State> = None;
@@ -348,16 +364,130 @@ pub fn attach() {
             last_stall_log_ms: 0,
             gaps: [0; 5],
             max_gap_us: 0,
+            cap_plan: ud::parse_capture(&info.cfg),
+            cap_on: false,
+            cap_pps: 0,
+            cap_frames: 0,
+            cap_started_ms: 0,
+            cap_stats: None,
         });
+    }
+    if let Some(c) = st().and_then(|s| s.cap_plan) {
+        log(&format!(
+            "usbaudio:   capture: interface {} alt {}, {} ch {}-bit in {}-byte subslots, EP 0x{:02x} ({} B, bInterval {}), from {}\n",
+            c.iface,
+            c.alt,
+            c.channels,
+            c.bits,
+            c.subslot,
+            c.data_ep.addr,
+            c.data_ep.mps(),
+            c.data_ep.interval,
+            ud::terminal_name(c.source_type)
+        ));
     }
     let active = crate::drivers::mixer::usb_attached();
     log(&format!("{summary} -> {}\n", if active { "active output" } else { "available (not selected)" }));
+}
+
+/// The attached device can record (a mic / line input).
+pub fn has_capture() -> bool {
+    st().is_some_and(|s| s.cap_plan.is_some())
+}
+
+/// The recording stream is open.
+pub fn capture_running() -> bool {
+    st().is_some_and(|s| s.cap_on)
+}
+
+/// What the input is called in Settings / LingStationX: "PreSonus Studio 26c (inputs 1+2)".
+pub fn capture_name() -> String {
+    match st().and_then(|s| s.cap_plan) {
+        Some(c) if c.channels >= 2 => format!("{} (inputs 1+2)", name()),
+        Some(_) => String::from(name()),
+        None => String::new(),
+    }
+}
+
+/// Open the recording stream: add its endpoint, select its alt setting.
+pub fn capture_start() -> Result<(), String> {
+    let Some(s) = st() else { return Err(String::from("no USB audio device")) };
+    if s.cap_on {
+        return Ok(());
+    }
+    let Some(c) = s.cap_plan else { return Err(format!("{} has no recording input", s.name)) };
+    if !c.rate_ok {
+        return Err(format!("{} cannot record at {RATE} Hz", s.name));
+    }
+    if let Err(cc) = xhci::audio_cap_open(c.data_ep) {
+        return Err(format!("the controller would not open the recording endpoint (completion code {cc})"));
+    }
+    if xhci::audio_control(0x01, 11, c.alt as u16, c.iface as u16, &mut []).is_none() {
+        xhci::audio_cap_close();
+        return Err(format!("SET_INTERFACE {} alt {} refused", c.iface, c.alt));
+    }
+    if c.uac == 2 && c.clock_id != 0 && c.clock_id != s.plan.clock_id && c.clock_controls & 3 == 3 {
+        // a separate input clock: run it at the mixer's rate too
+        let _ = xhci::audio_control(0x21, 0x01, 0x0100, ((c.clock_id as u16) << 8) | c.ac_iface as u16, &mut RATE.to_le_bytes());
+    }
+    if c.uac == 1 && c.ep_freq_control {
+        let mut r = [RATE as u8, (RATE >> 8) as u8, (RATE >> 16) as u8];
+        let _ = xhci::audio_control(0x22, 0x01, 0x0100, c.data_ep.addr as u16, &mut r);
+    }
+    s.cap_pps = ud::packets_per_sec(s.hs, c.data_ep.interval);
+    s.cap_on = true;
+    s.cap_frames = 0;
+    s.cap_started_ms = now_ms();
+    log(&format!("usbaudio: recording from {} ({} ch {}-bit, {} packets/s)\n", s.name, c.channels, c.bits, s.cap_pps));
+    Ok(())
+}
+
+/// Close the recording stream (alt setting 0, endpoint dropped).
+pub fn capture_stop() {
+    let Some(s) = st() else { return };
+    if !s.cap_on {
+        return;
+    }
+    s.cap_on = false;
+    if let Some(c) = s.cap_plan {
+        let _ = xhci::audio_control(0x01, 11, 0, c.iface as u16, &mut []);
+    }
+    xhci::audio_cap_close();
+    log(&format!(
+        "usbaudio: recording stopped after {} s ({} frames)\n",
+        now_ms().saturating_sub(s.cap_started_ms) / 1000,
+        s.cap_frames
+    ));
+}
+
+/// From the pump: decode the packets that arrived, re-queue their slots.
+fn capture_service(s: &mut State) {
+    let Some(c) = s.cap_plan else { return };
+    let (ch, sub) = (c.channels as usize, c.subslot as usize);
+    let mut pcm: Vec<f32> = Vec::new();
+    // keep the whole ring queued: the most a stalled main loop can survive
+    match xhci::audio_cap_service(usize::MAX, &mut |b: &[u8]| {
+        ud::capture_to_f32(b, ch, sub, &mut pcm);
+    }) {
+        Some(st) => s.cap_stats = Some(st),
+        None => {
+            s.cap_on = false;
+            return;
+        },
+    }
+    if !pcm.is_empty() {
+        s.cap_frames += (pcm.len() / 2) as u64;
+        crate::drivers::mixer::cap_push_f32(&pcm);
+    }
 }
 
 /// The device went away (unplug / controller reset): the mixer falls back.
 pub fn detach() {
     let Some(s) = (unsafe { (*(&raw mut STATE)).take() }) else { return };
     log(&format!("usbaudio: {} unplugged after {} s of audio\n", s.name, s.frames_sent / RATE as u64));
+    if s.cap_on {
+        log("usbaudio: the recording input went away with it\n");
+    }
     crate::drivers::mixer::usb_detached();
 }
 
@@ -392,6 +522,9 @@ pub fn pump(render: &mut dyn FnMut(&mut [i16]), active: bool) {
     }
     s.last_pump_us = now_us;
     xhci::audio_watchdog(300);
+    if s.cap_on {
+        capture_service(s);
+    }
     if let Some((raw, len, seq)) = xhci::audio_fb_service((s.fb_pps as usize * 64 / 1000).max(8)) {
         if seq != s.fb_seen {
             s.fb_seen = seq;
@@ -541,6 +674,28 @@ pub fn status() -> String {
         s.gaps[4],
         s.max_gap_us / 1000
     ));
+    if let Some(c) = s.cap_plan {
+        t.push_str(&format!(
+            "       input: {} ch {}-bit from {}{}\n",
+            c.channels,
+            c.bits,
+            ud::terminal_name(c.source_type),
+            match (s.cap_on, s.cap_stats) {
+                (true, Some(x)) => format!(
+                    ", RECORDING {} s, queued {}, events {}, overruns {}, missed {}, errors {}{}",
+                    s.cap_frames / RATE as u64,
+                    x.queued,
+                    x.events,
+                    x.underruns,
+                    x.missed,
+                    x.errors,
+                    if x.errors > 0 { format!(" (last cc {})", x.last_err_cc) } else { String::new() }
+                ),
+                (true, None) => String::from(", recording"),
+                _ => String::from(", idle"),
+            }
+        ));
+    }
     let secs = now_ms().saturating_sub(s.started_ms) / 1000;
     t.push_str(&format!("       played {} s of audio in {} s attached\n", s.frames_sent / RATE as u64, secs));
     t

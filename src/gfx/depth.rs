@@ -15,7 +15,7 @@
 
 // `raster` is wasm-safe (pure CPU); the software-framebuffer flush runs on web too.
 use crate::gfx::raster;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 use rayon::prelude::*;
 
 
@@ -328,7 +328,13 @@ pub(crate) mod gl_scene {
     }
 
     fn vert(x: f32, y: f32, z: f32, uw: f32, vw: f32, c: [f32; 3], a: f32) -> ling_gl::Vertex {
-        let iw = 1.0 / z.max(1e-3);
+        // `z` is the queue's camera-space depth; the GPU recovers it as `1/iw - zdist`
+        // (as for textured vertices), so 1/w must include the camera distance. Without
+        // it untextured tris sat `zdist` nearer than textured ones and hid them in
+        // close-ups (the char-select music box drawn over the character).
+        let zd = super::raster::persp_zd();
+        let zd = if zd.is_finite() { zd } else { 0.0 };
+        let iw = 1.0 / (z + zd).max(1e-3);
         ling_gl::Vertex { x, y, iw, uw: uw * iw, vw: vw * iw, tint: [c[0], c[1], c[2], a], w: [0.0; 3] }
     }
 
@@ -441,6 +447,13 @@ mod gl_bridge {
         pub static BRIDGE: std::cell::RefCell<Option<Bridge>> = const { std::cell::RefCell::new(None) };
     }
 
+    pub fn shutdown() {
+        let bridge = BRIDGE.try_with(|c| c.borrow_mut().take()).ok().flatten();
+        if let Some(gpu) = bridge.and_then(|b| b.gpu) {
+            gpu.shutdown();
+        }
+    }
+
     /// Enabled by `LING_GPU=1`. Sorted calls are packed into batches (consecutive
     /// calls sharing texture and blend merge) and composited over `buf`.
     pub fn flush(calls: &[DrawCall], buf: &mut [u32], zbuf: Option<&mut Vec<f32>>, w: usize, h: usize) -> bool {
@@ -513,6 +526,12 @@ mod gl_bridge {
 #[cfg(all(feature = "gl", not(target_arch = "wasm32")))]
 use gl_bridge::flush as gl_flush;
 
+/// Orderly GPU teardown on this thread; call before the process exits. No-op without a GPU.
+pub fn gpu_shutdown() {
+    #[cfg(all(feature = "gl", not(target_arch = "wasm32")))]
+    gl_bridge::shutdown();
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct FlushTimer(std::time::Instant);
 #[cfg(not(target_arch = "wasm32"))]
@@ -528,7 +547,7 @@ pub(crate) static EARLY_Z_OFF: std::sync::atomic::AtomicBool = std::sync::atomic
 /// Sort key for back-to-front order: f32 depth → order-preserving u32, inverted
 /// so larger depth sorts first; NaN sorts first (painted earliest).
 #[inline]
-fn depth_key(d: f32) -> u64 {
+pub(crate) fn depth_key(d: f32) -> u64 {
     let b = d.to_bits();
     let asc = if b >> 31 == 1 { !b } else { b | 0x8000_0000 };
     (!asc) as u64
@@ -573,13 +592,13 @@ fn recycle_put(mut v: Vec<DrawCall>) {
 
 /// Calls bucketed by the row strips their bounding box touches (CSR layout):
 /// strip `s` owns `idx[off[s]..off[s+1]]`, in queue (= painter) order.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 struct Bins {
     off: Vec<u32>,
     idx: Vec<u32>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 impl Bins {
     fn build(calls: &[DrawCall], order: Option<&[u32]>, height: usize, sh: usize, strips: usize) -> Self {
         // Conservative row range per call (+-2 rows: AA lines plot a pixel past
@@ -1097,31 +1116,6 @@ impl DepthQueue {
         }
         #[cfg(not(all(feature = "gl", not(target_arch = "wasm32"))))]
         {
-            // Web: the scene is drawn by WebGL2 over the finished CPU frame at present time.
-            #[cfg(all(feature = "gl-web", target_arch = "wasm32"))]
-            if self.calls.len() >= 1500 && width * height >= 640 * 360 && crate::gfx::webgl_scene::ready() {
-                self.sort_back_to_front();
-            }
-            #[cfg(all(feature = "gl-web", target_arch = "wasm32"))]
-            if self.calls.len() >= 1500 && width * height >= 640 * 360 && crate::gfx::webgl_scene::ready() {
-                let mut zb = zbuf;
-                if let Some(z) = zb.as_deref_mut() {
-                    if z.len() != width * height {
-                        z.clear();
-                        z.resize(width * height, f32::INFINITY);
-                    } else if reset_z {
-                        z.iter_mut().for_each(|v| *v = f32::INFINITY);
-                    }
-                }
-                crate::gfx::webgl_scene::submit(&self.calls);
-                for call in &self.calls {
-                    if matches!(call.kind, DrawKind::Line { .. }) {
-                        rasterize_call(call, buf, None, width, height, 0.0, aa);
-                    }
-                }
-                self.recycle();
-                return;
-            }
             // CPU raster: walk the calls through a sorted index order — no need
             // to move them (each is 168 bytes; ~5 MB of copying for 30k calls)
             let order = self.sorted_order();
@@ -1129,6 +1123,44 @@ impl DepthQueue {
             crate::runtime::ling_phase_add(crate::runtime::phase::SORT, _s.elapsed().as_nanos());
             self.flush_cpu(order.as_deref(), buf, zbuf, reset_z, width, height, aa);
             self.recycle();
+        }
+    }
+
+    /// Draw the queue on the browser's GPU (see webgl_scene.rs) instead of rasterising it.
+    #[cfg(all(feature = "gl-web", target_arch = "wasm32"))]
+    pub fn flush_gpu(self, buf: &mut crate::gfx::PixBuf, w: usize, h: usize, depth_test: bool, reset_z: bool) {
+        crate::gfx::webgl_scene::flush(&self.calls, buf, w, h, depth_test, reset_z);
+        self.recycle();
+    }
+
+    /// Move every queued call by whole pixels (to rasterise one rectangle of the screen
+    /// into a buffer of its own).
+    pub fn shift(&mut self, dx: f32, dy: f32) {
+        for c in &mut self.calls {
+            match &mut c.kind {
+                DrawKind::Triangle { x0, y0, x1, y1, x2, y2, .. } | DrawKind::TriangleG { x0, y0, x1, y1, x2, y2, .. } => {
+                    for x in [x0, x1, x2] {
+                        *x += dx;
+                    }
+                    for y in [y0, y1, y2] {
+                        *y += dy;
+                    }
+                },
+                DrawKind::Line { x0, y0, x1, y1, .. } => {
+                    *x0 += dx;
+                    *x1 += dx;
+                    *y0 += dy;
+                    *y1 += dy;
+                },
+                DrawKind::TriangleT { v, hole, .. } => {
+                    for t in v {
+                        t.x += dx;
+                        t.y += dy;
+                    }
+                    hole[0] += dx;
+                    hole[1] += dy;
+                },
+            }
         }
     }
 
@@ -1143,13 +1175,13 @@ impl DepthQueue {
         if keys.windows(2).all(|w| w[0] <= w[1]) {
             return None;
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
         if n > 16_384 {
             keys.par_sort_unstable();
         } else {
             keys.sort_unstable();
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         keys.sort_unstable();
         Some(keys.into_iter().map(|k| k as u32).collect())
     }
@@ -1172,13 +1204,13 @@ impl DepthQueue {
         if keys.windows(2).all(|w| w[0] <= w[1]) {
             return;
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
         if n > 16_384 {
             keys.par_sort_unstable();
         } else {
             keys.sort_unstable();
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         keys.sort_unstable();
         let mut sorted = recycle_take(n);
         sorted.reserve(n);
@@ -1247,7 +1279,7 @@ impl DepthQueue {
         // strips rasterise concurrently, each walking only its own calls in the
         // sorted order — so painter's order per pixel is preserved, a pixel is
         // touched by exactly one thread, and no strip re-scans the whole queue.
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
         if calls.len() >= 48 && height >= 64 && rayon::current_num_threads() > 1 {
             let threads = rayon::current_num_threads();
             let sh = (height / (threads * 3)).clamp(8, 64);

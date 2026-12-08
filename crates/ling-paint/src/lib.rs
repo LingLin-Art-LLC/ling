@@ -44,6 +44,7 @@ pub mod clipboard;
 #[cfg(not(feature = "std"))]
 #[path = "os/clipboard.rs"]
 pub mod clipboard;
+pub mod crosshatch;
 pub mod filters;
 pub mod gradient;
 #[cfg(feature = "std")]
@@ -344,6 +345,10 @@ pub struct PenSample {
     pub az: f32,
     pub twist: f32,
     pub eraser: bool,
+    /// the tip (or the eraser end) touches the surface; hover samples only move the pen
+    pub contact: bool,
+    /// bit 0 tip, bit 1 barrel (lower side) button, bit 2 second barrel button
+    pub buttons: u32,
 }
 
 struct StrokeState {
@@ -402,11 +407,14 @@ pub struct Studio {
     stroke: Option<StrokeState>,
     xf: Option<Xf>,
     filt: Option<(String, usize)>,
+    hatch: crosshatch::HatchKeys,
     clip: Option<(Tiles, [i32; 4])>,
     clip_sig: Option<u64>,
     pen_q: Vec<PenSample>,
     pen_last: PenSample,
     pen_t: f64,
+    /// a host that feeds pens itself (LingOS's USB digitizer driver) names its device here
+    pen_name: String,
     tablet: tablet::Tablet,
     sim_mode: u8,
     sim_p: f32,
@@ -600,11 +608,13 @@ impl Studio {
             stroke: None,
             xf: None,
             filt: None,
+            hatch: crosshatch::HatchKeys::default(),
             clip: None,
             clip_sig: None,
             pen_q: vec![],
             pen_last: PenSample { p: 1.0, ..Default::default() },
             pen_t: -10.0,
+            pen_name: String::new(),
             tablet: tablet::Tablet::default(),
             sim_mode: 0,
             sim_p: 0.8,
@@ -725,16 +735,47 @@ impl Studio {
         if pk.is_empty() {
             return;
         }
-        self.pen_t = self.now();
+        let now = self.now();
+        let gap = now - self.pen_t;
+        self.pen_t = now;
         self.pen_last = *pk.last().unwrap();
         if self.stroke.is_some() {
             self.pen_q.extend(pk);
-        } else {
+            return;
+        }
+        // No stroke yet: keep the pen's current contact run. The host starts the stroke at its button-down, a
+        // frame (or a few pen packets) after the tip touched; the stroke then begins where the tip landed
+        // instead of jumping straight from there to where the pen is by then.
+        if gap > 0.25 {
             self.pen_q.clear();
+        }
+        for p in pk {
+            if p.contact {
+                self.pen_q.push(p);
+            } else {
+                self.pen_q.clear();
+            }
+        }
+        if self.pen_q.len() > 512 {
+            let k = self.pen_q.len() - 512;
+            self.pen_q.drain(..k);
+        }
+    }
+    /// the name shown for a pen the host feeds through [`Studio::pen_feed`] (when no WinTab tablet is open)
+    pub fn pen_source(&mut self, name: &str) {
+        if self.pen_name != name {
+            self.pen_name = name.into();
         }
     }
     pub fn tablet_poll(&mut self) -> Vec<tablet::Packet> {
         self.tablet.poll()
+    }
+    /// Windows: read Windows Ink pen input (WM_POINTER) arriving at this window; elsewhere nothing
+    pub fn pen_attach(&mut self, hwnd: isize) {
+        self.tablet.attach(hwnd);
+    }
+    fn pen_live(&self) -> bool {
+        self.tablet.is_open() || !self.pen_name.is_empty()
     }
     pub fn tablet_open(&mut self, hwnd: isize) -> Val {
         match self.tablet.open(hwnd) {
@@ -772,7 +813,15 @@ impl Studio {
         let is_vec = self.doc.layers[li].m.kind == 1;
         let orig = self.doc.layers[li].t.clone();
         self.stroke = Some(StrokeState { stroke, orig, layer: li, vec_raw: if is_vec && !eraser { Some(vec![]) } else { None }, vec_erase: is_vec && eraser, last_mouse: (sx, sy), sim_p: 0.15 });
-        self.pen_q.clear();
+        let run = core::mem::take(&mut self.pen_q);
+        if pen && !run.is_empty() && self.pen_aligned(sx, sy) {
+            // the samples since the tip touched down: the stroke starts exactly where it landed
+            for p in run {
+                let s = self.mk_sample(p.x, p.y, p.p, p.tilt, p.az, p.twist);
+                self.feed(s);
+            }
+            return num(1.0);
+        }
         let p = if pen { self.pen_last.p } else { self.sim_pressure(0.0, true) };
         let (tilt, az, tw) = if pen { (self.pen_last.tilt, self.pen_last.az, self.pen_last.twist) } else { (self.sim_tilt, self.sim_az.to_radians(), 0.0) };
         let (px, py) = if pen && self.pen_aligned(sx, sy) { (self.pen_last.x, self.pen_last.y) } else { (sx, sy) };
@@ -821,6 +870,10 @@ impl Studio {
             let aligned = self.pen_aligned(sx, sy);
             let n = q.len();
             for (i, p) in q.into_iter().enumerate() {
+                // hover samples (the pen already lifted, its button-up not seen yet) would drag a tail
+                if aligned && !p.contact {
+                    continue;
+                }
                 let (px, py) = if aligned { (p.x, p.y) } else if i + 1 == n { (sx, sy) } else { continue };
                 let s = self.mk_sample(px, py, p.p, p.tilt, p.az, p.twist);
                 self.feed(s);
@@ -828,17 +881,27 @@ impl Studio {
             self.stroke.as_mut().unwrap().last_mouse = (sx, sy);
             return;
         }
-        if pen {
+        if pen && self.pen_aligned(sx, sy) {
+            // the pen's own samples drive the stroke: nothing new from it this frame
             return;
         }
         let (lx, ly) = self.stroke.as_ref().unwrap().last_mouse;
         if (lx - sx).abs() < 0.01 && (ly - sy).abs() < 0.01 {
             return;
         }
+        // the mouse, or a point away from the pen (Shift+click lines, a WinTab tablet mapped to another
+        // screen): the pen's live pressure / tilt when there is one, simulated otherwise
         let speed = ((sx - lx).hypot(sy - ly) / self.view.zoom) * 60.0;
-        let p = self.sim_pressure(speed, false);
-        let az = if self.sim_follow { (sy - ly).atan2(sx - lx) + core::f32::consts::FRAC_PI_2 + self.view.rot.to_radians() } else { self.sim_az.to_radians() };
-        let s = self.mk_sample(sx, sy, p, self.sim_tilt, az, 0.0);
+        let p = if pen { self.pen_last.p } else { self.sim_pressure(speed, false) };
+        let az = if pen {
+            self.pen_last.az
+        } else if self.sim_follow {
+            (sy - ly).atan2(sx - lx) + core::f32::consts::FRAC_PI_2 + self.view.rot.to_radians()
+        } else {
+            self.sim_az.to_radians()
+        };
+        let tilt = if pen { self.pen_last.tilt } else { self.sim_tilt };
+        let s = self.mk_sample(sx, sy, p, tilt, az, 0.0);
         self.stroke.as_mut().unwrap().last_mouse = (sx, sy);
         self.feed(s);
     }
@@ -889,6 +952,17 @@ impl Studio {
         }
     }
     fn stroke_end(&mut self) {
+        // the pen samples that came in with the button-up: the last bit of the line, up to where the tip lifted
+        if self.stroke.is_some() && self.pen_recent() && !self.pen_q.is_empty() {
+            let q = core::mem::take(&mut self.pen_q);
+            let (lx, ly) = self.stroke.as_ref().unwrap().last_mouse;
+            if self.pen_aligned(lx, ly) {
+                for p in q.into_iter().filter(|p| p.contact) {
+                    let s = self.mk_sample(p.x, p.y, p.p, p.tilt, p.az, p.twist);
+                    self.feed(s);
+                }
+            }
+        }
         let Some(mut st) = self.stroke.take() else { return };
         let li = st.layer;
         if let Some(raw) = st.vec_raw.take() {
@@ -2509,7 +2583,18 @@ impl Studio {
             // pen
             "art_pen" => {
                 let p = self.pen_last;
-                Val::nums(vec![p.p, p.tilt, p.az.to_degrees(), p.twist.to_degrees(), if p.eraser { 1.0 } else { 0.0 }, if self.tablet.is_open() { 1.0 } else { 0.0 }, if self.pen_recent() { 1.0 } else { 0.0 }])
+                // [pressure, tilt 0..1, azimuth, twist, eraser, a pen device, pen live, tip down, buttons]
+                Val::nums(vec![
+                    p.p,
+                    p.tilt,
+                    p.az.to_degrees(),
+                    p.twist.to_degrees(),
+                    if p.eraser { 1.0 } else { 0.0 },
+                    if self.pen_live() { 1.0 } else { 0.0 },
+                    if self.pen_recent() { 1.0 } else { 0.0 },
+                    if p.contact { 1.0 } else { 0.0 },
+                    p.buttons as f32,
+                ])
             }
             "art_tablet_close" => {
                 self.tablet.close();
@@ -2744,6 +2829,48 @@ impl Studio {
             }
             "art_spot_names" => Val::strs(&filters::SPOT_NAMES),
             "art_dither_names" => Val::strs(&filters::DITHER_NAMES),
+            // crosshatch keys: art_hatch_keys(passphrase, watermark text); the passphrase is kept in memory only
+            "art_hatch_keys" => {
+                self.hatch.set(&as_(a, 0), &as_(a, 1));
+                unit
+            }
+            "art_hatch_seed_names" => Val::strs(&crosshatch::SEED_NAMES),
+            "art_hatch_ink_names" => Val::strs(&crosshatch::INK_NAMES),
+            // art_hatch_info(params) -> [fingerprint hex, public key hex, signature hex, message hex] ("" when not ML-DSA)
+            "art_hatch_info" => {
+                if !self.hatch.has_pass() {
+                    return Some(Ok(self.fail("crosshatch needs a passphrase")));
+                }
+                let g = crosshatch::Geo::from(&al(a, 0));
+                match self.hatch.derive(&g, self.doc.w as u32, self.doc.h as u32) {
+                    Ok(k) => Val::List(vec![
+                        Val::Str(crosshatch::hex(&k.fingerprint)),
+                        Val::Str(crosshatch::hex(&k.pk)),
+                        Val::Str(crosshatch::hex(&k.sig)),
+                        Val::Str(crosshatch::hex(&k.msg)),
+                    ]),
+                    Err(e) => self.fail(&e),
+                }
+            }
+            // art_hatch_verify(params) -> [matching bits, bits read, strength] for the watermark on the active layer
+            "art_hatch_verify" => {
+                if !self.hatch.has_pass() {
+                    return Some(Ok(self.fail("crosshatch needs a passphrase")));
+                }
+                let mut g = crosshatch::Geo::from(&al(a, 0));
+                g.watermark = true;
+                let key = match self.hatch.derive(&g, self.doc.w as u32, self.doc.h as u32) {
+                    Ok(k) => k,
+                    Err(e) => return Some(Ok(self.fail(&e))),
+                };
+                let li = self.act();
+                let rect = match &self.doc.sel {
+                    Some(s) => s.bbox().unwrap_or([0, 0, 0, 0]),
+                    None => [0, 0, self.doc.w as i32, self.doc.h as i32],
+                };
+                let (ok, seen, mag) = crosshatch::verify(&g, &key, &self.doc.layers[li].t, rect);
+                Val::List(vec![num(ok as f64), num(seen as f64), num(mag as f64)])
+            }
             "art_filter_begin" => {
                 let li = self.act();
                 if !self.editable(li) || self.doc.layers[li].m.kind == 1 {
@@ -2789,7 +2916,19 @@ impl Studio {
                         }
                     }
                 };
-                let env = filters::FilterEnv { fg: self.fg, bg: self.bg, grad: &self.grad, palette: &pal };
+                let keyed = if id == "crosshatch" {
+                    if !self.hatch.has_pass() {
+                        return Some(Ok(self.fail("crosshatch needs a passphrase")));
+                    }
+                    let g = crosshatch::Geo::from(&params);
+                    match self.hatch.derive(&g, self.doc.w as u32, self.doc.h as u32) {
+                        Ok(k) => Some(k),
+                        Err(e) => return Some(Ok(self.fail(&e))),
+                    }
+                } else {
+                    None
+                };
+                let env = filters::FilterEnv { fg: self.fg, bg: self.bg, grad: &self.grad, palette: &pal, hatch: keyed.as_ref() };
                 let sel = self.doc.sel.clone();
                 filters::run(&id, &params, &mut self.doc.layers[li].t, sel.as_ref(), rect, &env);
                 self.comp.all();
@@ -3544,6 +3683,9 @@ impl Studio {
     }
 
     fn tablet_name(&self) -> String {
+        if self.tablet.name.is_empty() {
+            return self.pen_name.clone();
+        }
         self.tablet.name.clone()
     }
     fn fit_view(&mut self) {

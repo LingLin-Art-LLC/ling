@@ -622,6 +622,13 @@ fn dev() -> Option<&'static mut Dev> {
 // ---- small helpers ----
 
 fn delay_us(us: u64) {
+    // On a green thread (the automatic rejoin, wifi::tick) a long wait lets the desktop run
+    // instead of spinning: a rejoin's scan + association + handshake froze the screen for up
+    // to minutes. Short waits (register settling) still spin.
+    if us >= 2000 && crate::coro::in_coro() {
+        crate::coro::sleep_ms(us / 1000);
+        return;
+    }
     timer::delay_us(us);
 }
 

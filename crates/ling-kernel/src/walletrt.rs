@@ -1708,6 +1708,41 @@ fn lw_keyed(name: &[u8], args: &[u64]) -> R {
     }
 }
 
+/// One HyperTorus hash (16 MiB, memory-hard: 200-300 ms) on another core while the isolate that
+/// asked yields, so the desktop and the other isolates keep running -- the wallet node hashing on
+/// the boot core held every frame for the whole hash. The scratchpad is shared: one hash at a time
+/// (a second isolate waits its turn the same way). Without worker cores it runs right here.
+fn pow_hash_elsewhere(ht: &mut HyperTorus, header: &[u8]) -> [u8; 32] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static mut POW_BUSY: bool = false;
+        if crate::arch::smp::has_workers() {
+            let wait = || {
+                if crate::coro::in_coro() {
+                    crate::coro::yield_now();
+                } else {
+                    crate::proc::sched::yield_now();
+                }
+            };
+            while unsafe { POW_BUSY } {
+                wait();
+            }
+            unsafe { POW_BUSY = true };
+            let mut out = [0u8; 32];
+            let (htp, outp) = (crate::par::Shared(ht as *mut HyperTorus), crate::par::Shared(out.as_mut_ptr()));
+            // the job allocates nothing: the scratchpad and output exist already
+            let job = || unsafe {
+                let h = (*htp.get()).hash(header);
+                core::ptr::copy_nonoverlapping(h.as_ptr(), outp.get(), 32);
+            };
+            crate::arch::smp::run_elsewhere(&job, wait);
+            unsafe { POW_BUSY = false };
+            return out;
+        }
+    }
+    ht.hash(header)
+}
+
 fn lw_pow(name: &[u8], args: &[u64]) -> R {
     let header = plain(hex_arg(args, 0))?;
     let st = state();
@@ -1720,7 +1755,7 @@ fn lw_pow(name: &[u8], args: &[u64]) -> R {
     }
     let ht = st.pow.as_mut().ok_or_else(|| Fail::Plain("no scratchpad".into()))?;
     if name == b"lw_pow_hash" {
-        return Ok(s(&to_hex(&ht.hash(&header))));
+        return Ok(s(&to_hex(&pow_hash_elsewhere(ht, &header))));
     }
     let every = plain(uint_arg(args, 1, MAX_SAFE - 1))? as usize;
     let mut trace: Vec<TracePoint> = Vec::new();
@@ -2033,6 +2068,8 @@ fn misc_builtin(name: &[u8], args: &[u64]) -> Option<u64> {
         b"env_get" => match arg_string(args, 0, "").as_str() {
             "APPDATA" | "LOCALAPPDATA" | "XDG_DATA_HOME" | "XDG_CONFIG_HOME" => s(&alloc::format!("{}/Programs", crate::vfs::home())),
             "HOME" | "USERPROFILE" => s(&crate::vfs::home()),
+            // apps tell LingOS from a desktop build by this (and only then call os_* builtins)
+            "LINGOS" => s(if cfg!(target_arch = "aarch64") { "rpi5" } else { "x86-64" }),
             _ => s(&arg_string(args, 1, "")),
         },
         b"cli_arg" => cli_arg(args),

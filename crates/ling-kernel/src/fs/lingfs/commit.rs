@@ -159,6 +159,16 @@ pub fn root() -> Hash {
 }
 
 pub fn commit(new_root: Hash) -> Result<(), ()> {
+    let r = commit_inner(new_root);
+    // an encrypted system drive keeps its plaintext pre-sign-in files in step
+    #[cfg(target_arch = "x86_64")]
+    if r.is_ok() {
+        crate::diskcrypt::after_commit();
+    }
+    r
+}
+
+fn commit_inner(new_root: Hash) -> Result<(), ()> {
     // lingfs never frees in place: when the commit log is full or object
     // slots run low, copy what `new_root` still uses into the other slot.
     let full = unsafe { COMMITS.commit_count as usize >= MAX_COMMITS };

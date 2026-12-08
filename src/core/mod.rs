@@ -188,6 +188,8 @@ impl LingCompiler {
             .map_err(LingError::Mir)?;
         crate::runtime::jit_abi::init(fallback);
 
+        jit.literal = Some(|s| crate::runtime::jit_abi::encode_owned(crate::runtime::Value::Str(s.to_string())));
+
         // Compile all functions. A failure here is pre-execution (Codegen),
         // so callers may safely fall back to the interpreter.
         jit.compile(&mir_prog)

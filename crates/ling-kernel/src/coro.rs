@@ -59,6 +59,10 @@ static mut MAIN_SCOPE: Option<LingScope> = None;
 static mut NEXT_ID: u64 = 1;
 /// Round-robin cursor (next index to try).
 static mut RR: usize = 0;
+/// When main handed the CPU to the coroutines (us), and how long one such pass may run before
+/// main gets it back at the next yield (the rest run in the next pass, from where this one stopped).
+static mut PASS_FROM_US: u64 = 0;
+const PASS_BUDGET_US: u64 = 6_000;
 
 fn coros() -> &'static mut Vec<Coro> {
     unsafe { &mut *(&raw mut COROS) }
@@ -185,8 +189,18 @@ pub fn yield_now() {
     match (from, pick) {
         (None, None) => {},
         (None, Some(i)) => {
-            unsafe { RR = 0 };
+            unsafe {
+                RR = 0;
+                PASS_FROM_US = crate::arch::timer::now_us();
+            }
             switch(None, Some(i));
+        },
+        // a pass that has used its budget goes back to main: the frame is drawn, and the next
+        // pass starts at this coroutine (several downloads used to take 150-220 ms of one frame,
+        // each running its slice in turn before main got the CPU back)
+        (Some(_), Some(i)) if crate::arch::timer::now_us().saturating_sub(unsafe { PASS_FROM_US }) >= PASS_BUDGET_US => {
+            unsafe { RR = i };
+            switch(from, None);
         },
         (Some(_), Some(i)) => switch(from, Some(i)),
         (Some(_), None) => switch(from, None),
@@ -225,7 +239,7 @@ fn idle_pause() {
     #[cfg(target_arch = "aarch64")]
     crate::arch::timer::delay_us(200);
     #[cfg(target_arch = "x86_64")]
-    core::hint::spin_loop();
+    crate::arch::smp::idle_us(100);
 }
 
 /// Has this coroutine's stack run into its guard zone?
@@ -254,7 +268,58 @@ pub fn current_name() -> &'static [u8] {
 }
 
 /// Switch from `from` to `to` (None = main), swapping Ling scopes.
+/// When the running coroutine (or main) got the CPU, for the stall recorder.
+static mut TURN_FROM_US: u64 = 0;
+
+/// The longest turn an isolate gets before it is made to hand over at its
+/// next builtin call. Isolates only yielded where their code said so
+/// (channel waits, sleeps): a wallet node verifying blocks or a miner
+/// hashing kept the CPU for seconds and every app froze with it. Now each
+/// one gets a slice and the next runnable one (or the app) goes on.
+const TURN_BUDGET_US: u64 = 3_000;
+
+/// From the builtin dispatcher: the running isolate has had its slice --
+/// hand the CPU on (to the next isolate, then back to the app's frame). A
+/// builtin call is a clean point to switch at: the isolate's Ling state is in
+/// its scope and on its stack, as at any explicit `yield()`.
+#[inline]
+pub fn maybe_preempt() {
+    unsafe {
+        if CUR.is_none() || PREEMPT_OFF > 0 {
+            return;
+        }
+    }
+    if !on_main_task() {
+        return;
+    }
+    let now = crate::arch::timer::now_us();
+    if now.saturating_sub(unsafe { TURN_FROM_US }) >= TURN_BUDGET_US {
+        yield_now();
+    }
+}
+
+/// Code that must not be switched away from at a builtin call (nested).
+static mut PREEMPT_OFF: u32 = 0;
+pub fn preempt_block(on: bool) {
+    unsafe {
+        if on {
+            PREEMPT_OFF += 1;
+        } else {
+            PREEMPT_OFF = PREEMPT_OFF.saturating_sub(1);
+        }
+    }
+}
+
 fn switch(from: Option<usize>, to: Option<usize>) {
+    {
+        let now = crate::arch::timer::now_us();
+        if let Some(i) = from {
+            let dt = now.saturating_sub(unsafe { TURN_FROM_US });
+            crate::hitch::span_parts(&[b"isolate ", coros()[i].name.as_bytes()], dt);
+            slice_note(&coros()[i].name, dt);
+        }
+        unsafe { TURN_FROM_US = now };
+    }
     if let Some(i) = from {
         if overflowed(&coros()[i]) {
             crate::console_write(b"\n!!! coroutine '");
@@ -343,31 +408,49 @@ fn reap() {
 }
 
 /// End every coroutine `owner` started (that app quit). From main.
-pub fn kill_owner(owner: &str) {
+pub fn kill_owner(owner: &str) -> (usize, u32, u32) {
     if in_coro() {
-        return;
+        return (0, 0, 0);
     }
     let v = coros();
     let mut i = 0;
-    let mut any = false;
+    let mut killed = 0usize;
+    let mut locks = 0u32;
+    let mut socks = 0u32;
+    // the task keys its locks were taken under (task_key: main's pid, the coroutine's id)
+    let pid = (crate::proc::sched::getpid() as i64) << 32;
     while i < v.len() {
         if v[i].owner == owner {
             let c = v.remove(i);
+            // a coroutine stopped mid network request / file write still holds
+            // the net / IO / DNS / FS lock under its key: nobody would ever get
+            // it again (the next launch hung on its first network call)
+            let key = pid | (c.id as i64 & 0xFFFF_FFFF);
+            locks += crate::drivers::netstack::forget_task(key);
+            if crate::fs::lingfs::forget_task(key) {
+                locks += 1;
+            }
+            // and the sockets its fetches had open (their Streams died with the stack)
+            socks += crate::drivers::netstack::free_task_sockets(key);
             crate::mm::frame::free_frames(c.stack, STACK_ORDER);
             core::mem::forget(c.entry);
             crate::lingrt::scope_drop(c.scope);
-            any = true;
+            killed += 1;
         } else {
             i += 1;
         }
     }
     unsafe { RR = 0 };
-    if !any {
-        return;
+    if locks > 0 {
+        crate::console_write(alloc::format!("coro: {owner}'s green threads held {locks} lock(s) when they were stopped -- released\n").as_bytes());
+    }
+    if killed == 0 {
+        return (0, 0, 0);
     }
     for f in unsafe { (*(&raw const EXIT_HOOKS)).iter().flatten() } {
         f();
     }
+    (killed, locks, socks)
 }
 
 static mut EXIT_HOOKS: [Option<fn()>; 8] = [None; 8];
@@ -405,9 +488,48 @@ pub fn roots(mark: &mut dyn FnMut(u64)) {
     }
 }
 
+/// How long coroutines run between two yields, by name: (name, turns, total us, longest us).
+/// The `slices` command shows it (a turn that runs long holds the frame that gave it).
+static mut SLICES: Vec<(String, u64, u64, u64)> = Vec::new();
+
+fn slice_note(name: &str, us: u64) {
+    let v = unsafe { &mut *(&raw mut SLICES) };
+    if let Some(e) = v.iter_mut().find(|e| e.0 == name) {
+        e.1 += 1;
+        e.2 += us;
+        e.3 = e.3.max(us);
+    } else if v.len() < 64 {
+        v.push((String::from(name), 1, us, us));
+    }
+}
+
+/// `slices [reset]`: each coroutine name's turns since the last reset, slowest first.
+pub fn slices_command(arg: &str) -> String {
+    let v = unsafe { &mut *(&raw mut SLICES) };
+    if arg.trim() == "reset" {
+        v.clear();
+        return String::from("slices: reset\n");
+    }
+    let mut rows: Vec<&(String, u64, u64, u64)> = v.iter().collect();
+    rows.sort_unstable_by(|a, b| b.3.cmp(&a.3));
+    let mut out = String::from("coroutine turns since the last `slices reset` (longest first):\n");
+    for (name, n, total, max) in rows {
+        out.push_str(&alloc::format!("  {name:<24} {n:>7} turns  avg {:>6.2} ms  longest {:>7.2} ms  total {:>8.1} ms\n", *total as f64 / (*n).max(1) as f64 / 1000.0, *max as f64 / 1000.0, *total as f64 / 1000.0));
+    }
+    out
+}
+
 /// `ps`-style listing: id, isolate, name, owner, finished.
 pub fn list() -> Vec<(u64, u64, String, String, bool)> {
     coros().iter().map(|c| (c.id, c.iso, c.name.clone(), c.owner.clone(), c.done)).collect()
+}
+
+/// The program the running coroutine belongs to (None on main).
+pub fn current_owner() -> Option<&'static str> {
+    if !in_coro() {
+        return None;
+    }
+    unsafe { CUR.and_then(|i| coros().get(i)).map(|c| c.owner.as_str()) }
 }
 
 /// Is a coroutine with this name and owner running?

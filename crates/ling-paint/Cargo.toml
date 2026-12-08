@@ -26,6 +26,8 @@ zip = { version = "2", default-features = false, features = ["deflate"], optiona
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 libm = "0.2"
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+# keyed / signed crosshatch filter: ML-DSA-87, SHAKE-256, Blake3, Argon2id (no_std + alloc capable)
+ling-crypto = { path = "../ling-crypto", version = "2030.1.13", default-features = false, features = ["alloc"] }
 
 [target.'cfg(windows)'.dependencies]
 libloading = { version = "0.8", optional = true }

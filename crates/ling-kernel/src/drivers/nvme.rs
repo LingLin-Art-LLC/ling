@@ -63,6 +63,9 @@ struct Ctrl {
     lba_size: u32,
     lba_count: u64,
     model: String,
+    /// Identify controller: serial number and firmware revision (for `hwinfo`)
+    serial: String,
+    firmware: String,
 }
 
 static mut CTRL: Option<Ctrl> = None;
@@ -135,6 +138,12 @@ pub fn set_write_windows(w: alloc::vec::Vec<(u64, u64)>) {
 /// The drive's model line (for the disk installer's listing).
 pub fn model() -> String {
     ctrl().map(|c| c.model.clone()).unwrap_or_default()
+}
+
+/// (serial number, firmware revision, PCI location, block size, blocks) of the
+/// probed drive -- cached state only, no device access (`hwinfo`).
+pub fn details() -> Option<(String, String, Location, u32, u64)> {
+    ctrl().map(|c| (c.serial.clone(), c.firmware.clone(), c.loc, c.lba_size, c.lba_count))
 }
 
 /// 2^order zeroed frames below 4 GiB (identity-mapped, DMA-safe).
@@ -304,6 +313,8 @@ fn start() -> Result<Ctrl, String> {
         lba_size: 512,
         lba_count: 0,
         model: String::new(),
+        serial: String::new(),
+        firmware: String::new(),
     };
     let cap = c.r64(REG_CAP);
     if cap == u64::MAX {
@@ -344,6 +355,8 @@ fn start() -> Result<Ctrl, String> {
     c.submit(true, 0x06, 0, c.bounce, [1, 0, 0, 0, 0, 0])?;
     let id = unsafe { core::slice::from_raw_parts(c.bounce as *const u8, 4096) };
     c.model = String::from_utf8_lossy(&id[24..64]).trim().into();
+    c.serial = String::from_utf8_lossy(&id[4..24]).trim().into();
+    c.firmware = String::from_utf8_lossy(&id[64..72]).trim().into();
     let vs = c.r32(REG_VS);
     c.model = format!("{} (NVMe {}.{})", c.model, vs >> 16, (vs >> 8) & 0xFF);
     // Identify namespace 1: size, block format

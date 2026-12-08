@@ -29,7 +29,8 @@ fn paeth(a: i32, b: i32, c: i32) -> i32 {
     }
 }
 
-/// Decode a PNG (8-bit, color type 0/2/4/6, non-interlaced).
+/// Decode a PNG: every colour type (grey, RGB, palette, grey+alpha, RGBA), bit
+/// depths 1-16, tRNS transparency, Adam7 interlacing.
 pub fn decode_png(data: &[u8]) -> Option<Image> {
     decode_png_impl(data, false)
 }
@@ -45,8 +46,10 @@ fn decode_png_impl(data: &[u8], keep_alpha: bool) -> Option<Image> {
         return None;
     }
     let mut pos = 8;
-    let (mut w, mut h, mut depth, mut color) = (0u32, 0u32, 0u8, 0u8);
+    let (mut w, mut h, mut depth, mut color, mut interlace) = (0u32, 0u32, 0u8, 0u8, 0u8);
     let mut idat: Vec<u8> = Vec::new();
+    let mut plte: &[u8] = &[];
+    let mut trns: &[u8] = &[];
     while pos + 8 <= data.len() {
         let len = be32(data, pos) as usize;
         let ctype = &data[pos + 4..pos + 8];
@@ -56,76 +59,134 @@ fn decode_png_impl(data: &[u8], keep_alpha: bool) -> Option<Image> {
         }
         let cdata = &data[cstart..cstart + len];
         match ctype {
-            b"IHDR" => {
+            b"IHDR" if len >= 13 => {
                 w = be32(cdata, 0);
                 h = be32(cdata, 4);
                 depth = cdata[8];
                 color = cdata[9];
-                if cdata[12] != 0 {
-                    return None; // interlaced not supported
-                }
+                interlace = cdata[12];
             },
+            b"PLTE" => plte = cdata,
+            b"tRNS" => trns = cdata,
             b"IDAT" => idat.extend_from_slice(cdata),
             b"IEND" => break,
             _ => {},
         }
         pos = cstart + len + 4;
     }
-    if w == 0 || h == 0 || depth != 8 {
-        return None;
-    }
-    let bpp: usize = match color {
-        0 => 1,
-        2 => 3,
-        4 => 2,
-        6 => 4,
+    // every colour type / bit depth pair PNG allows
+    let channels: usize = match (color, depth) {
+        (0, 1 | 2 | 4 | 8 | 16) => 1,
+        (3, 1 | 2 | 4 | 8) => 1,
+        (2, 8 | 16) => 3,
+        (4, 8 | 16) => 2,
+        (6, 8 | 16) => 4,
         _ => return None,
     };
-    let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&idat).ok()?;
-    let stride = w as usize * bpp;
-    if raw.len() < (stride + 1) * h as usize {
+    if w == 0 || h == 0 || interlace > 1 || (color == 3 && plte.len() < 3) {
         return None;
     }
-    let mut out: Vec<u32> = Vec::with_capacity((w * h) as usize);
-    let mut prev = vec![0u8; stride];
-    let mut cur = vec![0u8; stride];
+    let bits = channels * depth as usize;
+    let fbpp = bits.div_ceil(8).max(1); // the filters' "bytes per pixel"
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&idat).ok()?;
+    let (wu, hu) = (w as usize, h as usize);
+    let mut out: Vec<u32> = vec![0; wu * hu];
+    let maxv = ((1u32 << depth.min(8)) - 1).max(1);
+    // tRNS for grey / RGB: the one colour that is transparent (raw sample values)
+    let t_grey = if color == 0 && trns.len() >= 2 { Some(((trns[0] as u32) << 8) | trns[1] as u32) } else { None };
+    let t_rgb = if color == 2 && trns.len() >= 6 {
+        Some([((trns[0] as u32) << 8) | trns[1] as u32, ((trns[2] as u32) << 8) | trns[3] as u32, ((trns[4] as u32) << 8) | trns[5] as u32])
+    } else {
+        None
+    };
+    // passes: (x0, y0, dx, dy); Adam7 when interlaced
+    const ADAM7: [(usize, usize, usize, usize); 7] = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)];
+    let single = [(0usize, 0usize, 1usize, 1usize)];
+    let passes: &[(usize, usize, usize, usize)] = if interlace == 1 { &ADAM7 } else { &single };
     let mut ri = 0usize;
-    for _y in 0..h as usize {
-        let filter = raw[ri];
-        ri += 1;
-        for x in 0..stride {
-            let rb = raw[ri + x] as i32;
-            let a = if x >= bpp { cur[x - bpp] as i32 } else { 0 };
-            let b = prev[x] as i32;
-            let c = if x >= bpp { prev[x - bpp] as i32 } else { 0 };
-            let v = match filter {
-                1 => rb + a,
-                2 => rb + b,
-                3 => rb + (a + b) / 2,
-                4 => rb + paeth(a, b, c),
-                _ => rb,
-            } & 0xff;
-            cur[x] = v as u8;
+    for &(x0, y0, dx, dy) in passes {
+        if wu <= x0 || hu <= y0 {
+            continue;
         }
-        ri += stride;
-        for x in 0..w as usize {
-            let o = x * bpp;
-            let (r, g, b) = match color {
-                0 | 4 => (cur[o], cur[o], cur[o]),
-                _ => (cur[o], cur[o + 1], cur[o + 2]),
-            };
-            let a: u32 = if !keep_alpha {
-                0
-            } else {
-                match color {
-                    4 => cur[o + 1] as u32,
-                    6 => cur[o + 3] as u32,
-                    _ => 255,
+        let pw = (wu - x0).div_ceil(dx);
+        let ph = (hu - y0).div_ceil(dy);
+        let stride = (pw * bits).div_ceil(8);
+        let mut prev = vec![0u8; stride];
+        let mut cur = vec![0u8; stride];
+        for row in 0..ph {
+            if ri + 1 + stride > raw.len() {
+                return Some(Image { w, h, px: out }); // truncated: what arrived
+            }
+            let filter = raw[ri];
+            ri += 1;
+            for x in 0..stride {
+                let rb = raw[ri + x] as i32;
+                let a = if x >= fbpp { cur[x - fbpp] as i32 } else { 0 };
+                let b = prev[x] as i32;
+                let c = if x >= fbpp { prev[x - fbpp] as i32 } else { 0 };
+                let v = match filter {
+                    1 => rb + a,
+                    2 => rb + b,
+                    3 => rb + (a + b) / 2,
+                    4 => rb + paeth(a, b, c),
+                    _ => rb,
+                } & 0xff;
+                cur[x] = v as u8;
+            }
+            ri += stride;
+            // sample k of pixel i, as the raw value (16-bit samples whole)
+            let sample = |i: usize, k: usize| -> u32 {
+                match depth {
+                    16 => {
+                        let o = (i * channels + k) * 2;
+                        ((cur[o] as u32) << 8) | cur[o + 1] as u32
+                    },
+                    8 => cur[i * channels + k] as u32,
+                    d => {
+                        let bit = i * d as usize;
+                        ((cur[bit / 8] >> (8 - d as usize - bit % 8)) as u32) & ((1u32 << d) - 1)
+                    },
                 }
             };
-            out.push((a << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32);
+            let to8 = |v: u32| -> u32 {
+                if depth == 16 {
+                    v >> 8
+                } else if depth == 8 {
+                    v
+                } else {
+                    v * 255 / maxv
+                }
+            };
+            let y = y0 + row * dy;
+            for i in 0..pw {
+                let (r, g, b, a) = match color {
+                    0 => {
+                        let v = sample(i, 0);
+                        let g = to8(v);
+                        (g, g, g, if t_grey == Some(v) { 0 } else { 255 })
+                    },
+                    2 => {
+                        let (r, g, b) = (sample(i, 0), sample(i, 1), sample(i, 2));
+                        let a = if t_rgb == Some([r, g, b]) { 0 } else { 255 };
+                        (to8(r), to8(g), to8(b), a)
+                    },
+                    3 => {
+                        let idx = sample(i, 0) as usize;
+                        let p = idx * 3;
+                        let (r, g, b) = if p + 2 < plte.len() { (plte[p] as u32, plte[p + 1] as u32, plte[p + 2] as u32) } else { (0, 0, 0) };
+                        (r, g, b, trns.get(idx).map(|&t| t as u32).unwrap_or(255))
+                    },
+                    4 => {
+                        let g = to8(sample(i, 0));
+                        (g, g, g, to8(sample(i, 1)))
+                    },
+                    _ => (to8(sample(i, 0)), to8(sample(i, 1)), to8(sample(i, 2)), to8(sample(i, 3))),
+                };
+                let a = if keep_alpha { a } else { 0 };
+                out[y * wu + x0 + i * dx] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+            core::mem::swap(&mut prev, &mut cur);
         }
-        core::mem::swap(&mut prev, &mut cur);
     }
     Some(Image { w, h, px: out })
 }
@@ -907,7 +968,10 @@ fn decode_svg_bg(data: &[u8], cap: u32, bg: u32) -> Option<Image> {
     // shapes, groups, and <use>d symbols land in the right place at the right
     // size -- and coordinates are baked into canvas space once, up front,
     // rather than re-scaled per shape.
-    const SS: u32 = 2;
+    // Small pictures (icons, badges, presence markers) get 4x4 samples a
+    // pixel: 2x2 leaves only five steps of edge coverage, visibly stepped on
+    // a diagonal edge at icon size.
+    let SS: u32 = if w * h <= 96 * 96 { 4 } else { 2 };
     let (cw, ch) = (w * SS, h * SS);
     let mut buf = vec![bg; (cw * ch) as usize];
     let sx = cw as f64 / vw;
@@ -1297,5 +1361,181 @@ pub fn show_fullscreen(img: &Image) {
             dx += 1;
         }
         dy += 1;
+    }
+}
+
+/// A JPEG (baseline or progressive, grey / YCbCr / CMYK) as opaque `0xFFRRGGBB`
+/// (zune-jpeg, no_std). Pictures over `max_side` px on a side are refused
+/// before decoding (a 2560 px photo is already ~26 MB of pixels here).
+pub fn decode_jpeg(data: &[u8], max_side: usize) -> Option<Image> {
+    use zune_core::colorspace::ColorSpace;
+    use zune_core::options::DecoderOptions;
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return None;
+    }
+    let opts = DecoderOptions::default()
+        .set_max_width(max_side)
+        .set_max_height(max_side)
+        .set_strict_mode(false)
+        .jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut dec = zune_jpeg::JpegDecoder::new_with_options(data, opts);
+    let rgb = dec.decode().ok()?;
+    let info = dec.info()?;
+    let (w, h) = (info.width as usize, info.height as usize);
+    // grey pictures stay one byte a pixel whatever colour space is asked for
+    let comps = if w == 0 || h == 0 { 0 } else { rgb.len() / (w * h) };
+    if comps == 0 {
+        return None;
+    }
+    let mut px = Vec::with_capacity(w * h);
+    for p in rgb.chunks_exact(comps).take(w * h) {
+        px.push(if comps >= 3 {
+            0xFF00_0000 | (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32
+        } else {
+            0xFF00_0000 | (p[0] as u32) * 0x01_0101
+        });
+    }
+    Some(Image { w: w as u32, h: h as u32, px })
+}
+
+/// A picture from the web by its bytes (PNG, JPEG, SVG, BMP), `0xAARRGGBB`.
+pub fn decode_web(data: &[u8]) -> Option<Image> {
+    // a web picture of tens of megapixels would not fit the heap's largest block: refused unread
+    let fits = |w: u32, h: u32| w > 0 && h > 0 && (w as u64) * (h as u64) <= 8_000_000;
+    if data.len() >= 8 && data[..8] == [137, 80, 78, 71, 13, 10, 26, 10] {
+        if data.len() < 24 || !fits(be32(data, 16), be32(data, 20)) {
+            return None;
+        }
+        decode_png_rgba(data)
+    } else if data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 {
+        decode_jpeg(data, 2800)
+    } else if data.len() >= 2 && &data[..2] == b"BM" {
+        let le = |o: usize| i32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]).unsigned_abs();
+        if data.len() < 26 || !fits(le(18), le(22)) {
+            return None;
+        }
+        decode_bmp_rgba(data)
+    } else if looks_svg(data) {
+        decode_svg_alpha(data, 1024)
+    } else {
+        None
+    }
+}
+
+/// The source pixels (and their weights, summing to 1) behind each output
+/// pixel along one axis: exact area coverage when shrinking (a pixel half in
+/// the box counts half), bilinear between the two nearest when growing.
+/// `start[o]..start[o + 1]` indexes `taps` for output `o`.
+fn resize_taps(src: u32, dst: u32) -> (Vec<u32>, Vec<(u32, f32)>) {
+    let mut start = Vec::with_capacity(dst as usize + 1);
+    let mut taps = Vec::with_capacity(dst as usize * 3);
+    let r = src as f32 / dst as f32;
+    for o in 0..dst {
+        start.push(taps.len() as u32);
+        if r > 1.0 {
+            let (a, b) = (o as f32 * r, (o as f32 + 1.0) * r);
+            let i0 = (libm::floorf(a) as u32).min(src - 1);
+            let i1 = (libm::ceilf(b) as u32).min(src).max(i0 + 1);
+            for i in i0..i1 {
+                let wt = (b.min(i as f32 + 1.0) - a.max(i as f32)) / r;
+                if wt > 0.0 {
+                    taps.push((i, wt));
+                }
+            }
+        } else {
+            let c = ((o as f32 + 0.5) * r - 0.5).max(0.0);
+            let i = (libm::floorf(c) as u32).min(src - 1);
+            let f = if i + 1 < src { (c - i as f32).clamp(0.0, 1.0) } else { 0.0 };
+            taps.push((i, 1.0 - f));
+            if f > 0.0 {
+                taps.push((i + 1, f));
+            }
+        }
+    }
+    start.push(taps.len() as u32);
+    (start, taps)
+}
+
+/// A smoothly scaled copy, alpha kept: area-averaged when shrinking, bilinear
+/// when growing. Colours are weighted by their alpha (premultiplied), so the
+/// colour of a fully transparent pixel -- usually black -- never bleeds into
+/// an icon's edge as a dark fringe.
+pub fn resize_rgba(src: &Image, w: u32, h: u32) -> Image {
+    let (w, h) = (w.max(1), h.max(1));
+    if src.w == 0 || src.h == 0 {
+        return Image { w, h, px: vec![0; (w * h) as usize] };
+    }
+    if (src.w, src.h) == (w, h) {
+        return Image { w, h, px: src.px.clone() };
+    }
+    let (xs, xt) = resize_taps(src.w, w);
+    let (ys, yt) = resize_taps(src.h, h);
+    // Output rows are independent: bands of them over the cores. The buffer
+    // is allocated here, before the jobs.
+    let mut px = vec![0u32; (w * h) as usize];
+    let out = crate::par::Shared(px.as_mut_ptr());
+    let (chunks, per) = crate::par::row_chunks(h as usize, 8);
+    crate::par::for_each(chunks, &|c: usize| {
+        for y in (c * per) as u32..(((c + 1) * per) as u32).min(h) {
+            let dst = unsafe { core::slice::from_raw_parts_mut(out.get().add((y * w) as usize), w as usize) };
+            let yr = &yt[ys[y as usize] as usize..ys[y as usize + 1] as usize];
+            for x in 0..w {
+                let xr = &xt[xs[x as usize] as usize..xs[x as usize + 1] as usize];
+                let (mut a, mut r, mut g, mut b) = (0f32, 0f32, 0f32, 0f32);
+                for &(sy, wy) in yr {
+                    let row = (sy * src.w) as usize;
+                    for &(sx, wx) in xr {
+                        let p = src.px[row + sx as usize];
+                        let pa = (p >> 24) as f32 * wy * wx;
+                        if pa <= 0.0 {
+                            continue;
+                        }
+                        a += pa;
+                        r += ((p >> 16) & 255) as f32 * pa;
+                        g += ((p >> 8) & 255) as f32 * pa;
+                        b += (p & 255) as f32 * pa;
+                    }
+                }
+                dst[x as usize] = if a < 0.5 {
+                    0
+                } else {
+                    let ch = |v: f32| ((v / a + 0.5) as u32).min(255);
+                    ((a + 0.5) as u32).min(255) << 24 | ch(r) << 16 | ch(g) << 8 | ch(b)
+                };
+            }
+        }
+    });
+    Image { w, h, px }
+}
+
+/// Rounds the corners of `img` in place: an anti-aliased rounded-rectangle
+/// alpha mask of corner radius `rad` px (half the side or more: a circle /
+/// pill), the edge coverage worked out per pixel the way `px_rrect` draws.
+pub fn round_corners(img: &mut Image, rad: f64) {
+    let (hx, hy) = (img.w as f64 * 0.5, img.h as f64 * 0.5);
+    let rad = rad.min(hx).min(hy);
+    if !(rad > 0.0) {
+        return;
+    }
+    for y in 0..img.h {
+        let qy = libm::fabs(y as f64 + 0.5 - hy) - (hy - rad);
+        if qy <= -1.0 {
+            continue;
+        }
+        for x in 0..img.w {
+            let qx = libm::fabs(x as f64 + 0.5 - hx) - (hx - rad);
+            if qx <= -1.0 {
+                continue;
+            }
+            let (mx, my) = (qx.max(0.0), qy.max(0.0));
+            let d = libm::sqrt(mx * mx + my * my) + qx.max(qy).min(0.0) - rad;
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov >= 1.0 {
+                continue;
+            }
+            let p = &mut img.px[(y * img.w + x) as usize];
+            let a = (((*p >> 24) as f64) * cov + 0.5) as u32;
+            *p = if a == 0 { 0 } else { (a.min(255) << 24) | (*p & 0xFF_FFFF) };
+        }
     }
 }

@@ -76,6 +76,9 @@ pub fn begin(user: &str) -> Option<(String, String)> {
     if enabled(user) {
         return None;
     }
+    // the codes are only as good as the clock: get the real time first if it is
+    // still the PC's own clock (often hours off)
+    crate::clock::sync_if_unsure();
     let mut secret = [0u8; 20];
     if !crate::crypto::random_bytes(&mut secret) {
         return None;
@@ -98,8 +101,23 @@ pub fn begin(user: &str) -> Option<(String, String)> {
 /// Returns the recovery codes to show once (None: wrong code / not pending).
 pub fn confirm(user: &str, code: &str) -> Option<Vec<String>> {
     let mut rec = load(user)?;
-    if rec.on || !totp_ok(user, &rec.secret, code) {
+    if rec.on {
         return None;
+    }
+    if !totp_ok(user, &rec.secret, code) {
+        // a wrong clock is the usual cause: get the network time and look once more
+        let synced = crate::clock::sync_if_unsure();
+        if !synced || !totp_ok(user, &rec.secret, code) {
+            crate::console_write(
+                format!(
+                    "twofa: setup code did not match; LingOS clock {} UTC ({})\n",
+                    crate::clock::now_utc_string(),
+                    if crate::clock::from_network() { "from a time server" } else { "the PC's own clock -- no time server answered" }
+                )
+                .as_bytes(),
+            );
+            return None;
+        }
     }
     let mut codes = Vec::new();
     rec.recovery.clear();
@@ -171,7 +189,8 @@ fn check_inner(user: &str, code: &str) -> bool {
     if !rec.on {
         return false;
     }
-    if totp_ok(user, &rec.secret, code) {
+    // a refused code gets one more look with a fresh server time (the clock may have drifted)
+    if totp_ok(user, &rec.secret, code) || (crate::clock::sync_if_unsure() && totp_ok(user, &rec.secret, code)) {
         return true;
     }
     let norm: String = code.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect();
@@ -208,6 +227,12 @@ fn throttle() -> &'static mut Vec<Throttle> {
 pub fn locked_for_ms(user: &str) -> u64 {
     let now = crate::arch::timer::now_ms();
     throttle().iter().find(|t| t.user == user).map(|t| t.until_ms.saturating_sub(now)).unwrap_or(0)
+}
+
+/// Count a sign-in attempt by another factor (security-key recovery codes)
+/// against the same per-user limit as the codes here.
+pub fn note_attempt_pub(user: &str, ok: bool) {
+    note_attempt(user, ok)
 }
 
 fn note_attempt(user: &str, ok: bool) {
@@ -261,6 +286,28 @@ fn totp_ok(user: &str, secret: &[u8], code: &str) -> bool {
         }
     }
     false
+}
+
+/// For a refused code (after a right password): how far off, in seconds, the clock would have
+/// to be for `code` to be this account's code -- searched a day either way. Some(s): a clock
+/// gap (the phone's or this PC's); None: the code is not from this account's key at all (an
+/// authenticator entry from an older, unconfirmed setup). Never signs anyone in.
+pub fn diagnose(user: &str, code: &str) -> Option<i64> {
+    let rec = load(user)?;
+    let digits: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
+    if !rec.on || digits.len() != 6 {
+        return None;
+    }
+    let want = digits.parse::<u32>().ok()?;
+    let now = (crate::clock::unix_now() / STEP) as i64;
+    for d in 2..=2880i64 {
+        for s in [d, -d] {
+            if totp(&rec.secret, (now + s) as u64) == want {
+                return Some(s * STEP as i64);
+            }
+        }
+    }
+    None
 }
 
 /// RFC 4226 HOTP over `counter` (RFC 6238 passes the time step).

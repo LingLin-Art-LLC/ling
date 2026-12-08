@@ -21,6 +21,11 @@ fn main() {
             taps.push((b.parse().unwrap(), f.parse().unwrap()));
         }
     }
+    // LING_SAVE=file: load the save before running, store it afterwards
+    let save = std::env::var("LING_SAVE").ok();
+    if let Some(d) = save.as_ref().and_then(|p| std::fs::read(p).ok()) {
+        n.load_save(&d);
+    }
     let t0 = std::time::Instant::now();
     for f in 1..=frames {
         for btn in 0..14 {
@@ -54,6 +59,10 @@ fn main() {
         let (a, w, h) = (v[0], v[1], v[2]);
         let px: Vec<u32> = (0..w * h).map(|i| { let b = n.bus.rdram[a + i] as u32; (b << 16) | (b << 8) | b }).collect();
         png_util::write_png(&format!("{}_tex.png", a_out(&a_args())), &px, w, h);
+    }
+    if let (Some(p), Some(d)) = (&save, n.take_save()) {
+        println!("save written: {} bytes", d.len());
+        std::fs::write(p, d).unwrap();
     }
     println!("{:.2} ms/frame", t0.elapsed().as_secs_f64() * 1000.0 / frames as f64);
     if std::env::var_os("N64_TEXSTATS").is_some() {

@@ -35,7 +35,9 @@ UNVERIFIED = {"noise_field", "hash_chain"}
 
 
 def ling_bin():
+    # LING_BIN: measure another build (a running service can lock target/release)
     for p in (
+        os.environ.get("LING_BIN", ""),
         os.path.join(REPO, "target", "release", "ling" + EXE),
         os.path.join(REPO, "target", "debug", "ling" + EXE),
     ):
@@ -69,6 +71,17 @@ def parse(output):
             except ValueError:
                 pass
     return res
+
+
+def _ling_version():
+    """First line of `ling --version`, e.g. 'ling 2030.1.53'."""
+    exe = ling_bin() or "ling"
+    try:
+        out = subprocess.run([exe, "--version"], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=20).stdout
+        return out.splitlines()[0].split(" —")[0].strip()
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def main():
@@ -142,6 +155,7 @@ def main():
 
     # ── write json + svg ───────────────────────────────────────────────────
     meta = {
+        "ling": _ling_version(),
         "date": time.strftime("%Y-%m-%d %H:%M"),
         "cpu": platform.processor() or platform.machine(),
         "os": platform.platform(),

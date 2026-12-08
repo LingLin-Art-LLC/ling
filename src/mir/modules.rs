@@ -2,7 +2,9 @@ use crate::core::{LingError, LingResult};
 use crate::parser;
 use crate::parser::ast::{Item, Program};
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
 
 /// Resolve `use` imports and `mod` blocks ahead-of-time into a single flat
 /// `Program` for the MIR backend, mirroring the interpreter's `load_module` /
@@ -71,6 +73,38 @@ fn process(
 }
 
 fn load_use(
+    path: &str,
+    alias: Option<&str>,
+    parent_ns: &str,
+    base_dir: &Path,
+    loaded: &mut HashSet<String>,
+    out: &mut Vec<Item>,
+) -> LingResult<()> {
+    // browser: sources are registered by the page, there is no file system
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = base_dir;
+        if !loaded.insert(path.to_string()) {
+            return Ok(());
+        }
+        let source = crate::runtime::get_wasm_module(path)
+            .or_else(|| crate::runtime::get_wasm_module(&format!("{path}.ling")))
+            .ok_or_else(|| LingError::Io(format!("use: cannot find module '{path}'")))?;
+        let program = parser::parse(&source)
+            .map_err(|e| LingError::Parse(format!("use: parse error in '{path}': {e}")))?;
+        let ns = match (parent_ns.is_empty(), alias) {
+            (false, Some(a)) => format!("{parent_ns}::{a}"),
+            (true, Some(a)) => a.to_string(),
+            _ => parent_ns.to_string(),
+        };
+        return process(&program.items, &ns, base_dir, false, loaded, out);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    load_use_file(path, alias, parent_ns, base_dir, loaded, out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_use_file(
     path: &str,
     alias: Option<&str>,
     parent_ns: &str,

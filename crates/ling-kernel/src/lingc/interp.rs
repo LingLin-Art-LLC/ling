@@ -35,6 +35,39 @@ fn func_payload(v: u64) -> Option<u64> {
     }
 }
 
+/// The collector's view of running interpreters: every active call's locals
+/// (MIR call arguments are always locals or constants, so between statements
+/// nothing live sits anywhere else) and the boxed string constants. With these
+/// as roots a program collects at `present()` like a compiled app does,
+/// instead of holding everything it ever allocated until it ends.
+/// Both are tagged with the app that owns the interpreter (`lingapp::res_owner`)
+/// and the constants with their interpreter: parked programs and isolates come
+/// and go in any order, so neither list is a stack.
+static mut FRAMES: Vec<(*const u64, usize, u32)> = Vec::new();
+static mut CONSTS: Vec<(u64, u64, u32)> = Vec::new();
+static mut INTERP_SEQ: u64 = 0;
+
+/// App `owner` is gone (its stacks too): nothing of its interpreters is live.
+pub fn forget_owner(owner: u32) {
+    unsafe {
+        (*(&raw mut FRAMES)).retain(|f| f.2 != owner);
+        (*(&raw mut CONSTS)).retain(|c| c.2 != owner);
+    }
+}
+
+fn roots(mark: &mut dyn FnMut(u64)) {
+    unsafe {
+        for &(p, n, _) in (*(&raw const FRAMES)).iter() {
+            for i in 0..n {
+                mark(*p.add(i));
+            }
+        }
+        for &(v, _, _) in (*(&raw const CONSTS)).iter() {
+            mark(v);
+        }
+    }
+}
+
 /// Ling call depth before the interpreter gives up (each level is a few
 /// hundred bytes of kernel stack; tasks have 2 MiB).
 const MAX_DEPTH: usize = 400;
@@ -49,6 +82,16 @@ pub struct Interp<'p> {
     depth: usize,
     /// Set by a runtime error; execution unwinds and `run` reports it.
     pub error: Option<String>,
+    /// Tags this interpreter's string constants in `CONSTS`.
+    id: u64,
+    /// The app it runs for (`lingapp::res_owner`).
+    owner: u32,
+}
+
+impl Drop for Interp<'_> {
+    fn drop(&mut self) {
+        unsafe { (*(&raw mut CONSTS)).retain(|c| c.1 != self.id) };
+    }
 }
 
 impl<'p> Interp<'p> {
@@ -57,7 +100,13 @@ impl<'p> Interp<'p> {
         for (i, f) in prog.functions.iter().enumerate() {
             by_name.insert(f.name.as_str(), i);
         }
-        Interp { prog, by_name, strs: BTreeMap::new(), names: Vec::new(), depth: 0, error: None }
+        lingrt::add_roots(roots);
+        let id = unsafe {
+            INTERP_SEQ += 1;
+            INTERP_SEQ
+        };
+        let owner = crate::lingapp::res_owner();
+        Interp { prog, by_name, strs: BTreeMap::new(), names: Vec::new(), depth: 0, error: None, id, owner }
     }
 
     /// Run `__main__` (the program body + global initialisers). Returns its value.
@@ -82,6 +131,7 @@ impl<'p> Interp<'p> {
         }
         let v = mk_str(s);
         self.strs.insert(s, v);
+        unsafe { (*(&raw mut CONSTS)).push((v, self.id, self.owner)) };
         v
     }
 
@@ -127,6 +177,8 @@ impl<'p> Interp<'p> {
         for i in 0..f.arg_count {
             locals[i + 1] = args.get(i).copied().unwrap_or(UNIT);
         }
+        // (locals never grows, so its buffer stays where the collector looks)
+        unsafe { (*(&raw mut FRAMES)).push((locals.as_ptr(), locals.len(), self.owner)) };
         let mut bb = 0usize;
         'blocks: loop {
             let Some(block) = f.basic_blocks.get(bb) else { break };
@@ -170,6 +222,13 @@ impl<'p> Interp<'p> {
             }
         }
         self.depth -= 1;
+        // (by address: isolates on other coroutines interleave their frames)
+        unsafe {
+            let frames = &mut *(&raw mut FRAMES);
+            if let Some(i) = frames.iter().rposition(|&(p, _, _)| p == locals.as_ptr()) {
+                frames.remove(i);
+            }
+        }
         locals[0]
     }
 

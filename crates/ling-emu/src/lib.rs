@@ -9,9 +9,13 @@
 //!   DMA/HDMA, SPC700 running the real boot ROM, cycle-accurate S-DSP.
 //! * **N64** — MIPS R4300i, HLE boot, RSP LLE (scalar + vector), VI, PI/SI,
 //!   EEPROM, CIC-6105 challenge. RDP rasterizer in progress.
+//! * **Dreamcast** — SH-4 interpreter, PowerVR2 software renderer, AICA; ELF
+//!   and .gdi/.cue/.cdi/.chd images, no BIOS dump needed. Bring-up.
 //! * GameCube is declared in [`System`] but unimplemented.
 
 pub mod audio;
+pub mod scale;
+pub mod dc;
 pub mod n64;
 pub mod snes;
 
@@ -21,6 +25,7 @@ use std::sync::Mutex;
 pub enum System {
     N64,
     Snes,
+    Dreamcast,
     GameCube,
 }
 
@@ -80,7 +85,11 @@ pub fn is_loaded() -> bool {
 
 fn flush(slot: &mut Slot) {
     if let (Some(path), Some(data)) = (slot.save_path.clone(), slot.core.take_save()) {
-        let _ = std::fs::write(path, data);
+        // write beside the save, then swap: a crash never truncates it
+        let tmp = format!("{path}.tmp");
+        if let Err(e) = std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, &path)) {
+            eprintln!("could not write {path}: {e}");
+        }
     }
 }
 
@@ -133,15 +142,19 @@ pub fn load(bytes: &[u8]) -> Result<System, String> {
 }
 
 pub fn load_file(path: &str) -> Result<System, String> {
+    let save = Some(format!("{path}.sav"));
+    // disc images are streamed, so they never go through the byte loader
+    if dc::is_disc_path(path) {
+        unload();
+        return start(Box::new(dc::Dreamcast::boot_disc(path)?), save);
+    }
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    load_with_save(&bytes, Some(format!("{path}.sav")))
+    load_with_save(&bytes, save)
 }
 
 fn load_with_save(bytes: &[u8], save_path: Option<String>) -> Result<System, String> {
     unload();
-    // the status line's underrun count describes this game session only
-    audio::UNDERRUNS.store(0, std::sync::atomic::Ordering::Relaxed);
-    let (core, sys): (Box<dyn Core>, System) = if bytes.len() >= 4
+    let core: Box<dyn Core> = if bytes.len() >= 4
         && [
             [0x80, 0x37, 0x12, 0x40],
             [0x37, 0x80, 0x40, 0x12],
@@ -149,15 +162,42 @@ fn load_with_save(bytes: &[u8], save_path: Option<String>) -> Result<System, Str
         ]
         .contains(&[bytes[0], bytes[1], bytes[2], bytes[3]])
     {
-        (Box::new(n64::N64::boot(bytes)?), System::N64)
+        Box::new(n64::N64::boot(bytes)?)
+    } else if dc::is_elf(bytes) {
+        Box::new(dc::Dreamcast::boot_elf(bytes)?)
     } else if snes::looks_like_snes(bytes) {
-        (Box::new(snes::Snes::boot(bytes)?), System::Snes)
+        Box::new(snes::Snes::boot(bytes)?)
     } else {
         return Err(
-            "unrecognized ROM (N64 .z64/.v64/.n64 and SNES .sfc/.smc supported; GameCube not yet implemented)"
+            "unrecognized ROM (N64 .z64/.v64/.n64 and SNES .sfc/.smc, Dreamcast .gdi/.cue/.cdi/.chd/.elf supported; GameCube not yet implemented)"
                 .into(),
         );
     };
+    start(core, save_path)
+}
+
+/// Windows moves programs without the focus to its slow, power-saving cores,
+/// where emulation cannot keep up; ask it not to.
+fn fast_cores() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn SetProcessInformation(process: isize, class: i32, info: *const [u32; 3], size: u32) -> i32;
+        }
+        // ProcessPowerThrottling: version 1, control EXECUTION_SPEED, state off
+        let info = [1u32, 1, 0];
+        // SAFETY: plain Win32 call with a correctly sized, live buffer
+        unsafe { SetProcessInformation(GetCurrentProcess(), 4, &info, 12) };
+    }
+}
+
+fn start(core: Box<dyn Core>, save_path: Option<String>) -> Result<System, String> {
+    // the status line's underrun count describes this game session only
+    audio::UNDERRUNS.store(0, std::sync::atomic::Ordering::Relaxed);
+    fast_cores();
+    let sys = core.system();
     let mut slot = Slot { core, save_path, frames: 0, rate: (std::time::Instant::now(), 0, 0.0) };
     if let Some(p) = &slot.save_path {
         if let Ok(data) = std::fs::read(p) {

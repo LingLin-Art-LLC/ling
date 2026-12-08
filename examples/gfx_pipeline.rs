@@ -219,6 +219,33 @@ fn main() {
             std::mem::take(q).flush(b, Some(z), false, w, h, false)
         });
 
+        // the game's world lighting (nuez.ling): ambient + sun, moon and sky glow as
+        // radius-0 lights (= 1e6, effectively directional), alone and with two torches
+        let far = |v: &mut Vec<[f32; 8]>| {
+            v.push([4000.0, -5000.0, 3200.0, 1.0, 0.94, 0.86, 0.55, 1.0e6]);
+            v.push([-4000.0, 5000.0, 3200.0, 0.74, 0.60, 1.0, 0.05, 1.0e6]);
+            v.push([0.0, -9000.0, 0.0, 0.80, 0.50, 1.0, 0.12, 1.0e6]);
+        };
+        let mut lw = Vec::new();
+        far(&mut lw);
+        let sh_world = Arc::new(TexShade { amb: 0.38, lights: lw.clone(), fog_start: 10.0, fog_end: 40.0, fog_color: 0x203040, lit: true, ripples: vec![] });
+        lw.push([3.0, 0.0, 3.0, 1.0, 0.6, 0.3, 1.2, 6.0]);
+        lw.push([9.0, 0.0, 5.0, 0.5, 0.7, 1.0, 1.0, 6.0]);
+        let sh_mix = Arc::new(TexShade { amb: 0.38, lights: lw, fog_start: 10.0, fog_end: 40.0, fog_color: 0x203040, lit: true, ripples: vec![] });
+        for (nm, sh) in [("flush tex + world lights (sun/moon/sky) + fog", &sh_world), ("flush tex + world lights + 2 torches + fog", &sh_mix)] {
+            bench(nm, 15, || (queue_tex(w, h, 2000, 96.0, &tex, Some(sh.clone())), fresh(n), vec![f32::INFINITY; n]), |(q, b, z)| {
+                std::mem::take(q).flush(b, Some(z), false, w, h, false)
+            });
+            // LING_BENCH_DUMP=<dir>: save the frame, to pixel-diff a shading change
+            if let Ok(dir) = std::env::var("LING_BENCH_DUMP") {
+                let (mut b, mut z) = (fresh(n), vec![f32::INFINITY; n]);
+                queue_tex(w, h, 2000, 96.0, &tex, Some(sh.clone())).flush(&mut b, Some(&mut z), false, w, h, false);
+                let bytes: Vec<u8> = b.iter().flat_map(|p| p.to_le_bytes()).collect();
+                let f = format!("{dir}/{}.bin", if nm.contains("torches") { "mix" } else { "world" });
+                std::fs::write(&f, bytes).expect("dump");
+            }
+        }
+
         println!("── edges / vertices / vector shapes");
         let mut r = Rng(9);
         let segs: Vec<[f32; 4]> = (0..20_000).map(|_| {

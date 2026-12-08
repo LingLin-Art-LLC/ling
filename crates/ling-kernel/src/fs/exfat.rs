@@ -33,6 +33,10 @@ const EOC: u32 = 0xFFFF_FFFF;
 const MAX_NAME: usize = 255;
 /// Largest single disk transfer.
 const IO_CHUNK: usize = 64 * 1024;
+/// Folders whose parsed entries are kept between read-only calls (see `Volume::dcache`).
+const DCACHE_DIRS: usize = 256;
+/// `exfat-cache off` (SSH) turns the folder cache off, to compare timings.
+pub static DCACHE_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
 fn le16(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
@@ -165,6 +169,15 @@ pub struct Volume {
     streams: u32,
     fat_cache: (u64, [u8; SECTOR], bool),
     bm_cache: (u64, [u8; SECTOR], bool),
+    /// Parsed folders, keyed by (first cluster, NoFatChain, DataLength or MAX for the root).
+    /// Every path lookup reads each folder on the way from the root; on a big volume a
+    /// folder is a 128 KiB cluster, so listing `home/<u>/Projects/LingDev/<game>/assets/x`
+    /// read ~1 MB and an app walking a project tree spent seconds on the same few
+    /// folders. Filled only inside read-only calls (`dcache_on`), emptied before any
+    /// change (write, mkdir, delete, rename, streamed file): nothing else writes the
+    /// volume while it is mounted, so a cached folder is never stale.
+    dcache: Vec<(u32, bool, u64, Vec<Entry>)>,
+    dcache_on: bool,
 }
 
 impl Volume {
@@ -210,6 +223,8 @@ impl Volume {
             streams: 0,
             fat_cache: (0, [0; SECTOR], false),
             bm_cache: (0, [0; SECTOR], false),
+            dcache: Vec::new(),
+            dcache_on: false,
         };
         if !v.valid_c(root) {
             return None;
@@ -307,6 +322,7 @@ impl Volume {
     /// Before a change: VolumeDirty on (a cut-off change is then checked by
     /// the next chkdsk / fsck). Err on a read-only volume.
     fn begin(&mut self, d: &mut dyn Disk) -> Result<(), ()> {
+        self.dcache_drop();
         if self.read_only {
             return Err(());
         }
@@ -705,8 +721,35 @@ impl Volume {
     }
 
     fn read_dir(&mut self, d: &mut dyn Disk, dir: &Entry) -> Result<Vec<Entry>, ()> {
+        let key = (dir.first, dir.nofat, if dir.set.is_empty() { u64::MAX } else { dir.size });
+        if self.dcache_on {
+            if let Some(c) = self.dcache.iter().find(|c| (c.0, c.1, c.2) == key) {
+                return Ok(c.3.clone());
+            }
+        }
         let (buf, secs) = self.dir_load(d, dir)?;
-        Ok(Self::parse_dir(&buf, &secs))
+        let v = Self::parse_dir(&buf, &secs);
+        if self.dcache_on {
+            if self.dcache.len() >= DCACHE_DIRS {
+                self.dcache.remove(0);
+            }
+            self.dcache.push((key.0, key.1, key.2, v.clone()));
+        }
+        Ok(v)
+    }
+
+    /// Forget the cached folders (a change is coming).
+    fn dcache_drop(&mut self) {
+        self.dcache.clear();
+        self.dcache_on = false;
+    }
+
+    /// Run a read-only operation with the folder cache in use.
+    fn cached<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.dcache_on = DCACHE_ENABLED.load(core::sync::atomic::Ordering::Relaxed);
+        let r = f(self);
+        self.dcache_on = false;
+        r
     }
 
     fn up(&self, u: u16) -> u16 {
@@ -741,6 +784,10 @@ impl Volume {
 
     /// The entry a `/`-separated path names (the root for "").
     pub fn lookup(&mut self, d: &mut dyn Disk, path: &str) -> Result<Option<Entry>, ()> {
+        self.cached(|v| v.lookup_in(d, path))
+    }
+
+    fn lookup_in(&mut self, d: &mut dyn Disk, path: &str) -> Result<Option<Entry>, ()> {
         let mut cur = self.root_entry();
         for comp in path.split('/').filter(|c| !c.is_empty() && *c != ".") {
             if !cur.is_dir {
@@ -914,7 +961,7 @@ impl Volume {
     /// The folder `parent` names and the last component of `path`.
     fn parent_of(&mut self, d: &mut dyn Disk, path: &str) -> Result<(Entry, String), ()> {
         let (parent, name) = split_path(path);
-        let pe = self.lookup(d, parent)?.ok_or(())?;
+        let pe = self.lookup_in(d, parent)?.ok_or(())?;
         if !pe.is_dir || !name_ok(name) {
             return Err(());
         }
@@ -948,11 +995,13 @@ impl Volume {
 
     /// `(name, is_dir, size)` of a folder's entries.
     pub fn list(&mut self, d: &mut dyn Disk, path: &str) -> Result<Vec<(String, bool, usize)>, ()> {
-        let e = self.lookup(d, path)?.ok_or(())?;
-        if !e.is_dir {
-            return Err(());
-        }
-        Ok(self.read_dir(d, &e)?.into_iter().map(|e| (e.name, e.is_dir, e.size as usize)).collect())
+        self.cached(|v| {
+            let e = v.lookup_in(d, path)?.ok_or(())?;
+            if !e.is_dir {
+                return Err(());
+            }
+            Ok(v.read_dir(d, &e)?.into_iter().map(|e| (e.name, e.is_dir, e.size as usize)).collect())
+        })
     }
 
     pub fn read_file(&mut self, d: &mut dyn Disk, path: &str) -> Result<Vec<u8>, ()> {
@@ -1072,7 +1121,8 @@ impl Volume {
 
     /// Delete a file or an empty folder.
     pub fn delete(&mut self, d: &mut dyn Disk, path: &str) -> Result<(), ()> {
-        let e = self.lookup(d, path)?.ok_or(())?;
+        self.dcache_drop();
+        let e = self.lookup_in(d, path)?.ok_or(())?;
         if e.set.is_empty() {
             return Err(()); // the root
         }
@@ -1091,7 +1141,8 @@ impl Volume {
 
     /// Rename or move within the volume (the data stays where it is).
     pub fn rename(&mut self, d: &mut dyn Disk, from: &str, to: &str) -> Result<(), ()> {
-        let e = self.lookup(d, from)?.ok_or(())?;
+        self.dcache_drop();
+        let e = self.lookup_in(d, from)?.ok_or(())?;
         if e.set.is_empty() {
             return Err(());
         }
@@ -1168,19 +1219,33 @@ impl Volume {
     /// Append bytes. Err when the disk is full.
     pub fn stream_write(&mut self, d: &mut dyn Disk, f: &mut StreamFile, mut data: &[u8]) -> Result<(), ()> {
         f.size += data.len() as u64;
+        let cb = self.cb();
         while !data.is_empty() {
-            let take = (f.chunk - f.buf.len()).min(data.len());
+            // a flush never crosses the end of the cluster it is in (the next one is allocated
+            // only at a cluster boundary)
+            let limit = (f.chunk as u64).min(cb - f.flushed % cb) as usize;
+            let take = limit.saturating_sub(f.buf.len()).min(data.len());
             f.buf.extend_from_slice(&data[..take]);
             data = &data[take..];
-            if f.buf.len() == f.chunk {
+            if f.buf.len() >= limit {
                 self.stream_flush(d, f)?;
             }
+        }
+        // What this call brought goes out now (whole sectors; a partial one waits), so a call
+        // costs what it carries: the Files copy job paces itself by time, a slice a frame, and a
+        // 64 KiB burst every so many calls held a frame on a slow disk.
+        let whole = f.buf.len() / SECTOR * SECTOR;
+        if whole >= 4096 {
+            let tail = f.buf.split_off(whole);
+            self.stream_flush(d, f)?;
+            f.buf.extend_from_slice(&tail);
         }
         Ok(())
     }
 
     /// Write the last piece and create (or replace) `path`'s entry.
     pub fn stream_finish(&mut self, d: &mut dyn Disk, mut f: StreamFile, path: &str) -> Result<(), ()> {
+        self.dcache_drop();
         let r = (|| {
             self.stream_start(d, &mut f)?;
             self.stream_flush(d, &mut f)?;
@@ -1244,5 +1309,34 @@ impl Volume {
             off += bytes;
         }
         Ok(RangeFile::from_runs(e.size, e.valid.min(e.size), out))
+    }
+}
+
+// ── Properties (fsx.rs): what a file's directory entry set records ──────────
+
+/// An exFAT timestamp (as written: local time, `stamp` above) as seconds since 1970; 0 = unset.
+fn unstamp(t: u32) -> u64 {
+    let (y, m, d) = (1980 + (t >> 25) as i64, (t >> 21) & 15, (t >> 16) & 31);
+    if t == 0 || !(1..=12).contains(&m) || d == 0 {
+        return 0;
+    }
+    let secs = ((t >> 11) & 31) as u64 * 3600 + ((t >> 5) & 63) as u64 * 60 + (t & 31) as u64 * 2;
+    (crate::fs::fat::days_from_civil(y, m, d).max(0) as u64) * 86400 + secs
+}
+
+impl Volume {
+    /// Attribute bits and the create / modify / access times of `path` (None for the root).
+    pub fn entry_meta(&mut self, d: &mut dyn Disk, path: &str) -> Result<Option<crate::fs::fat::EntryMeta>, ()> {
+        let Some(e) = self.lookup(d, path)? else { return Ok(None) };
+        if e.set.is_empty() {
+            return Ok(None);
+        }
+        let s = self.read_set(d, &e.set[..1])?;
+        Ok(Some(crate::fs::fat::EntryMeta { attr: (le16(&s, 4) & 0xFF) as u8, created: unstamp(le32(&s, 8)), modified: unstamp(le32(&s, 12)), accessed: unstamp(le32(&s, 16)) }))
+    }
+
+    /// Bytes per allocation unit (cluster).
+    pub fn unit_bytes(&self) -> u64 {
+        self.cb()
     }
 }
