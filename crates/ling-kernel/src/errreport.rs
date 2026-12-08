@@ -88,7 +88,14 @@ fn base64url(d: &[u8]) -> String {
     o
 }
 
+// The Specs report (hwinfo) is x86 only.
+#[cfg(not(target_arch = "x86_64"))]
+fn machine() -> String {
+    String::from("Raspberry Pi")
+}
+
 /// CPU and board, from the Specs report.
+#[cfg(target_arch = "x86_64")]
 fn machine() -> String {
     let rep = crate::drivers::hwinfo::report();
     let get = |node: &str, key: &str| {
