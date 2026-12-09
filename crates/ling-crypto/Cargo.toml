@@ -55,6 +55,7 @@ hkdf    = { version = "0.12", default-features = false }
 # deterministic/seed APIs (`from_seed`, `encapsulate_deterministic`) fed by `rng`.
 ml-kem  = { version = "0.3", default-features = false, features = ["alloc", "zeroize"] } # FIPS 203 ML-KEM (zeroize: decapsulation keys wipe on drop)
 ml-dsa  = { version = "0.1", default-features = false, features = ["alloc", "zeroize"] } # FIPS 204 ML-DSA (zeroize: signing keys wipe on drop)
+slh-dsa = { version = "0.0", default-features = false }                                   # FIPS 205 SLH-DSA (stateless hash-based: release-manifest co-signatures)
 
 # Floating-point transcendentals for geo.rs, portable across std and no_std.
 libm    = { version = "0.2", default-features = false }

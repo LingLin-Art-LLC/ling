@@ -951,6 +951,25 @@ impl Interpreter {
                 let h = self.threads_state.self_handle.get_or_insert_with(new_handle).clone();
                 Ok(Value::Str(h))
             },
+            // thread_priority(level): the CALLING thread's scheduling priority, one of "idle",
+            // "low", "normal", "high". For background number crunching (miners, verifiers) so it
+            // can never starve the UI thread. → true if the OS took it, false where unsupported.
+            "thread_priority" => {
+                let lv = match args.first() {
+                    Some(Value::Str(s)) => match s.as_str() {
+                        "idle" => 0,
+                        "low" => 1,
+                        "normal" => 2,
+                        "high" => 3,
+                        _ => -1,
+                    },
+                    _ => -1,
+                };
+                if lv < 0 {
+                    return Err(rt("thread_priority: level must be \"idle\", \"low\", \"normal\" or \"high\""));
+                }
+                Ok(Value::Bool(set_current_thread_priority(lv)))
+            },
             "thread_cpus" => Ok(Value::Number(
                 std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64,
             )),
@@ -1129,6 +1148,61 @@ impl Interpreter {
             sig.wait(wait);
         }
     }
+}
+
+/// Set the calling OS thread's priority: 0 idle, 1 low, 2 normal, 3 high (`thread_priority`).
+/// Returns whether the OS accepted it.
+#[cfg(windows)]
+fn set_current_thread_priority(level: i32) -> bool {
+    extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(h: isize, p: i32) -> i32;
+    }
+    // THREAD_PRIORITY_IDLE, _BELOW_NORMAL, _NORMAL, _ABOVE_NORMAL
+    let p = match level {
+        0 => -15,
+        1 => -1,
+        2 => 0,
+        _ => 1,
+    };
+    unsafe { SetThreadPriority(GetCurrentThread(), p) != 0 }
+}
+
+/// Linux: a thread is its own task, so setpriority(PRIO_PROCESS, 0, nice) changes only the
+/// calling thread. Raising priority above normal needs privileges and may be refused.
+#[cfg(target_os = "linux")]
+fn set_current_thread_priority(level: i32) -> bool {
+    extern "C" {
+        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+    }
+    let nice = match level {
+        0 => 19,
+        1 => 10,
+        2 => 0,
+        _ => -5,
+    };
+    unsafe { setpriority(0, 0, nice) == 0 }
+}
+
+/// macOS / iOS: per-thread quality-of-service classes.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn set_current_thread_priority(level: i32) -> bool {
+    extern "C" {
+        fn pthread_set_qos_class_self_np(qos: u32, relpri: i32) -> i32;
+    }
+    // QOS_CLASS_BACKGROUND, _UTILITY, _DEFAULT, _USER_INITIATED
+    let qos = match level {
+        0 => 0x09,
+        1 => 0x11,
+        2 => 0x15,
+        _ => 0x19,
+    };
+    unsafe { pthread_set_qos_class_self_np(qos, 0) == 0 }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "ios")))]
+fn set_current_thread_priority(_level: i32) -> bool {
+    false
 }
 
 /// Body of an isolate's OS thread.

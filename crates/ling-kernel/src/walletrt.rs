@@ -1452,6 +1452,11 @@ pub fn dispatch(name: &[u8], args: &[u64]) -> Option<u64> {
         b"lw_mnemonic_to" => lw_mnemonic_to(args),
         b"lw_pow_hash" | b"lw_pow_trace" => lw_pow(name, args),
         b"lw_meets_difficulty" => lw_meets_difficulty(args),
+        b"lw_pow_search" => lw_pow_search(args),
+        // no GPU miner on LingOS: none to list, and opening one says why
+        b"lw_gpu_list" => Ok(list_from(Vec::new())),
+        b"lw_gpu_close" => Ok(boolean(true)),
+        b"lw_gpu_open" | b"lw_gpu_search" => Err(Fail::Bad("LingOS has no GPU miner".into())),
         b"lw_qr" => lw_qr(args),
         _ => return None,
     };
@@ -1743,8 +1748,8 @@ fn pow_hash_elsewhere(ht: &mut HyperTorus, header: &[u8]) -> [u8; 32] {
     ht.hash(header)
 }
 
-fn lw_pow(name: &[u8], args: &[u64]) -> R {
-    let header = plain(hex_arg(args, 0))?;
+/// This isolate's HyperTorus hasher, allocated on first use.
+fn pow_scratch() -> Result<&'static mut HyperTorus, Fail> {
     let st = state();
     if st.pow.is_none() {
         // 16 MiB scratchpad: a failed heap allocation would abort the kernel.
@@ -1753,7 +1758,41 @@ fn lw_pow(name: &[u8], args: &[u64]) -> R {
         }
         st.pow = Some(Box::new(HyperTorus::new()));
     }
-    let ht = st.pow.as_mut().ok_or_else(|| Fail::Plain("no scratchpad".into()))?;
+    st.pow.as_deref_mut().ok_or_else(|| Fail::Plain("no scratchpad".into()))
+}
+
+/// `lw_pow_search(prefix_hex, start, count, difficulty, lanes?)` (the desktop runtime's contract):
+/// hash `prefix ‖ u64_le(n)` for `n = start…` until one meets `difficulty` or `count` were tried
+/// → `[nonce or -1, hashes, hash hex or ""]`. One lane here: each hash runs on a worker core
+/// through pow_hash_elsewhere, so `lanes` is accepted and ignored.
+fn lw_pow_search(args: &[u64]) -> R {
+    let mut input = plain(hex_arg(args, 0))?;
+    let start = plain(uint_arg(args, 1, MAX_SAFE - 1))?;
+    let count = plain(uint_arg(args, 2, 1 << 16))?.max(1);
+    if start + count >= MAX_SAFE {
+        return Err(Fail::Plain("nonce range must stay below 2^53".into()));
+    }
+    let d = plain(u256_arg(args, 3))?;
+    if d.0[2] != 0 || d.0[3] != 0 {
+        return Err(Fail::Plain("difficulty must be an unsigned 128-bit decimal".into()));
+    }
+    let d = (d.0[1] as u128) << 64 | d.0[0] as u128;
+    let ht = pow_scratch()?;
+    let base = input.len();
+    for k in 0..count {
+        input.truncate(base);
+        input.extend_from_slice(&(start + k).to_le_bytes());
+        let h = pow_hash_elsewhere(ht, &input);
+        if hypertorus::meets_difficulty(&h, d) {
+            return Ok(list_from(vec![num((start + k) as f64), num((k + 1) as f64), s(&to_hex(&h))]));
+        }
+    }
+    Ok(list_from(vec![num(-1.0), num(count as f64), s("")]))
+}
+
+fn lw_pow(name: &[u8], args: &[u64]) -> R {
+    let header = plain(hex_arg(args, 0))?;
+    let ht = pow_scratch()?;
     if name == b"lw_pow_hash" {
         return Ok(s(&to_hex(&pow_hash_elsewhere(ht, &header))));
     }

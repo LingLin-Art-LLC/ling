@@ -255,6 +255,9 @@ mod threads;
 mod bytes;
 #[cfg(all(not(target_arch = "wasm32"), feature = "privacy"))]
 mod lwcrypto;
+// HyperTorus mining on the GPU (lw_gpu_* builtins in lwcrypto.rs)
+#[cfg(all(not(target_arch = "wasm32"), feature = "privacy", feature = "gpu"))]
+mod lwgpu;
 #[cfg(all(not(target_arch = "wasm32"), feature = "privacy"))]
 mod p2p;
 #[cfg(all(not(target_arch = "wasm32"), feature = "web"))]
@@ -15882,6 +15885,31 @@ impl Interpreter {
                 .unwrap_or(false);
                 return Ok(Value::Bool(ok));
             },
+            // p256_verify(pubkey_hex, message_hex, signature_hex) → bool
+            // ECDSA over P-256 with SHA-256: WebAuthn's ES256 (COSE alg -7),
+            // which nearly every security key and passkey signs with. The
+            // message is raw bytes as hex, since what an authenticator signs
+            // (authenticator data ‖ client data hash) is binary. The key is
+            // SEC1 (04‖x‖y, or compressed); the signature is DER, as WebAuthn
+            // sends it, or 64 raw bytes r‖s.
+            #[cfg(all(not(target_arch = "wasm32"), feature = "crypto"))]
+            "p256_verify" => {
+                use p256::ecdsa::signature::Verifier;
+                let pk = hex_decode(&self.arg_str(&args, 0, ""));
+                let msg = hex_decode(&self.arg_str(&args, 1, ""));
+                let sig = hex_decode(&self.arg_str(&args, 2, ""));
+                let ok = (|| {
+                    let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(&pk).ok()?;
+                    let sig = if sig.len() == 64 {
+                        p256::ecdsa::Signature::from_slice(&sig).ok()?
+                    } else {
+                        p256::ecdsa::Signature::from_der(&sig).ok()?
+                    };
+                    Some(key.verify(&msg, &sig).is_ok())
+                })()
+                .unwrap_or(false);
+                return Ok(Value::Bool(ok));
+            },
             // ML-DSA-65 (FIPS 204, post-quantum) signing keypair → integer
             // handle. Meant to be composed with ed25519_* by application code
             // into a hybrid signature (verify passes only if both check out),
@@ -16028,6 +16056,42 @@ impl Interpreter {
                 let msg = self.arg_str(&args, 1, "");
                 let sig = hex_decode(&self.arg_str(&args, 2, ""));
                 return Ok(Value::Bool(ling_crypto::MlDsa87Keypair::verify(&pk, msg.as_bytes(), &sig).is_ok()));
+            },
+            // SLH-DSA-SHAKE-256s (FIPS 205): stateless HASH-BASED signatures, NIST category 5. Pair with
+            // ML-DSA-87 (verify both) where a signature must survive a break of lattice cryptography too —
+            // release manifests, trust roots. Signatures are 29 792 bytes and signing takes seconds.
+            // The key is re-derived from its 32-byte seed on every call (no handle to leak or forget).
+            //   slh_public(seed hex)                                   -> verifying key hex (64 bytes)
+            //   slh_sign(seed hex, message hex, context)               -> ok(signature hex) / bad(reason)
+            //   slh_verify(pubkey hex, message hex, context, sig hex)  -> bool
+            // `context` (<= 255 bytes) binds a signature to one purpose, as in FIPS 205.
+            #[cfg(all(not(target_arch = "wasm32"), feature = "crypto"))]
+            "slh_public" | "slh_sign" => {
+                let seed_hex = self.arg_str(&args, 0, "");
+                let seed_v = hex_decode(&seed_hex);
+                if seed_v.len() != 32 || seed_hex.trim().len() != 64 {
+                    return Ok(Value::Err(Box::new(Value::Str("seed must be exactly 32 bytes of hex".into()))));
+                }
+                let mut seed = ling_crypto::zeroize::Zeroizing::new([0u8; 32]);
+                seed.copy_from_slice(&seed_v);
+                let kp = ling_crypto::SlhDsa256sKeypair::from_seed(*seed);
+                if name == "slh_public" {
+                    return Ok(Value::Str(hex_encode(&kp.public_key())));
+                }
+                let msg = hex_decode(&self.arg_str(&args, 1, ""));
+                let ctx = self.arg_str(&args, 2, "");
+                return Ok(match kp.sign(&msg, ctx.as_bytes()) {
+                    Ok(sig) => Value::Ok(Box::new(Value::Str(hex_encode(&sig)))),
+                    Err(e) => Value::Err(Box::new(Value::Str(e.into()))),
+                });
+            },
+            #[cfg(all(not(target_arch = "wasm32"), feature = "crypto"))]
+            "slh_verify" => {
+                let pk = hex_decode(&self.arg_str(&args, 0, ""));
+                let msg = hex_decode(&self.arg_str(&args, 1, ""));
+                let ctx = self.arg_str(&args, 2, "");
+                let sig = hex_decode(&self.arg_str(&args, 3, ""));
+                return Ok(Value::Bool(ling_crypto::SlhDsa256sKeypair::verify(&pk, &msg, ctx.as_bytes(), &sig).is_ok()));
             },
             // Argon2id password hashing — password_hash(pw) → PHC string,
             // password_verify(pw, phc_string) → bool.
@@ -20874,10 +20938,13 @@ impl Interpreter {
             "text_poll" => {
                 const TEXT_BUFFER_MAX: usize = 16384;
                 for ev in crate::gfx::wasm_text_drain() {
-                    if ev == "\u{8}" {
+                    // an input method replaces what it composed: Backspaces and the new text in one go
+                    let text = ev.trim_start_matches('\u{8}');
+                    for _ in 0..ev.len() - text.len() {
                         self.text_buffer.pop();
-                    } else if self.text_buffer.chars().count() < TEXT_BUFFER_MAX {
-                        self.text_buffer.push_str(&ev);
+                    }
+                    if self.text_buffer.chars().count() < TEXT_BUFFER_MAX {
+                        self.text_buffer.push_str(text);
                     }
                 }
                 return Ok(Value::Str(self.text_buffer.clone()));

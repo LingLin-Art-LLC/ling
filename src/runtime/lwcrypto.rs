@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 
-use ling_crypto::hypertorus::{self, HyperTorus, TracePoint};
+use ling_crypto::hypertorus::{self, HyperTorus, Miner, TracePoint};
 use ling_crypto::lw::identity::{IdentityKey, IdentityPublic, IdentitySignature};
 use ling_crypto::lw::kem1024::{self, KemCiphertext, KemPublic, KemSecret};
 use ling_crypto::lw::lrs::{self, KeyImage, OneTimeSecret, PublicKey, RingSignature, SpendSecret};
@@ -51,6 +51,11 @@ pub(crate) struct LwState {
     keys: HashMap<String, LwKey>,
     /// HyperTorus hasher with its 16 MiB scratchpad, allocated on first use.
     pow: Option<Box<HyperTorus>>,
+    /// Native nonce searcher for `lw_pow_search` (16 MiB per lane), allocated on first use.
+    miner: Option<Box<Miner>>,
+    /// The GPU this isolate mines on (`lw_gpu_open`).
+    #[cfg(feature = "gpu")]
+    gpu: Option<Box<super::lwgpu::GpuMiner>>,
 }
 
 impl LwState {
@@ -121,6 +126,8 @@ impl Interpreter {
             "lw_mnemonic_to" => lw_mnemonic_to(args),
             "lw_pow_hash" | "lw_pow_trace" => self.lw_pow(name, args),
             "lw_meets_difficulty" => lw_meets_difficulty(args),
+            "lw_pow_search" => self.lw_pow_search(args),
+            "lw_gpu_list" | "lw_gpu_open" | "lw_gpu_search" | "lw_gpu_close" => self.lw_gpu(name, args),
             "lw_qr" => lw_qr(args),
             _ => return None,
         };
@@ -226,6 +233,89 @@ impl Interpreter {
                 }
             },
             _ => Err(Fail::Plain("unknown builtin".into())),
+        }
+    }
+
+    /// `lw_pow_search(prefix_hex, start, count, difficulty, lanes?)`: hash
+    /// `prefix ‖ u64_le(n)` for `n = start…` natively, `lanes` (1–4, default 1) interleaved,
+    /// until one meets `difficulty` or `count` were tried. Nonces must stay below 2^53.
+    fn lw_pow_search(&mut self, args: &[Value]) -> R {
+        let prefix = plain(hex_arg(args, 0))?;
+        let start = plain(uint_arg(args, 1, MAX_SAFE - 1))?;
+        let count = plain(uint_arg(args, 2, MAX_SEARCH))?;
+        let d = difficulty_arg(args, 3)?;
+        let lanes = match args.get(4) {
+            Some(Value::Number(_)) => plain(uint_arg(args, 4, Miner::MAX_LANES as u64))?.max(1) as usize,
+            _ => 1,
+        };
+        if start.saturating_add(count + Miner::MAX_LANES as u64) >= MAX_SAFE {
+            return Err(Fail::Plain("nonce range must stay below 2^53".into()));
+        }
+        if self.lw_state.miner.as_ref().is_none_or(|m| m.lanes() != lanes) {
+            self.lw_state.miner = None; // free the old scratchpads before allocating new ones
+            self.lw_state.miner = Some(Box::new(Miner::new(lanes)));
+        }
+        let m = self.lw_state.miner.as_mut().ok_or_else(|| Fail::Plain("no miner".into()))?;
+        let (hit, n) = m.search(&prefix, start, count, d);
+        Ok(search_val(hit, n))
+    }
+
+    /// GPU mining (lwgpu.rs). `lw_gpu_list()` → `[[name, backend, vram_bytes], …]` (vram 0 when
+    /// the backend doesn't report it); `lw_gpu_open(index, lanes)` → `ok(lanes)` / `bad(why)`,
+    /// after a self-test against the CPU hash; `lw_gpu_search(prefix_hex, start, difficulty)`
+    /// → `ok([nonce or -1, hashes, hash hex])` for one batch of `lanes` nonces;
+    /// `lw_gpu_close()` frees the GPU memory. Builds without the `gpu` feature list no GPUs.
+    fn lw_gpu(&mut self, name: &str, args: &[Value]) -> R {
+        #[cfg(feature = "gpu")]
+        {
+            use super::lwgpu;
+            match name {
+                "lw_gpu_list" => Ok(list_val(
+                    lwgpu::list()
+                        .into_iter()
+                        .map(|g| list_val(vec![Value::Str(g.name), Value::Str(g.backend), Value::Number(g.vram as f64)]))
+                        .collect(),
+                )),
+                "lw_gpu_open" => {
+                    let index = plain(uint_arg(args, 0, 64))? as usize;
+                    let lanes = plain(uint_arg(args, 1, 1 << 16))? as u32;
+                    self.lw_state.gpu = None;
+                    match lwgpu::GpuMiner::open(index, lanes, 1) {
+                        Ok(g) => {
+                            let n = g.lanes();
+                            self.lw_state.gpu = Some(Box::new(g));
+                            Ok(ok_val(Value::Number(n as f64)))
+                        },
+                        Err(e) => Err(Fail::Bad(e)),
+                    }
+                },
+                "lw_gpu_search" => {
+                    let prefix = plain(hex_arg(args, 0))?;
+                    let start = plain(uint_arg(args, 1, MAX_SAFE - 1))?;
+                    let d = difficulty_arg(args, 2)?;
+                    let g = self.lw_state.gpu.as_ref().ok_or_else(|| Fail::Bad("no GPU is open".into()))?;
+                    if start.saturating_add(g.lanes() as u64) >= MAX_SAFE {
+                        return Err(Fail::Plain("nonce range must stay below 2^53".into()));
+                    }
+                    match g.search(&prefix, start, d) {
+                        Ok((hit, n)) => Ok(ok_val(search_val(hit, n))),
+                        Err(e) => Err(Fail::Bad(e)),
+                    }
+                },
+                _ => {
+                    self.lw_state.gpu = None;
+                    Ok(Value::Bool(true))
+                },
+            }
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = args;
+            match name {
+                "lw_gpu_list" => Ok(list_val(Vec::new())),
+                "lw_gpu_close" => Ok(Value::Bool(true)),
+                _ => Err(Fail::Bad("this build has no GPU support".into())),
+            }
         }
     }
 
@@ -392,16 +482,33 @@ fn lw_mnemonic_to(args: &[Value]) -> R {
 
 fn lw_meets_difficulty(args: &[Value]) -> R {
     let hash = plain(hex_arg_n::<32>(args, 0))?;
-    let d = match args.get(1) {
+    let d = difficulty_arg(args, 1)?;
+    Ok(Value::Bool(hypertorus::meets_difficulty(&hash, d)))
+}
+
+/// A u128 difficulty: a decimal string, or a safe integer.
+fn difficulty_arg(args: &[Value], i: usize) -> Result<u128, Fail> {
+    let d = match args.get(i) {
         Some(Value::Str(s)) => U256::parse_decimal(s),
-        Some(Value::Number(_)) => uint_arg(args, 1, MAX_SAFE - 1).ok().map(|n| U256([n, 0, 0, 0])),
+        Some(Value::Number(_)) => uint_arg(args, i, MAX_SAFE - 1).ok().map(|n| U256([n, 0, 0, 0])),
         _ => None,
     }
     .filter(|d| d.0[2] == 0 && d.0[3] == 0)
     .ok_or_else(|| Fail::Plain("difficulty must be an unsigned 128-bit decimal".into()))?;
-    let d = (d.0[1] as u128) << 64 | d.0[0] as u128;
-    Ok(Value::Bool(hypertorus::meets_difficulty(&hash, d)))
+    Ok((d.0[1] as u128) << 64 | d.0[0] as u128)
 }
+
+/// `[nonce or -1, hashes, pow hash hex or ""]`, the answer of both searches.
+fn search_val(hit: Option<(u64, [u8; 32])>, hashes: u64) -> Value {
+    let (nonce, h) = match hit {
+        Some((n, h)) => (n as f64, to_hex(&h)),
+        None => (-1.0, String::new()),
+    };
+    list_val(vec![Value::Number(nonce), Value::Number(hashes as f64), Value::Str(h)])
+}
+
+/// Most hashes one `lw_pow_search` call may be asked for (it blocks its isolate meanwhile).
+const MAX_SEARCH: u64 = 1 << 16;
 
 fn lw_qr(args: &[Value]) -> R {
     let text = plain(str_arg(args, 0))?;

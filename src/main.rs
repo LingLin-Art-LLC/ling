@@ -2,6 +2,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod build_mobile;
+
 /// True for any recognized Ling source-file extension — `.ling` plus the
 /// localized single-glyph aliases lingfu scaffolds (`灵符.toml`'s entry is
 /// `启.灵`, not `启.ling`). Keep in sync with `ling-fu/src/normalize.rs`'s
@@ -134,7 +136,7 @@ fn real_main() {
             println!("  ling visualize <file.ling>          emit SVG AST to stdout");
             println!("  ling build <file.ling|dir> [opts]   compile to distributable");
             println!("    --out <dir>                       output folder (default: dist)");
-            println!("    --platform <targets>              web win lin mac all (comma-sep)");
+            println!("    --platform <targets>              web win lin mac android ios all (comma-sep; android needs the Android SDK + NDK, ios a Mac with Xcode)");
             println!("    --icon <file.svg|png|ico>         app icon (overrides manifest icon)");
             println!(
                 "    --pack                            embed [includes] resources into the exe"
@@ -563,6 +565,9 @@ struct LingProject {
     /// machine may never have downloaded, so a platform that does not use it can opt out.
     /// Keyed by `NativePlatform::dir_name`.
     ling_features_per: Vec<(String, Vec<String>)>,
+    /// The manifest's text (empty for a bare `.ling` file): read again by the platform
+    /// builders that have keys of their own (`android-*`, see build_mobile.rs).
+    manifest_text: String,
 }
 
 impl LingProject {
@@ -608,6 +613,7 @@ fn discover_project(target: &str) -> LingProject {
             targets: Vec::new(),
             ling_features: Vec::new(),
             ling_features_per: Vec::new(),
+            manifest_text: String::new(),
         }
     } else if path.is_dir() {
         // ling-fu project: 灵符.toml or ลิงฟู.toml
@@ -658,6 +664,7 @@ fn discover_project(target: &str) -> LingProject {
             targets: Vec::new(),
             ling_features: Vec::new(),
             ling_features_per: Vec::new(),
+            manifest_text: String::new(),
         }
     } else {
         eprintln!("error: '{}' is not a .ling file or directory", target);
@@ -747,6 +754,7 @@ fn parse_lingfu_toml(toml: &Path, base: &Path) -> LingProject {
         targets: parse_targets(&text),
         ling_features: parse_ling_features(&text),
         ling_features_per: parse_ling_features_per(&text),
+        manifest_text: text.clone(),
     }
 }
 
@@ -867,6 +875,7 @@ fn parse_ling_toml(toml: &Path, base: &Path) -> LingProject {
         targets: parse_targets(&text),
         ling_features: parse_ling_features(&text),
         ling_features_per: parse_ling_features_per(&text),
+        manifest_text: text.clone(),
     }
 }
 
@@ -1002,6 +1011,8 @@ fn run_build(
     for platform in &resolved {
         match platform.as_str() {
             "web" => build_web(&project, out),
+            "android" | "apk" => build_mobile::build_android(&project, out, icon),
+            "ios" | "iphone" | "ipad" | "ipa" => build_mobile::build_ios(&project, out, icon),
             "win" | "windows" => {
                 if !skip_foreign(NativePlatform::Windows) {
                     build_native(&project, out, NativePlatform::Windows, icon, pack, aot)
@@ -1054,7 +1065,7 @@ fn run_build(
             },
             other => {
                 eprintln!(
-                    "unknown platform '{}' — use web|win|lin|mac|macarm|pios|kernel|rpi|lingos|all",
+                    "unknown platform '{}' — use web|win|lin|mac|macarm|pios|android|ios|kernel|rpi|lingos|all",
                     other
                 );
                 std::process::exit(1);

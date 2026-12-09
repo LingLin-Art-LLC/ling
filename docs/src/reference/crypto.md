@@ -204,6 +204,7 @@ public key, sign a string, verify with the public key.
 | `ed25519_public(handle)` | `签名公钥` | `署名公開鍵` | `서명공개키` | `กุญแจสาธารณะลายเซ็น` | Public key as hex |
 | `ed25519_sign(handle, message)` | `签名` | `署名する` | `서명하다` | `เซ็นชื่อ` | Signature as hex |
 | `ed25519_verify(public_hex, message, sig_hex)` | `验证签名` | `署名検証` | `서명확인` | `ยืนยันลายเซ็น` | `true` if valid |
+| `p256_verify(public_hex, message_hex, sig_hex)` | — | — | — | — | ECDSA P-256/SHA-256 (WebAuthn ES256) over raw bytes; SEC1 key, DER or r‖s signature |
 | `mldsa_keygen()` | `生成量子签名密钥` | `量子署名鍵生成` | `양자서명키생성` | `สร้างกุญแจลายเซ็นควอนตัม` | Random ML-DSA-65 keypair |
 | `mldsa_keygen_from_seed(seed_hex)` | `从种子生成量子签名密钥` | `シードから量子署名鍵生成` | `씨앗에서양자서명키생성` | `สร้างกุญแจลายเซ็นควอนตัมจากเมล็ด` | ML-DSA-65 keypair from a seed |
 | `mldsa_public(handle)` | `量子签名公钥` | `量子署名公開鍵` | `양자서명공개키` | `กุญแจสาธารณะลายเซ็นควอนตัม` | Public key as hex |

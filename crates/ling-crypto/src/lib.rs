@@ -15,7 +15,7 @@
 //! - [`asymmetric`] — Ed25519 signatures, X25519 ECDH
 //! - [`kdf`] — Argon2id, HKDF-SHA3
 //! - [`pq`] — ML-KEM-768 (post-quantum KEM, FIPS 203) — real implementation
-//! - [`pq_sig`] — ML-DSA-65 and ML-DSA-87 (post-quantum signatures, FIPS 204)
+//! - [`pq_sig`] — ML-DSA-65 and ML-DSA-87 (post-quantum signatures, FIPS 204), SLH-DSA-SHAKE-256s (hash-based, FIPS 205)
 //! - [`hybrid`] — X25519 + ML-KEM-768 hybrid KEM (the PQ-migration primitive)
 //! - [`geo`] — Geometric suite: knot identities (PQ KEM), 3-D knot key
 //!   fingerprints, and a 4-D holographic all-or-nothing transform
@@ -72,7 +72,9 @@ pub use mobius_helix::{
     DieType as MobiusDieType, MobiusHelixParams, MobiusHelixReactor, NAME as DICE_42,
 };
 pub use pq::{encapsulate as mlkem768_encapsulate, MlKem768Keypair};
-pub use pq_sig::{MlDsa65Keypair, MlDsa87Keypair};
+pub use pq_sig::{MlDsa65Keypair, MlDsa87Keypair, SlhDsa256sKeypair};
+/// Re-exported so callers can wipe secrets (seeds, keys) they hold without their own dependency.
+pub use zeroize;
 pub use shamir::{reconstruct_secret, split_secret, Share};
 pub use symmetric::{AesGcm256, XChaCha20};
 pub use vrf::{VrfKeypair, VrfProof};

@@ -131,6 +131,7 @@ pub fn is_builtin(name: &str) -> bool {
         "ed25519_public" => true,
         "ed25519_sign" => true,
         "ed25519_verify" => true,
+        "p256_verify" => true,
         "password_hash" => true,
         "password_verify" => true,
         "random_hex" => true,

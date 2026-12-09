@@ -39,8 +39,9 @@ const TETRA: [[u64; 4]; 4] = [
     [neg(C[0]), neg(C[1]), C[2], C[3]],
 ];
 
-/// Byte chunk used when converting the blake3 XOF stream into words.
-const FILL_CHUNK: usize = 64 * 1024;
+/// Byte chunk of the blake3 XOF stream converted into words at a time; the
+/// dependency pass runs over each chunk while it is still in L1/L2.
+const FILL_CHUNK: usize = 16 * 1024;
 
 /// A reusable hasher; owns the 16 MiB scratchpad so mining threads don't
 /// reallocate per attempt.
@@ -82,25 +83,7 @@ impl HyperTorus {
 
     /// Fill the scratchpad from `key` (DESIGN §6 "fill").
     fn fill(&mut self, key: &[u8; 32]) {
-        let mut h = blake3::Hasher::new_keyed(key);
-        h.update(b"LW1/pow/fill");
-        let mut rd = h.finalize_xof();
-        for chunk in self.scratch.chunks_mut(FILL_CHUNK / 8) {
-            let bytes = &mut self.buf[..chunk.len() * 8];
-            rd.fill(bytes);
-            for (w, b) in chunk.iter_mut().zip(bytes.chunks_exact(8)) {
-                *w = u64::from_le_bytes(b.try_into().unwrap());
-            }
-        }
-        // Sequential dependency pass: every word depends on its predecessor
-        // and on one earlier word, so no word can be recomputed on demand
-        // without (most of) the prefix before it.
-        let s = &mut self.scratch[..];
-        for i in 1..SCRATCH_WORDS {
-            let r = s[i];
-            let j = ((r as u128 * i as u128) >> 64) as usize; // ∈ [0, i)
-            s[i] = (s[i - 1].rotate_left(23) ^ r).wrapping_add(s[j]);
-        }
+        fill(&mut self.scratch, &mut self.buf, key);
     }
 
     fn run<const TRACE: bool>(
@@ -109,8 +92,7 @@ impl HyperTorus {
         every: usize,
         mut trace: Option<&mut Vec<TracePoint>>,
     ) -> [u8; 32] {
-        let mut seed = [0u8; 64];
-        xof("LW1/pow/seed", &[input], &mut seed);
+        let seed = seed(input);
         self.fill(seed[0..32].try_into().unwrap());
 
         let rd = |o: usize| u32::from_le_bytes(seed[o..o + 4].try_into().unwrap());
@@ -151,13 +133,167 @@ impl HyperTorus {
             }
         }
 
-        let mut p = [0u8; 16];
-        for (k, c) in [x, y, z, w].iter().enumerate() {
-            p[4 * k..4 * k + 4].copy_from_slice(&c.to_le_bytes());
+        finish(input, [x, y, z, w], twist, s[(x as u64 & MASK) as usize], s[(z as u64 & MASK) as usize])
+    }
+}
+
+/// The walk's seed, `XOF("LW1/pow/seed", input)`: bytes 0..32 key the fill, 32..48 are the
+/// starting point (x, y, z, w). Public so other engines (the GPU miner) derive it identically.
+pub fn seed(input: &[u8]) -> [u8; 64] {
+    let mut seed = [0u8; 64];
+    xof("LW1/pow/seed", &[input], &mut seed);
+    seed
+}
+
+/// `pow_hash` from the walk's end state: final point, twist, and the words `A = scratch[x & mask]`,
+/// `B = scratch[z & mask]` read after the walk.
+pub fn finish(input: &[u8], p: [u32; 4], twist: u32, a: u64, b: u64) -> [u8; 32] {
+    let mut pb = [0u8; 16];
+    for (k, c) in p.iter().enumerate() {
+        pb[4 * k..4 * k + 4].copy_from_slice(&c.to_le_bytes());
+    }
+    h256("LW1/pow/final", &[input, &pb, &twist.to_le_bytes(), &a.to_le_bytes(), &b.to_le_bytes()])
+}
+
+#[inline(always)]
+fn prefetch(_p: *const u64) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse"))]
+    // SAFETY: a prefetch is only a hint; it never faults, even on a bad address
+    unsafe {
+        core::arch::x86_64::_mm_prefetch(_p as *const i8, core::arch::x86_64::_MM_HINT_T0)
+    }
+}
+
+/// DESIGN §6 "fill", fused: each chunk of the blake3 stream goes through the dependency pass
+/// while it is still in cache, and the scattered read `scratch[j]` of word `i + 16` is
+/// prefetched (its index is known as soon as the stream word is). Same words as filling
+/// everything first and then running the pass.
+fn fill(s: &mut [u64], buf: &mut [u8], key: &[u8; 32]) {
+    let mut h = blake3::Hasher::new_keyed(key);
+    h.update(b"LW1/pow/fill");
+    let mut rd = h.finalize_xof();
+    let cw = buf.len() / 8;
+    let mut base = 0;
+    while base < SCRATCH_WORDS {
+        let end = (base + cw).min(SCRATCH_WORDS);
+        let bytes = &mut buf[..(end - base) * 8];
+        rd.fill(bytes);
+        for (w, b) in s[base..end].iter_mut().zip(bytes.chunks_exact(8)) {
+            *w = u64::from_le_bytes(b.try_into().unwrap());
         }
-        let a = s[(x as u64 & MASK) as usize].to_le_bytes();
-        let b = s[(z as u64 & MASK) as usize].to_le_bytes();
-        h256("LW1/pow/final", &[input, &p, &twist.to_le_bytes(), &a, &b])
+        // Sequential dependency pass: every word depends on its predecessor
+        // and on one earlier word, so no word can be recomputed on demand
+        // without (most of) the prefix before it.
+        const AHEAD: usize = 16;
+        for i in base.max(1)..end {
+            if i + AHEAD < end {
+                let r2 = s[i + AHEAD];
+                prefetch(s[((r2 as u128 * (i + AHEAD) as u128) >> 64) as usize..].as_ptr());
+            }
+            let r = s[i];
+            let j = ((r as u128 * i as u128) >> 64) as usize; // ∈ [0, i)
+            s[i] = (s[i - 1].rotate_left(23) ^ r).wrapping_add(s[j]);
+        }
+        base = end;
+    }
+}
+
+/// `K` walks in lockstep over `K` filled scratchpads: each step issues `K` independent
+/// scratchpad reads instead of one, which hides memory latency (the walk is a serial chain).
+fn walk_lanes<const K: usize>(pads: &mut [Vec<u64>], seeds: &[[u8; 64]], inputs: &[Vec<u8>], out: &mut [[u8; 32]]) {
+    let mut st = [[0u32; 5]; K];
+    for k in 0..K {
+        let rd = |o: usize| u32::from_le_bytes(seeds[k][o..o + 4].try_into().unwrap());
+        st[k] = [rd(32), rd(36), rd(40), rd(44), 0];
+    }
+    let mut ss: [&mut [u64]; K] = {
+        let mut it = pads.iter_mut();
+        core::array::from_fn(|_| &mut it.next().expect("one scratchpad per lane")[..])
+    };
+    for step in 0..STEPS {
+        let mut idx = [0usize; K];
+        let mut m = [0u64; K];
+        for k in 0..K {
+            let [x, y, z, w, _] = st[k];
+            let v = &TETRA[(w >> 30) as usize];
+            let proj = (x as u64)
+                .wrapping_mul(v[0])
+                .wrapping_add((y as u64).wrapping_mul(v[1]))
+                .wrapping_add((z as u64).wrapping_mul(v[2]))
+                .wrapping_add((w as u64).wrapping_mul(v[3]));
+            idx[k] = ((proj ^ (proj >> 29)) & MASK) as usize;
+        }
+        for k in 0..K {
+            m[k] = ss[k][idx[k]];
+        }
+        for k in 0..K {
+            let [x, y, z, w, twist] = st[k];
+            let m = m[k];
+            let (x2, cx) = x.overflowing_add((m as u32) | 1);
+            let y2 = (if cx { !y } else { y }) ^ ((m >> 32) as u32).rotate_left(x2 & 31);
+            let (z2, cz) = z.overflowing_add(x2.rotate_left(13) ^ y2);
+            let w2 = (if cz { !w } else { w }).wrapping_mul(0x9E37_79B1) ^ z2;
+            st[k] = [x2, y2, z2, w2, twist ^ ((cx as u32) | ((cz as u32) << 1))];
+            ss[k][idx[k]] = m.rotate_left(17) ^ (((x2 as u64) << 32) | w2 as u64) ^ step as u64;
+        }
+    }
+    for k in 0..K {
+        let [x, y, z, w, twist] = st[k];
+        out[k] = finish(&inputs[k], [x, y, z, w], twist, ss[k][(x as u64 & MASK) as usize], ss[k][(z as u64 & MASK) as usize]);
+    }
+}
+
+/// A nonce searcher: `lanes` (1–4) scratchpads hashed side by side (16 MiB each). One lane
+/// is fastest per hash when many threads already compete for memory; 2–4 lanes nearly
+/// double a thread's rate when few threads mine.
+pub struct Miner {
+    pads: Vec<Vec<u64>>,
+    buf: Vec<u8>,
+}
+
+impl Miner {
+    pub const MAX_LANES: usize = 4;
+
+    pub fn new(lanes: usize) -> Miner {
+        let lanes = lanes.clamp(1, Self::MAX_LANES);
+        Miner { pads: (0..lanes).map(|_| vec![0u64; SCRATCH_WORDS]).collect(), buf: vec![0u8; FILL_CHUNK] }
+    }
+
+    pub fn lanes(&self) -> usize {
+        self.pads.len()
+    }
+
+    /// Hash `prefix ‖ u64_le(n)` for `n = start, start+1, …`, `lanes()` at a time, until one
+    /// meets `difficulty` or at least `count` were tried. Returns the winner (lowest nonce of
+    /// its group) and how many hashes were computed.
+    pub fn search(&mut self, prefix: &[u8], start: u64, count: u64, difficulty: u128) -> (Option<(u64, [u8; 32])>, u64) {
+        let k = self.lanes();
+        let mut done = 0u64;
+        let mut inputs: Vec<Vec<u8>> = (0..k).map(|_| Vec::with_capacity(prefix.len() + 8)).collect();
+        let mut seeds = [[0u8; 64]; Self::MAX_LANES];
+        let mut out = [[0u8; 32]; Self::MAX_LANES];
+        while done < count.max(1) {
+            for (l, input) in inputs.iter_mut().enumerate() {
+                input.clear();
+                input.extend_from_slice(prefix);
+                input.extend_from_slice(&start.wrapping_add(done + l as u64).to_le_bytes());
+                seeds[l] = seed(input);
+                fill(&mut self.pads[l], &mut self.buf, seeds[l][0..32].try_into().unwrap());
+            }
+            match k {
+                1 => walk_lanes::<1>(&mut self.pads, &seeds, &inputs, &mut out),
+                2 => walk_lanes::<2>(&mut self.pads, &seeds, &inputs, &mut out),
+                3 => walk_lanes::<3>(&mut self.pads, &seeds, &inputs, &mut out),
+                _ => walk_lanes::<4>(&mut self.pads, &seeds, &inputs, &mut out),
+            }
+            for l in 0..k {
+                if meets_difficulty(&out[l], difficulty) {
+                    return (Some((start.wrapping_add(done + l as u64), out[l])), done + k as u64);
+                }
+            }
+            done += k as u64;
+        }
+        (None, done)
     }
 }
 
@@ -216,6 +352,52 @@ mod tests {
             hex(&ht.hash(&header(0))),
             "dbfca3b3a03212d933c300f027cbd651b2ca6e710abf8b59cc16c5561ed76050"
         );
+    }
+
+    #[test]
+    fn miner_lanes_match_reference() {
+        let mut ht = HyperTorus::new();
+        let prefix = b"LW1 test header ";
+        for lanes in 1..=Miner::MAX_LANES {
+            let mut m = Miner::new(lanes);
+            // difficulty 1 accepts the first hash: the winner is nonce `start` with the reference hash
+            let (hit, n) = m.search(prefix, 5, 1, 1);
+            assert_eq!(hit, Some((5, ht.hash(&header(5)))), "lanes={lanes}");
+            assert_eq!(n, lanes as u64);
+        }
+        // every lane of a group must be right, not only the first: pick the second-lowest of 4
+        let hs: Vec<[u8; 32]> = (100..104).map(|n| ht.hash(&header(n))).collect();
+        let mut m = Miner::new(4);
+        for (l, h) in hs.iter().enumerate() {
+            // a difficulty that exactly this hash (and maybe a lower one) passes
+            let v = u128::from_le_bytes(h[16..32].try_into().unwrap());
+            let d = (u128::MAX / v.max(1)).max(1);
+            let (hit, _) = m.search(prefix, 100, 4, d);
+            let (nonce, got) = hit.expect("some lane passes");
+            assert!(nonce <= 100 + l as u64);
+            assert_eq!(got, ht.hash(&header(nonce)));
+        }
+        // the KAT through the miner path
+        assert_eq!(hex(&finish_kat()), "832df7038206cf1ba944c6ed24a74ae9e433d9c7fdb46ca502c2cf27831c048e");
+    }
+
+    fn finish_kat() -> [u8; 32] {
+        let input = b"LW1/pow/kat/0".to_vec();
+        let sd = seed(&input);
+        let mut pads = vec![vec![0u64; SCRATCH_WORDS]];
+        let mut buf = vec![0u8; FILL_CHUNK];
+        fill(&mut pads[0], &mut buf, sd[0..32].try_into().unwrap());
+        let mut out = [[0u8; 32]; 1];
+        walk_lanes::<1>(&mut pads, &[sd], &[input], &mut out);
+        out[0]
+    }
+
+    #[test]
+    fn miner_search_counts_and_misses() {
+        let mut m = Miner::new(3);
+        let (hit, n) = m.search(b"x", 0, 7, 0); // difficulty 0 never passes
+        assert_eq!(hit, None);
+        assert_eq!(n, 9); // whole groups of 3
     }
 
     #[test]

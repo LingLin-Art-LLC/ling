@@ -92,3 +92,89 @@ required. Ship just the one file.
 |------|--------|----------|
 | default | exe + resource folders in `dist/<platform>/` | assets may be patched/modded separately |
 | `--pack` | one self-contained exe | simplest distribution; single file |
+
+## Phones — Android and iOS
+
+```sh
+ling build my-game --platform android   # dist/android/<name>.apk  (any host)
+ling build my-game --platform ios       # dist/ios/<name>.ipa + <name>-simulator.app  (macOS + Xcode)
+```
+
+The program runs full screen with the same runtime as the desktop. The window
+is `crates/ling-mobile`, which the `ling` crate links under the name `minifb`:
+on the desktop it is minifb itself; on phones it provides the same API over one
+full-screen framebuffer. So existing programs run unchanged:
+
+- the framebuffer keeps its aspect ratio and is letterboxed in any orientation
+  (the program's `open_window(w, h)` size is the drawing size, not the screen's);
+- touches arrive as the mouse, in framebuffer pixels: the first finger moves it
+  and holds the left button, two fingers hold the right button. A tap shorter
+  than a frame still shows as one frame of button-down;
+- hardware keyboards are keys; Android's Back button is `Escape`;
+- in the background the program pauses (its frame call blocks) and resumes
+  where it was.
+
+The program's `.ling` files and every `[includes]` resource go into the
+package and are unpacked at first launch (and after each update) into the app's
+private folder, which becomes the working directory, so relative paths work as
+on the desktop.
+
+### Android
+
+Needs the Android SDK (Android Studio, or the command-line tools) with an NDK,
+build-tools and a platform (API 26 or newer), plus a JDK for `apksigner`. The
+SDK is found through `ANDROID_HOME` / `ANDROID_SDK_ROOT` or its default
+location; the newest NDK, build-tools and platform in it are used. No Gradle and
+no Java code: the app is a NativeActivity whose `libmain.so` is the runtime. It
+runs on the Cranelift JIT, as on the desktop.
+
+```toml
+# Ling.toml (all optional)
+android-package       = "org.example.game"        # default org.linglang.<name>
+android-label         = "My Game"                 # default the project name
+android-orientation   = "landscape"               # default: follows the device
+android-abis          = ["arm64-v8a", "x86_64"]   # default: phones + the emulator
+ling-features-android = ["core", "ui"]            # default ["core", "ui"]
+```
+
+The APK is signed with the debug key (`~/.android/debug.keystore`, created if
+missing). For a release key set `LING_ANDROID_KEYSTORE` and
+`LING_ANDROID_KEYSTORE_PASS` (and `LING_ANDROID_KEY_ALIAS`,
+`LING_ANDROID_KEY_PASS` when needed). Install and watch the program's output:
+
+```sh
+adb install -r dist/android/my-game.apk
+adb logcat -s ling        # the program's print/stdout/stderr
+```
+
+### iOS
+
+Only on macOS, with Xcode (the iOS SDK, linker and `codesign` exist nowhere
+else). Builds a Simulator app (ad-hoc signed) and a device `.ipa`. The device
+build is signed when `LING_IOS_SIGN_IDENTITY` (see
+`security find-identity -v -p codesigning`) and `LING_IOS_PROFILE` (a
+`.mobileprovision` for the bundle id) are set, and left unsigned otherwise. iOS
+does not let apps make memory executable, so programs run on Ling's interpreter
+there rather than the JIT.
+
+```toml
+# Ling.toml (all optional)
+ios-bundle-id     = "org.example.game"         # default org.linglang.<name>
+ios-label         = "My Game"                  # default android-label, else the name
+ios-orientation   = "landscape"                # "landscape" | "portrait"; default any
+ios-targets       = ["device", "simulator"]    # default both
+ling-features-ios = ["core", "ui"]             # default ["core", "ui"]
+```
+
+```sh
+xcrun simctl install booted dist/ios/my-game-simulator.app
+xcrun simctl launch booted org.linglang.my-game
+```
+
+### Profiles on phones
+
+Phone builds default to the `core` and `ui` profiles: drawing, fonts, images,
+the `ui_*` widgets, and the language itself. Others can be listed in
+`ling-features-android` / `ling-features-ios`, but most pull in desktop-only
+libraries (gamepads, the HTTP and video stacks, audio devices) that have not been
+ported to phones yet.

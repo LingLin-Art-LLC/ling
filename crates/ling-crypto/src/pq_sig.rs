@@ -104,3 +104,82 @@ impl MlDsa87Keypair {
         Zeroizing::new(seed.into())
     }
 }
+
+/// SLH-DSA-SHAKE-256s (FIPS 205, ex-SPHINCS+): a *stateless hash-based*
+/// signature, NIST category 5. Its security rests only on SHAKE256 behaving
+/// like a hash function — no lattice (or any other structured) assumption — so
+/// a signature that pairs it with ML-DSA-87 (verify both) stays sound if either
+/// family is ever broken. Signatures are large (29 792 bytes) and signing is
+/// slow (seconds), which suits rare, long-lived signatures such as release
+/// manifests, not traffic. Stateless: unlike XMSS / XMSS^MT there is no one-time
+/// key index to track, so an offline key restored from backup can't be misused
+/// into a forgery by signing twice from the same state.
+pub struct SlhDsa256sKeypair {
+    signing_key: slh_dsa::SigningKey<slh_dsa::Shake256s>,
+}
+
+impl SlhDsa256sKeypair {
+    /// Deterministic from a 32-byte seed: FIPS 205's three n-byte keygen inputs
+    /// (SK.seed, SK.prf, PK.seed) are SHAKE256("LW1/slh-dsa-256s/keygen" ‖ seed)
+    /// read out to 96 bytes.
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        use sha3::digest::{ExtendableOutput, Update, XofReader};
+        let mut xof = sha3::Shake256::default();
+        xof.update(b"LW1/slh-dsa-256s/keygen");
+        xof.update(&seed);
+        let mut out = Zeroizing::new([0u8; 96]);
+        xof.finalize_xof().read(&mut out[..]);
+        let signing_key = slh_dsa::SigningKey::<slh_dsa::Shake256s>::slh_keygen_internal(&out[0..32], &out[32..64], &out[64..96]);
+        Self { signing_key }
+    }
+
+    pub fn generate() -> Self {
+        Self::from_seed(rng::random_bytes::<32>())
+    }
+
+    /// Verifying key, 64 bytes.
+    pub fn public_key(&self) -> Vec<u8> {
+        let vk: &slh_dsa::VerifyingKey<slh_dsa::Shake256s> = self.signing_key.as_ref();
+        vk.to_bytes().as_slice().to_vec()
+    }
+
+    /// Deterministic FIPS 205 signature over `msg` with context string `ctx`
+    /// (at most 255 bytes, binding the signature to one use).
+    pub fn sign(&self, msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>, &'static str> {
+        self.signing_key
+            .try_sign_with_context(msg, ctx, None)
+            .map(|s| s.to_bytes().as_slice().to_vec())
+            .map_err(|_| "context too long")
+    }
+
+    pub fn verify(pubkey: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> Result<(), &'static str> {
+        let vk = slh_dsa::VerifyingKey::<slh_dsa::Shake256s>::try_from(pubkey).map_err(|_| "invalid pubkey")?;
+        let sig = slh_dsa::Signature::<slh_dsa::Shake256s>::try_from(sig).map_err(|_| "invalid signature")?;
+        vk.try_verify_with_context(msg, ctx, &sig).map_err(|_| "signature invalid")
+    }
+}
+
+#[cfg(test)]
+mod slh_tests {
+    use super::SlhDsa256sKeypair;
+
+    #[test]
+    fn slh_dsa_256s_roundtrip_and_rejects() {
+        let kp = SlhDsa256sKeypair::from_seed([7u8; 32]);
+        let pk = kp.public_key();
+        assert_eq!(pk.len(), 64);
+        let sig = kp.sign(b"release sums", b"LW1/release-sums").unwrap();
+        assert_eq!(sig.len(), 29792);
+        assert!(SlhDsa256sKeypair::verify(&pk, b"release sums", b"LW1/release-sums", &sig).is_ok());
+        // wrong message, wrong context, tampered signature, other key: all refused
+        assert!(SlhDsa256sKeypair::verify(&pk, b"release sumz", b"LW1/release-sums", &sig).is_err());
+        assert!(SlhDsa256sKeypair::verify(&pk, b"release sums", b"LW1/other", &sig).is_err());
+        let mut bad = sig.clone();
+        bad[100] ^= 1;
+        assert!(SlhDsa256sKeypair::verify(&pk, b"release sums", b"LW1/release-sums", &bad).is_err());
+        let other = SlhDsa256sKeypair::from_seed([8u8; 32]).public_key();
+        assert!(SlhDsa256sKeypair::verify(&other, b"release sums", b"LW1/release-sums", &sig).is_err());
+        // deterministic: same seed, same key and signature
+        assert_eq!(SlhDsa256sKeypair::from_seed([7u8; 32]).public_key(), pk);
+    }
+}

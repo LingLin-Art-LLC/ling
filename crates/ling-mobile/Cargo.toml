@@ -1,0 +1,24 @@
+[package]
+name = "ling-mobile"
+version = "2030.0.1"
+edition = "2021"
+authors = ["Ling Lin <taellinglin@gmail.com>", "Sanny Lin <SannyLing53@gmail.com>"]
+description = "Ling's window: minifb on the desktop, a minifb-compatible full-screen framebuffer with touch input on Android (NativeActivity) and iOS (UIKit)"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/taellinglin/ling"
+
+# ling-lang depends on this crate under the name `minifb`: on the desktop it re-exports
+# minifb; on Android and iOS its `phone` module mirrors minifb 0.27's API (the parts
+# Ling uses) plus a few phone extras (touches, the on-screen keyboard).
+
+[dependencies]
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))'.dependencies]
+minifb = "0.27"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+libc = "0.2"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2 = "0.6"

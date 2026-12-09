@@ -77,10 +77,13 @@ members = [
     "crates/ling-mpa",
     "crates/ling-cssmatch",
     "crates/ling-httpcache",
-    "crates/ling-desk"
+    "crates/ling-desk",
+    "crates/ling-mobile"
 
 ]
 exclude = [
+    # Its own workspace on purpose (see its Cargo.toml); ling-kernel uses it by path.
+    "crates/ling-report",
     # Build artifacts
     "examples/.ling-build",
     "examples/.ling-build/**",
@@ -171,7 +174,7 @@ os = ["core"]
 desk = ["core", "crypto", "dep:ling-desk"]
 # Building blocks shared by the profiles above (not meant to be picked alone).
 ui = ["dep:ling-ui"]          # ui_* vector widgets, easing, holo text
-crypto = ["dep:ling-crypto"]  # hashes, AEAD, KEM/signature identities, password_hash
+crypto = ["dep:ling-crypto", "dep:p256"]  # hashes, AEAD, KEM/signature identities, password_hash, p256_verify
 svg = ["dep:resvg"]           # SVG rasterising (textures, web images)
 
 # Enable LLVM-backed native codegen (requires LLVM toolchain)
@@ -255,12 +258,16 @@ ling-codegen = { workspace = true }
 fontdue = "0.9"   # rasterizes a kernel project's idle-timeout font (font/*.otf) to a VGA bitmap at build time
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The window. Named `minifb` because on the desktop it IS minifb (ling-mobile re-exports
+# it); on Android and iOS ling-mobile puts a minifb-compatible full-screen framebuffer
+# with touch input in its place, so the runtime's window code compiles unchanged on
+# phones (`ling build --platform android|ios`).
+minifb = { path = "crates/ling-mobile", version = "2030.0.1", package = "ling-mobile" }
 serde_json = "1.0"   # stt_* builtins read faster-whisper output
 ling-daw = { path = "crates/ling-daw", version = "2030.0.2", optional = true }
 ling-paint = { path = "crates/ling-paint", version = "2030.0.1", optional = true }
 ling-desk = { path = "crates/ling-desk", version = "2030.0.1", optional = true }   # desk_* builtins: LingDesk remote desktop
 ling-body = { path = "crates/ling-body", version = "2030.0.2", optional = true }
-minifb = "0.27"
 rayon = { workspace = true }   # parallel software rasteriser (banded flush)
 ling-ai = { path = "crates/ling-ai", version = "2030.0.10", optional = true }
 ling-icon = { path = "crates/ling-icon", version = "2030.0.9", optional = true }
@@ -291,6 +298,7 @@ ling-js = { path = "crates/ling-js", optional = true }   # lingjs_* builtins: Li
 zip = { version = "2", default-features = false, features = ["deflate"], optional = true }   # zip_files builtin (feature = "web")
 tar = { version = "0.4", optional = true }   # tar_gz_list/tar_gz_read builtins — browse a package's uploaded tarball (feature = "web")
 hmac = { version = "0.12", optional = true }   # TOTP (2FA) builtins (feature = "web")
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"], optional = true }   # p256_verify: WebAuthn ES256 security keys and passkeys (feature = "crypto")
 sha1 = { version = "0.10", optional = true }   # TOTP HMAC-SHA1 (feature = "web")
 openh264 = { version = "0.9", optional = true }   # video_* builtins: H.264 decode (feature = "video")
 mp4 = { version = "0.14", optional = true }   # video_* builtins: MP4 demux (feature = "video")
