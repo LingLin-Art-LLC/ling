@@ -3,8 +3,8 @@
 <text x="40.0" y="64.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="30" fill="#E6ECF5" text-anchor="start" font-weight="bold">Ling vs Python + Panda3D — Engine Feature Benchmark</text>
 <text x="40.0" y="90.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="15" fill="#8D99AE" text-anchor="start" font-weight="normal">math · computing · graphics · audio · crypto · AI · physics — Panda3D's C++ APIs from CPython vs Ling's builtin surface</text>
 <rect x="40.0" y="118.0" width="1120.0" height="70.0" rx="10" fill="#1C2F4F" opacity="1.0"/>
-<text x="60.0" y="146.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="17" fill="#E8B84A" text-anchor="start" font-weight="bold">Ling runs this feature suite 3.6× faster than Python + Panda3D (geometric mean).</text>
-<text x="60.0" y="170.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14" fill="#E6ECF5" text-anchor="start" font-weight="normal">Ling leads 5 of 7 features (up to 38× on vec_math)   ·   Panda3D's C++ leads on noise_field, hash_chain (up to 2.7×)</text>
+<text x="60.0" y="146.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="17" fill="#E8B84A" text-anchor="start" font-weight="bold">Ling runs this feature suite 3.4× faster than Python + Panda3D (geometric mean).</text>
+<text x="60.0" y="170.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14" fill="#E6ECF5" text-anchor="start" font-weight="normal">Ling leads 5 of 7 features (up to 36× on vec_math)   ·   Panda3D's C++ leads on noise_field, hash_chain (up to 2.5×)</text>
 <text x="40.0" y="210.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="18" fill="#E6ECF5" text-anchor="start" font-weight="bold">Per-feature (log-scaled · shorter bar = faster)</text>
 <rect x="40.0" y="239.0" width="41.6" height="18.0" rx="9" fill="#2C4067" opacity="1.0"/>
 <text x="60.8" y="252.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="11" fill="#E6ECF5" text-anchor="middle" font-weight="bold">MATH</text>
@@ -13,11 +13,11 @@
 <text x="52.0" y="290.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14" fill="#E84A6F" text-anchor="start" font-weight="normal">Panda3D</text>
 <rect x="360.0" y="276.0" width="660.0" height="16.0" rx="4" fill="#2C4067" opacity="0.3"/>
 <rect x="360.0" y="276.0" width="660.0" height="16.0" rx="4" fill="#E84A6F" opacity="1.0"/>
-<text x="1030.0" y="290.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">335.7 ms   ·   38×</text>
+<text x="1030.0" y="290.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">325.8 ms   ·   36×</text>
 <text x="52.0" y="316.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14" fill="#E8B84A" text-anchor="start" font-weight="normal">Ling</text>
 <rect x="360.0" y="302.0" width="660.0" height="16.0" rx="4" fill="#2C4067" opacity="0.3"/>
 <rect x="360.0" y="302.0" width="4.0" height="16.0" rx="4" fill="#E8B84A" opacity="1.0"/>
-<text x="374.0" y="316.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">8.7 ms   ·   1× (fastest)</text>
+<text x="374.0" y="316.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">9.2 ms   ·   1× (fastest)</text>
 <rect x="40.0" y="347.0" width="78.6" height="18.0" rx="9" fill="#2C4067" opacity="1.0"/>
 <text x="79.3" y="360.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="11" fill="#E6ECF5" text-anchor="middle" font-weight="bold">COMPUTING</text>
 <text x="128.6" y="360.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="16" fill="#E6ECF5" text-anchor="start" font-weight="bold">noise_field</text>
@@ -25,35 +25,35 @@
 <text x="52.0" y="398.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14" fill="#E84A6F" text-anchor="start" font-weight="normal">Panda3D</text>
 <rect x="360.0" y="384.0" width="660.0" height="16.0" rx="4" fill="#2C4067" opacity="0.3"/>
 <rect x="360.0" y="384.0" width="4.0" height="16.0" rx="4" fill="#E84A6F" opacity="1.0"/>
-<text x="374.0" y="398.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">27.4 ms   ·   1× (fastest)</text>
+<text x="374.0" y="398.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">26.9 ms   ·   1× (fastest)</text>
 <text x="52.0" y="424.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14" fill="#E8B84A" text-anchor="start" font-weight="normal">Ling</text>
 <rect x="360.0" y="410.0" width="660.0" height="16.0" rx="4" fill="#2C4067" opacity="0.3"/>
-<rect x="360.0" y="410.0" width="5.5" height="16.0" rx="4" fill="#E8B84A" opacity="1.0"/>
-<text x="375.5" y="424.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">27.6 ms   ·   1× (fastest)</text>
+<rect x="360.0" y="410.0" width="7.6" height="16.0" rx="4" fill="#E8B84A" opacity="1.0"/>
+<text x="377.6" y="424.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">27.5 ms   ·   1× (fastest)</text>
 <rect x="40.0" y="455.0" width="71.2" height="18.0" rx="9" fill="#2C4067" opacity="1.0"/>
 <text x="75.6" y="468.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="11" fill="#E6ECF5" text-anchor="middle" font-weight="bold">GRAPHICS</text>
 <text x="121.2" y="468.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="16" fill="#E6ECF5" text-anchor="start" font-weight="bold">vertex_pipeline</text>
 <text x="52.0" y="486.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="12.5" fill="#8D99AE" text-anchor="start" font-weight="normal">LMatrix4d rotate·translate compose + xform + perspective project</text>
 <text x="52.0" y="506.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14" fill="#E84A6F" text-anchor="start" font-weight="normal">Panda3D</text>
 <rect x="360.0" y="492.0" width="660.0" height="16.0" rx="4" fill="#2C4067" opacity="0.3"/>
-<rect x="360.0" y="492.0" width="308.7" height="16.0" rx="4" fill="#E84A6F" opacity="1.0"/>
-<text x="678.7" y="506.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">81.1 ms   ·   5.4×</text>
+<rect x="360.0" y="492.0" width="301.1" height="16.0" rx="4" fill="#E84A6F" opacity="1.0"/>
+<text x="671.1" y="506.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">78.0 ms   ·   5.0×</text>
 <text x="52.0" y="532.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14" fill="#E8B84A" text-anchor="start" font-weight="normal">Ling</text>
 <rect x="360.0" y="518.0" width="660.0" height="16.0" rx="4" fill="#2C4067" opacity="0.3"/>
 <rect x="360.0" y="518.0" width="4.0" height="16.0" rx="4" fill="#E8B84A" opacity="1.0"/>
-<text x="374.0" y="532.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">14.9 ms   ·   1× (fastest)</text>
+<text x="374.0" y="532.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">15.5 ms   ·   1× (fastest)</text>
 <rect x="40.0" y="563.0" width="49.0" height="18.0" rx="9" fill="#2C4067" opacity="1.0"/>
 <text x="64.5" y="576.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="11" fill="#E6ECF5" text-anchor="middle" font-weight="bold">AUDIO</text>
 <text x="99.0" y="576.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="16" fill="#E6ECF5" text-anchor="start" font-weight="bold">fm_synth</text>
 <text x="52.0" y="594.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="12.5" fill="#8D99AE" text-anchor="start" font-weight="normal">2-op FM synthesis + envelope (Panda3D has no DSP API — pure Python loop)</text>
 <text x="52.0" y="614.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14" fill="#E84A6F" text-anchor="start" font-weight="normal">Panda3D</text>
 <rect x="360.0" y="600.0" width="660.0" height="16.0" rx="4" fill="#2C4067" opacity="0.3"/>
-<rect x="360.0" y="600.0" width="295.4" height="16.0" rx="4" fill="#E84A6F" opacity="1.0"/>
-<text x="665.4" y="614.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">177.9 ms   ·   5.1×</text>
+<rect x="360.0" y="600.0" width="297.6" height="16.0" rx="4" fill="#E84A6F" opacity="1.0"/>
+<text x="667.6" y="614.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">167.2 ms   ·   4.9×</text>
 <text x="52.0" y="640.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14" fill="#E8B84A" text-anchor="start" font-weight="normal">Ling</text>
 <rect x="360.0" y="626.0" width="660.0" height="16.0" rx="4" fill="#2C4067" opacity="0.3"/>
 <rect x="360.0" y="626.0" width="4.0" height="16.0" rx="4" fill="#E8B84A" opacity="1.0"/>
-<text x="374.0" y="640.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">35.2 ms   ·   1× (fastest)</text>
+<text x="374.0" y="640.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">33.8 ms   ·   1× (fastest)</text>
 <rect x="40.0" y="671.0" width="56.4" height="18.0" rx="9" fill="#2C4067" opacity="1.0"/>
 <text x="68.2" y="684.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="11" fill="#E6ECF5" text-anchor="middle" font-weight="bold">CRYPTO</text>
 <text x="106.4" y="684.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="16" fill="#E6ECF5" text-anchor="start" font-weight="bold">hash_chain</text>
@@ -61,35 +61,35 @@
 <text x="52.0" y="722.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14" fill="#E84A6F" text-anchor="start" font-weight="normal">Panda3D</text>
 <rect x="360.0" y="708.0" width="660.0" height="16.0" rx="4" fill="#2C4067" opacity="0.3"/>
 <rect x="360.0" y="708.0" width="4.0" height="16.0" rx="4" fill="#E84A6F" opacity="1.0"/>
-<text x="374.0" y="722.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">35.0 ms   ·   1× (fastest)</text>
+<text x="374.0" y="722.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">34.6 ms   ·   1× (fastest)</text>
 <text x="52.0" y="748.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14" fill="#E8B84A" text-anchor="start" font-weight="normal">Ling</text>
 <rect x="360.0" y="734.0" width="660.0" height="16.0" rx="4" fill="#2C4067" opacity="0.3"/>
-<rect x="360.0" y="734.0" width="181.6" height="16.0" rx="4" fill="#E8B84A" opacity="1.0"/>
-<text x="551.6" y="748.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">94.0 ms   ·   2.7×</text>
+<rect x="360.0" y="734.0" width="172.5" height="16.0" rx="4" fill="#E8B84A" opacity="1.0"/>
+<text x="542.5" y="748.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">86.5 ms   ·   2.5×</text>
 <rect x="40.0" y="779.0" width="26.8" height="18.0" rx="9" fill="#2C4067" opacity="1.0"/>
 <text x="53.4" y="792.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="11" fill="#E6ECF5" text-anchor="middle" font-weight="bold">AI</text>
 <text x="76.8" y="792.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="16" fill="#E6ECF5" text-anchor="start" font-weight="bold">boids</text>
 <text x="52.0" y="810.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="12.5" fill="#8D99AE" text-anchor="start" font-weight="normal">flock steering: seek + all-pairs separation with LVecBase3d</text>
 <text x="52.0" y="830.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14" fill="#E84A6F" text-anchor="start" font-weight="normal">Panda3D</text>
 <rect x="360.0" y="816.0" width="660.0" height="16.0" rx="4" fill="#2C4067" opacity="0.3"/>
-<rect x="360.0" y="816.0" width="287.0" height="16.0" rx="4" fill="#E84A6F" opacity="1.0"/>
-<text x="657.0" y="830.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">123.8 ms   ·   4.8×</text>
+<rect x="360.0" y="816.0" width="266.0" height="16.0" rx="4" fill="#E84A6F" opacity="1.0"/>
+<text x="636.0" y="830.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">121.3 ms   ·   4.2×</text>
 <text x="52.0" y="856.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14" fill="#E8B84A" text-anchor="start" font-weight="normal">Ling</text>
 <rect x="360.0" y="842.0" width="660.0" height="16.0" rx="4" fill="#2C4067" opacity="0.3"/>
 <rect x="360.0" y="842.0" width="4.0" height="16.0" rx="4" fill="#E8B84A" opacity="1.0"/>
-<text x="374.0" y="856.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">25.6 ms   ·   1× (fastest)</text>
+<text x="374.0" y="856.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">29.1 ms   ·   1× (fastest)</text>
 <rect x="40.0" y="887.0" width="63.8" height="18.0" rx="9" fill="#2C4067" opacity="1.0"/>
 <text x="71.9" y="900.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="11" fill="#E6ECF5" text-anchor="middle" font-weight="bold">PHYSICS</text>
 <text x="113.8" y="900.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="16" fill="#E6ECF5" text-anchor="start" font-weight="bold">spring_rope</text>
 <text x="52.0" y="918.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="12.5" fill="#8D99AE" text-anchor="start" font-weight="normal">pinned spring-mass rope, symplectic Euler, LVecBase3d</text>
 <text x="52.0" y="938.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14" fill="#E84A6F" text-anchor="start" font-weight="normal">Panda3D</text>
 <rect x="360.0" y="924.0" width="660.0" height="16.0" rx="4" fill="#2C4067" opacity="0.3"/>
-<rect x="360.0" y="924.0" width="248.9" height="16.0" rx="4" fill="#E84A6F" opacity="1.0"/>
-<text x="618.9" y="938.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">60.9 ms   ·   3.9×</text>
+<rect x="360.0" y="924.0" width="259.1" height="16.0" rx="4" fill="#E84A6F" opacity="1.0"/>
+<text x="629.1" y="938.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">60.5 ms   ·   4.0×</text>
 <text x="52.0" y="964.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="14" fill="#E8B84A" text-anchor="start" font-weight="normal">Ling</text>
 <rect x="360.0" y="950.0" width="660.0" height="16.0" rx="4" fill="#2C4067" opacity="0.3"/>
 <rect x="360.0" y="950.0" width="4.0" height="16.0" rx="4" fill="#E8B84A" opacity="1.0"/>
-<text x="374.0" y="964.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">15.6 ms   ·   1× (fastest)</text>
+<text x="374.0" y="964.0" font-family="Consolas, 'DejaVu Sans Mono', monospace" font-size="13" fill="#E6ECF5" text-anchor="start" font-weight="normal">15.1 ms   ·   1× (fastest)</text>
 <rect x="40.0" y="988.0" width="1120.0" height="1.0" rx="0" fill="#2C4067" opacity="1.0"/>
 <text x="40.0" y="1012.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="12" fill="#8D99AE" text-anchor="start" font-weight="normal">machine: Intel64 Family 6 Model 183 Stepping 1, GenuineIntel  ·  Windows-10-10.0.26200-SP0</text>
 <text x="40.0" y="1030.0" font-family="'Segoe UI', 'DejaVu Sans', sans-serif" font-size="12" fill="#8D99AE" text-anchor="start" font-weight="normal">min of 5 runs · same workload &amp; op order both sides · CPython 3.10.6 + Panda3D 1.10.13 (C++ math/noise/hash via Python bindings) · Ling AOT/JIT</text>
