@@ -5913,6 +5913,8 @@ impl Interpreter {
                     gfx.width = w;
                     gfx.height = h;
                     win.set_input_callback(Box::new(crate::gfx::UnicodeInput));
+                    #[cfg(windows)]
+                    set_exe_icon(win.get_window_handle() as isize);
                     gfx.window = Some(win);
                     gfx.topmost_window = false;
                     gfx.sync_projection();
@@ -22161,6 +22163,35 @@ thread_local! {
 }
 fn ui_scale_now() -> f32 {
     UI_SCALE.with(|c| c.get())
+}
+
+/// Put the exe's own icon (resource 1, what `ling build` embeds) on a window's title bar and
+/// taskbar button: the window class has none of its own. An exe without one is left as it was.
+#[cfg(windows)]
+fn set_exe_icon(hwnd: isize) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn LoadImageW(inst: isize, name: usize, kind: u32, cx: i32, cy: i32, flags: u32) -> isize;
+        fn SendMessageW(h: isize, msg: u32, w: usize, l: isize) -> isize;
+        fn GetSystemMetrics(i: i32) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> isize;
+    }
+    if hwnd == 0 {
+        return;
+    }
+    // (WM_SETICON: small = SM_CXSMICON, big = SM_CXICON)
+    for (which, metric) in [(0usize, 49), (1, 11)] {
+        unsafe {
+            let n = GetSystemMetrics(metric);
+            let icon = LoadImageW(GetModuleHandleW(core::ptr::null()), 1, 1 /* IMAGE_ICON */, n, n, 0);
+            if icon != 0 {
+                SendMessageW(hwnd, 0x80, which, icon);
+            }
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
