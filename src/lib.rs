@@ -115,7 +115,10 @@ pub fn run_jit(
     let has_entry = parser::parse(source)
         .map(|p| entry::entry_name(&p.items).is_some())
         .unwrap_or(true);
-    if !has_entry {
+    // Cranelift has no back end for 32-bit ARM or x86 (older phones): asking it for one panics, so
+    // there the program runs on the interpreter.
+    let no_jit = cfg!(any(target_arch = "arm", target_arch = "x86"));
+    if !has_entry || no_jit {
         return run_named(source, source_dir, file);
     }
     let compiler = LingCompiler::new(CompilerConfig::default());
